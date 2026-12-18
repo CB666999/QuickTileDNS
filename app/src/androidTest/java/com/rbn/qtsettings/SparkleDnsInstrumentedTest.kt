@@ -328,7 +328,15 @@ class SparkleDnsInstrumentedTest {
             } finally {
                 cancel.cancel()
             }
-            SystemClock.sleep(200)
+            // Android can temporarily lose validation during native DNS revalidation.
+            // A fast resolver error must not consume all three attempts in the first
+            // half of the 30s recovery window. Start retries at roughly 10s and 20s,
+            // while requiring the same strict route before every fresh query.
+            if (attempt < 3) {
+                val nextAttemptAt = start + attempt * 10_000L
+                val delay = (minOf(nextAttemptAt, deadline) - SystemClock.elapsedRealtime()).coerceAtLeast(0)
+                if (delay > 0) SystemClock.sleep(delay)
+            }
         }
         routeDiagnostic("failed")
         fail("No uncached strict DNS answer after $phase within 30 seconds (attempts=$attempt)")
