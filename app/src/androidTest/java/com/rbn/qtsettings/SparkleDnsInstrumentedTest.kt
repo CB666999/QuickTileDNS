@@ -102,6 +102,196 @@ class SparkleDnsInstrumentedTest {
         }
     }
 
+    /**
+     * Opt-in audit: exercise the exact privileged path used by launcher shortcuts.
+     * Each transport is checked against its real resolver URL, local filter and route.
+     */
+    @Test fun auditAllProviderTransportSwitches() {
+        assumeTrue(Build.HARDWARE in setOf("ranchu", "goldfish"))
+        assumeTrue(InstrumentationRegistry.getArguments().getString("extendedAudit") == "true")
+        val hosts = listOf("dns.adguard-dns.com", "one.one.one.one", "abc123.dns.nextdns.io", "dns.quad9.net")
+        val resolver = app.contentResolver
+        val oldMode = Settings.Global.getString(resolver, PRIVATE_DNS_MODE)
+        val oldHost = Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER)
+        val prefs = Prefs(app)
+        val oldSelection = prefs.selectedDohId()
+        val oldEnabled = SparkleBridge.enabled(app)
+        val choices = hosts.associateWith { prefs.transportChoice(it) }
+        val domain = "audit-filter.example.org"
+        shell("pm grant ${app.packageName} android.permission.WRITE_SECURE_SETTINGS")
+        try {
+            shell("appops set ${app.packageName} ACTIVATE_VPN allow")
+            assertNull(VpnService.prepare(app))
+            assertTrue(Settings.Global.putString(resolver, PRIVATE_DNS_MODE, "off"))
+            assertTrue(prefs.chooseDohProfile(null))
+            assertTrue(SparkleBridge.setKeepStrict(app, false))
+            Blocklist.ensureLoaded(app)
+            assertTrue(Blocklist.addCustom(app, domain))
+            Blocklist.setEnabled(app, true)
+            SparkleBridge.setEnabled(app, true)
+            QueryLog.enableRecording(true)
+            // Two complete rounds, alternating providers and switching the
+            // protocol for the same provider without restarting the app.
+            repeat(2) { round ->
+                for ((index, host) in hosts.withIndex()) {
+                    val protocols = if (round == 0) listOf(DnsTransport.DOH, DnsTransport.DOT)
+                        else listOf(DnsTransport.DOT, DnsTransport.DOH)
+                    for (transport in protocols) {
+                        val expected = requireNotNull(if (transport == DnsTransport.DOT)
+                            cc.skysparkle.sparkledns.ResolverCatalog.dot(host) else prefs.httpsProvider(host))
+                        assertEquals("Provider ${index + 1} $transport round ${round + 1}",
+                            SystemQuickActionResult.SUCCESS, kotlinx.coroutines.runBlocking {
+                                SystemQuickActions.setActiveDnsTransport(app, host, transport)
+                            })
+                        val actual = requireNotNull(DohVpnService.active.value)
+                        assertEquals(expected.url, actual.url)
+                        assertEquals(transport == DnsTransport.DOT, actual.isDot)
+                        assertTrue("Actual VPN DNS route", DohVpnService.checkSystemRoute())
+                        assertAuditLocalBlock("cycle-${round}-${index}-${transport.name.lowercase()}.$domain")
+                        val client = cc.skysparkle.sparkledns.DohClient(app, actual)
+                        try {
+                            val answer = client.query(DnsMessage.buildQuery("example.org"))
+                            assertEquals("Encrypted provider query", 0, DnsMessage.rcode(answer))
+                            assertTrue("No IPv4 answer", (answer[6].toInt() and 255) != 0 || (answer[7].toInt() and 255) != 0)
+                        } finally { client.shutdown() }
+                        android.util.Log.i("QtAudit", "provider=${index + 1} protocol=$transport round=${round + 1} routeAndDns=ok")
+                    }
+                }
+            }
+            assertEquals(SystemQuickActionResult.SUCCESS, SystemQuickActions.setDnsMode(app, "off"))
+            awaitState("Explicit Off did not release VPN") { !DohVpnService.startingOrActive }
+            assertEquals("off", Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
+        } finally {
+            SparkleBridge.stop(app)
+            awaitState("Audit VPN cleanup") { !DohVpnService.startingOrActive }
+            SparkleBridge.setEnabled(app, oldEnabled)
+            choices.forEach { (host, previous) ->
+                if (previous == null) prefs.clearTransportChoice(host) else prefs.setTransport(host, previous)
+            }
+            prefs.chooseDohProfile(oldSelection)
+            QueryLog.enableRecording(false)
+            Blocklist.removeCustom(app, domain)
+            Settings.Global.putString(resolver, PRIVATE_DNS_SPECIFIER, oldHost)
+            Settings.Global.putString(resolver, PRIVATE_DNS_MODE, oldMode)
+            shell("appops set ${app.packageName} ACTIVATE_VPN default")
+        }
+    }
+
+    /** Exercise real emulator Wi-Fi/cellular transitions and a stored automation rule. */
+    @Test fun auditWifiMobileAutomationAndHandover() {
+        assumeTrue(Build.HARDWARE in setOf("ranchu", "goldfish"))
+        assumeTrue(InstrumentationRegistry.getArguments().getString("extendedAudit") == "true")
+        val cm = requireNotNull(app.getSystemService(ConnectivityManager::class.java))
+        val resolver = app.contentResolver
+        val oldMode = Settings.Global.getString(resolver, PRIVATE_DNS_MODE)
+        val oldHost = Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER)
+        val prefs = Prefs(app)
+        val oldSelection = prefs.selectedDohId()
+        val oldEnabled = SparkleBridge.enabled(app)
+        val domain = "audit-handover.example.org"
+        var profile: String? = null
+        val storage = app.getSharedPreferences("audit-automation-fixture", android.content.Context.MODE_PRIVATE)
+        val automation = com.rbn.qtsettings.feature.automation.data.AutomationSettingsStore(storage)
+        val mobile = com.rbn.qtsettings.utils.Constants.NETWORK_TYPE_MOBILE
+        val wifi = com.rbn.qtsettings.utils.Constants.NETWORK_TYPE_WIFI
+        fun physical(transport: Int) = cm.allNetworks.any { network ->
+            val caps = cm.getNetworkCapabilities(network)
+            caps?.hasTransport(transport) == true &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        }
+        fun awaitPhysical(transport: Int, absent: Int) {
+            val deadline = SystemClock.elapsedRealtime() + 45000
+            while (!physical(transport) || physical(absent)) {
+                assertTrue("Expected physical network did not become available", SystemClock.elapsedRealtime() < deadline)
+                SystemClock.sleep(250)
+            }
+        }
+        fun apply(type: String) {
+            assertTrue(com.rbn.qtsettings.platform.automation.NetworkDnsAutomation.apply(app, automation,
+                com.rbn.qtsettings.data.DetectedNetworkState(type)))
+        }
+        shell("pm grant ${app.packageName} android.permission.WRITE_SECURE_SETTINGS")
+        try {
+            shell("appops set ${app.packageName} ACTIVATE_VPN allow")
+            assertNull(VpnService.prepare(app))
+            assertTrue(Settings.Global.putString(resolver, PRIVATE_DNS_MODE, "off"))
+            assertTrue(Settings.Global.putString(resolver, PRIVATE_DNS_SPECIFIER, null))
+            assertTrue(prefs.saveDohProfile(null, "Audit NextDNS", "https://dns.nextdns.io/abc123"))
+            val id = requireNotNull(prefs.selectedDohId())
+            profile = id
+            Blocklist.ensureLoaded(app)
+            assertTrue(Blocklist.addCustom(app, domain))
+            Blocklist.setEnabled(app, true)
+            QueryLog.enableRecording(true)
+            automation.setNetworkTypeDetectionEnabled(true)
+            automation.setNetworkDnsTarget(true, "off", null)
+            automation.setNetworkDnsTarget(false, com.rbn.qtsettings.utils.Constants.DNS_MODE_DOH, id)
+            shell("svc wifi enable")
+            shell("svc data disable")
+            awaitPhysical(NetworkCapabilities.TRANSPORT_WIFI, NetworkCapabilities.TRANSPORT_CELLULAR)
+            apply(wifi)
+            assertEquals("off", Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
+            repeat(2) { round ->
+                shell("svc data enable")
+                shell("svc wifi disable")
+                awaitPhysical(NetworkCapabilities.TRANSPORT_CELLULAR, NetworkCapabilities.TRANSPORT_WIFI)
+                apply(mobile)
+                awaitState("Mobile DoH did not activate") {
+                    DohVpnService.active.value?.url == "https://dns.nextdns.io/abc123"
+                }
+                assertTrue(DohVpnService.checkSystemRoute())
+                assertAuditLocalBlock("mobile-$round.$domain")
+                assertNull(Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER))
+                // Move to Wi-Fi while the tunnel is still running, then apply
+                // the Wi-Fi Off rule. Confirm there is no stale VPN route.
+                shell("svc wifi enable")
+                shell("svc data disable")
+                awaitPhysical(NetworkCapabilities.TRANSPORT_WIFI, NetworkCapabilities.TRANSPORT_CELLULAR)
+                apply(wifi)
+                awaitState("Wi-Fi Off rule did not release VPN") { !DohVpnService.startingOrActive }
+                assertEquals("off", Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
+                assertNull(Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER))
+                android.util.Log.i("QtAudit", "handoverRound=${round + 1} mobileDohWifiOff=ok")
+            }
+        } finally {
+            SparkleBridge.stop(app)
+            awaitState("Handover cleanup") { !DohVpnService.startingOrActive }
+            SparkleBridge.setEnabled(app, oldEnabled)
+            profile?.let { prefs.deleteDohProfile(it) }
+            prefs.chooseDohProfile(oldSelection)
+            QueryLog.enableRecording(false)
+            Blocklist.removeCustom(app, domain)
+            storage.edit().clear().commit()
+            Settings.Global.putString(resolver, PRIVATE_DNS_SPECIFIER, oldHost)
+            Settings.Global.putString(resolver, PRIVATE_DNS_MODE, oldMode)
+            shell("svc data enable")
+            shell("svc wifi enable")
+            shell("appops set ${app.packageName} ACTIVATE_VPN default")
+        }
+    }
+
+    private fun assertAuditLocalBlock(domain: String) {
+        val external = InetAddress.getByAddress(byteArrayOf(8, 8, 8, 8))
+        for (type in listOf(1, 28, 65)) {
+            val query = DnsMessage.buildQuery(domain, type)
+            DatagramSocket().use { socket ->
+                socket.soTimeout = 5000
+                socket.connect(external, 53)
+                socket.send(DatagramPacket(query, query.size, external, 53))
+                val reply = DatagramPacket(ByteArray(4096), 4096)
+                socket.receive(reply)
+                assertEquals(DnsMessage.RCODE_NXDOMAIN, DnsMessage.rcode(reply.data))
+                assertEquals(domain, DnsMessage.question(reply.data)?.name)
+            }
+        }
+        awaitState("Local audit block not recorded") {
+            QueryLog.snapshot().filter { it.domain == domain && it.status == QueryStatus.BLOCKED }
+                .map { it.type }.toSet().containsAll(listOf(1, 28, 65))
+        }
+    }
+
     @Test fun emulatorFullRoutingLocalDnsAndRestore() {
         // Only change app-ops on the disposable AOSP emulator.
         assumeTrue(Build.HARDWARE in setOf("ranchu", "goldfish"))
