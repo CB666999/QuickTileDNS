@@ -11,6 +11,8 @@ object Constants {
     const val DNS_MODE_OFF = "off"
     const val DNS_MODE_AUTO = "opportunistic"
     const val DNS_MODE_ON = "hostname"
+    // Automation only: the associated value is a saved DoH profile ID, not a hostname.
+    const val DNS_MODE_DOH = "doh"
 
     const val TILE_ONLY_DETECTION = "tile_only"
     const val BACKGROUND_DETECTION = "background"

@@ -97,6 +97,20 @@ class AutomationSettingsStore(private val sharedPreferences: SharedPreferences) 
         _networkTypeDetectionMode.value = mode
     }
 
+    override fun setNetworkDnsTarget(wifi: Boolean, mode: String, value: String?) {
+        sharedPreferences.edit {
+            putString(if (wifi) KEY_DNS_STATE_ON_WIFI else KEY_DNS_STATE_ON_MOBILE, mode)
+            putString(if (wifi) KEY_DNS_HOSTNAME_ON_WIFI else KEY_DNS_HOSTNAME_ON_MOBILE, value)
+        }
+        if (wifi) {
+            _dnsStateOnWifi.value = mode
+            _dnsHostnameOnWifi.value = value
+        } else {
+            _dnsStateOnMobile.value = mode
+            _dnsHostnameOnMobile.value = value
+        }
+    }
+
     override fun setDnsStateOnWifi(state: String) {
         sharedPreferences.edit { putString(KEY_DNS_STATE_ON_WIFI, state) }
         _dnsStateOnWifi.value = state

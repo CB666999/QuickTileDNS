@@ -23,6 +23,10 @@ interface AutomationSettingsSource {
     fun setVpnDetectionMode(mode: String): Unit
     fun setNetworkTypeDetectionEnabled(enabled: Boolean): Unit
     fun setNetworkTypeDetectionMode(mode: String): Unit
+    fun setNetworkDnsTarget(wifi: Boolean, mode: String, value: String?) {
+        if (wifi) { setDnsStateOnWifi(mode); setDnsHostnameOnWifi(value) }
+        else { setDnsStateOnMobile(mode); setDnsHostnameOnMobile(value) }
+    }
     fun setDnsStateOnWifi(state: String): Unit
     fun setDnsHostnameOnWifi(hostname: String?): Unit
     fun setWifiNetworkRulesEnabled(enabled: Boolean): Unit

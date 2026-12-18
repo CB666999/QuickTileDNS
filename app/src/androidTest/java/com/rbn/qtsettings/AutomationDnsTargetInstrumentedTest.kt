@@ -40,6 +40,20 @@ class AutomationDnsTargetInstrumentedTest {
         assertEquals(DNS_MODE_ON to "dns.work.test", choice)
     }
 
+    @Test fun standaloneDohIsSearchableAndSavesProfileIdInsteadOfHostname() {
+        val profileId = "test-doh-id"
+        var query by mutableStateOf("Example")
+        var selected by mutableStateOf(DNS_MODE_AUTO to (null as String?))
+        compose.setContent { QuickTileSettingsTheme {
+            AutomationDnsTargetScreen(selected.first, selected.second, listOf(
+                DnsHostnameEntry("doh_test", "Example DNS (DoH)", "https://dns.example.test/dns-query",
+                    dohProfileId = profileId)), query, { query = it }, { mode, value -> selected = mode to value })
+        } }
+        compose.onNodeWithTag("automation_target_doh_test").assertIsDisplayed().performClick()
+        compose.onNodeWithTag("automation_target_doh_test").assertIsSelected()
+        assertEquals(com.rbn.qtsettings.utils.Constants.DNS_MODE_DOH to profileId, selected)
+    }
+
     @Test fun clearingUnmatchedSearchRestoresBuiltInTargets() {
         var query by mutableStateOf("unmatched")
         compose.setContent { QuickTileSettingsTheme {

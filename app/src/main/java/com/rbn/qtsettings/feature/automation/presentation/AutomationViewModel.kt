@@ -130,6 +130,11 @@ class AutomationViewModel(
         notificationPermissionCoordinator.setNetworkTypeDetectionMode(mode)
     }
 
+    fun setNetworkDnsTarget(wifi: Boolean, mode: String, value: String?) {
+        prefsManager.setNetworkDnsTarget(wifi, mode, value)
+        reevaluateNetworkAutomation()
+    }
+
     override fun setDnsStateOnWifi(state: String) {
         prefsManager.setDnsStateOnWifi(state)
         reevaluateNetworkAutomation()

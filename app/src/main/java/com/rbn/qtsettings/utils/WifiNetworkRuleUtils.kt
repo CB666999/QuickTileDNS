@@ -5,6 +5,7 @@ import com.rbn.qtsettings.data.WifiNetworkIdentity
 import com.rbn.qtsettings.utils.Constants.DNS_MODE_AUTO
 import com.rbn.qtsettings.utils.Constants.DNS_MODE_OFF
 import com.rbn.qtsettings.utils.Constants.DNS_MODE_ON
+import com.rbn.qtsettings.utils.Constants.DNS_MODE_DOH
 import com.rbn.qtsettings.utils.Constants.WIFI_DNS_ACTION_DEFAULT
 
 object WifiNetworkRuleUtils {
@@ -37,7 +38,7 @@ object WifiNetworkRuleUtils {
             ?: WIFI_DNS_ACTION_DEFAULT
         val hostname = rule.dnsHostname
             ?.trim()
-            ?.takeIf { actionMode == DNS_MODE_ON && it.isNotEmpty() }
+            ?.takeIf { (actionMode == DNS_MODE_ON || actionMode == DNS_MODE_DOH) && it.isNotEmpty() }
 
         return rule.copy(
             id = rule.id.takeIf { it.isNotBlank() } ?: return null,
@@ -78,7 +79,8 @@ object WifiNetworkRuleUtils {
         WIFI_DNS_ACTION_DEFAULT,
         DNS_MODE_OFF,
         DNS_MODE_AUTO,
-        DNS_MODE_ON
+        DNS_MODE_ON,
+        DNS_MODE_DOH
     )
 
 }

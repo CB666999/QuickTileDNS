@@ -15,5 +15,7 @@ data class DnsHostnameEntry(
     @field:SerializedName("isSelectedForCycle")
     var isSelectedForCycle: Boolean = true,
     @field:SerializedName("descriptionResId")
-    val descriptionResId: Int? = null
+    val descriptionResId: Int? = null,
+    // Only populated for transient automation choice rows; not a native DNS provider.
+    val dohProfileId: String? = null
 )

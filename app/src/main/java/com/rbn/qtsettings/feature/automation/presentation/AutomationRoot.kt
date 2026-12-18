@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -68,6 +69,33 @@ fun AutomationRoot(
         dnsHostnameOnMobile = dnsHostnameOnMobile
     )
     val context = LocalContext.current
+    val choices = dnsHostnames + cc.skysparkle.sparkledns.Prefs(context).dohProfiles().map { profile ->
+        DnsHostnameEntry(id = "doh_" + profile.id, name = profile.label + " (DoH)",
+            hostname = profile.url, isSelectedForCycle = false, dohProfileId = profile.id)
+    }
+    var pendingDoh by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<Pair<Boolean, String?>?>(null) }
+    val consentLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val pending = pendingDoh
+        pendingDoh = null
+        if (result.resultCode == android.app.Activity.RESULT_OK && pending != null) {
+            viewModel.setNetworkDnsTarget(pending.first, com.rbn.qtsettings.utils.Constants.DNS_MODE_DOH, pending.second)
+            onBack()
+        }
+    }
+    fun selectTarget(wifi: Boolean, mode: String, host: String?) {
+        if (mode == com.rbn.qtsettings.utils.Constants.DNS_MODE_DOH) {
+            val consent = android.net.VpnService.prepare(context)
+            if (consent != null) {
+                pendingDoh = wifi to host
+                consentLauncher.launch(consent)
+                return
+            }
+        }
+        viewModel.setNetworkDnsTarget(wifi, mode, host)
+        onBack()
+    }
     val openLocationSettings = {
         runCatching { context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) }
             .onFailure { context.startActivity(Intent(Settings.ACTION_SETTINGS)) }
@@ -75,16 +103,16 @@ fun AutomationRoot(
     }
     when (route) {
         AppRoute.DnsWifiTarget -> AutomationDnsTargetRoot(state.dnsStateOnWifi, state.dnsHostnameOnWifi,
-            dnsHostnames, { mode, host ->
-                viewModel.setDnsStateOnWifi(mode); viewModel.setDnsHostnameOnWifi(host); onBack()
+            choices, { mode, host ->
+                selectTarget(true, mode, host)
             })
         AppRoute.DnsMobileTarget -> AutomationDnsTargetRoot(state.dnsStateOnMobile, state.dnsHostnameOnMobile,
-            dnsHostnames, { mode, host ->
-                viewModel.setDnsStateOnMobile(mode); viewModel.setDnsHostnameOnMobile(host); onBack()
+            choices, { mode, host ->
+                selectTarget(false, mode, host)
             })
         // The editor spans two entries and neither owns the whole session, so it is seeded here,
         // where the stored rule is at hand and the user actually opens the editor.
-        AppRoute.WifiRules -> WifiRulesScreen(state, dnsHostnames, viewModel::setWifiNetworkRulesEnabled,
+        AppRoute.WifiRules -> WifiRulesScreen(state, choices, viewModel::setWifiNetworkRulesEnabled,
             onAddRule = { ruleEditor.startSession(null); onOpen(AppDestination.WifiRule) },
             onEditRule = { id ->
                 ruleEditor.startSession(state.wifiNetworkRules.firstOrNull { it.id == id })
@@ -94,11 +122,11 @@ fun AutomationRoot(
             onOpenLocationSettings = openLocationSettings,
             onOpenAppPermissionSettings = { PermissionUtils.openAppPermissionSettings(context) })
         is AppRoute.WifiRule -> WifiRuleEditorRoot(route.ruleId, route.targetStep, ruleEditor, state,
-            viewModel, dnsHostnames, openLocationSettings, onOpenRuleTarget, onBack, onCloseRuleEditor)
+            viewModel, choices, openLocationSettings, onOpenRuleTarget, onBack, onCloseRuleEditor)
         else -> {
             val dialogs = rememberAutomationDialogs()
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                AutomationScreen(state, viewModel, dnsHostnames, { destination ->
+                AutomationScreen(state, viewModel, choices, { destination ->
                     when (destination) {
                         AutomationDestination.WIFI_TARGET -> onOpen(AppDestination.DnsWifiTarget)
                         AutomationDestination.MOBILE_TARGET -> onOpen(AppDestination.DnsMobileTarget)

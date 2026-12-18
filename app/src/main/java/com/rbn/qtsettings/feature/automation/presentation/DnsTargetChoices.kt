@@ -46,8 +46,10 @@ internal fun DnsTargetChoices(mode: String, hostname: String?, providers: List<D
                 { onTarget(DNS_MODE_AUTO, null) }, Modifier.testTag("automation_target_auto"),
                 icon = ImageVector.vectorResource(R.drawable.ic_dns_auto))
             else -> providers.first { it.id == key }.let { provider ->
-                SettingsChoiceRow(provider.name, mode == DNS_MODE_ON && hostname == provider.hostname,
-                    { onTarget(DNS_MODE_ON, provider.hostname) }, Modifier.testTag("automation_target_${provider.id}"),
+                val targetMode = if (provider.dohProfileId != null) com.rbn.qtsettings.utils.Constants.DNS_MODE_DOH else DNS_MODE_ON
+                val targetValue = provider.dohProfileId ?: provider.hostname
+                SettingsChoiceRow(provider.name, mode == targetMode && hostname == targetValue,
+                    { onTarget(targetMode, targetValue) }, Modifier.testTag("automation_target_${provider.id}"),
                     summary = provider.hostname,
                     icon = ImageVector.vectorResource(when (provider.hostname) {
                         "dns.adguard.com", "dns.adguard-dns.com" -> R.drawable.ic_dns_on_adguard

@@ -350,6 +350,19 @@ class PrivateDnsTileService : TileService() {
             tile.subtitle = ""
         }
 
+        val resolverConfig = cc.skysparkle.sparkledns.Prefs(this)
+        val activeDoh = cc.skysparkle.sparkledns.DohVpnService.active.value
+        val independent = resolverConfig.dohProfiles().firstOrNull {
+            it.id == resolverConfig.selectedDohId() && it.url == activeDoh?.url
+        }
+        if (independent != null) {
+            tile.state = Tile.STATE_ACTIVE
+            tile.label = independent.label.take(15)
+            tile.subtitle = "DoH"
+            tile.icon = Icon.createWithResource(this, R.drawable.ic_dns_on)
+            tile.updateTile()
+            return
+        }
         val dnsMode = dnsActions.read()?.toPersisted()?.mode
 
         when (dnsMode) {

@@ -1,34 +1,74 @@
 package com.rbn.qtsettings.platform.automation
 
 import android.content.Context
+import android.net.VpnService
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
+import cc.skysparkle.sparkledns.DohVpnService
+import cc.skysparkle.sparkledns.Prefs
 import com.rbn.qtsettings.data.DetectedNetworkState
 import com.rbn.qtsettings.data.PrivateDnsTarget
 import com.rbn.qtsettings.feature.automation.data.readSettings
 import com.rbn.qtsettings.feature.automation.data.toAutomationNetwork
 import com.rbn.qtsettings.feature.automation.domain.AutomationPolicy
 import com.rbn.qtsettings.feature.automation.domain.AutomationSettingsSource
+import com.rbn.qtsettings.feature.automation.domain.NetworkDnsChoice
 import com.rbn.qtsettings.feature.dns.data.toPersisted
+import com.rbn.qtsettings.platform.dns.SparkleBridge
+import com.rbn.qtsettings.utils.Constants.DNS_MODE_DOH
 
 object NetworkDnsAutomation {
     private const val TAG = "NetworkDnsAutomation"
+    private val handler by lazy { Handler(Looper.getMainLooper()) }
+    private var generation = 0L
 
     fun resolveTarget(settings: AutomationSettingsSource, networkState: DetectedNetworkState): PrivateDnsTarget? {
-        return AutomationPolicy.networkTarget(
-            settings.readSettings(), networkState.toAutomationNetwork()
-        )?.toPersisted()
+        return when (val choice = AutomationPolicy.networkChoice(settings.readSettings(), networkState.toAutomationNetwork())) {
+            is NetworkDnsChoice.Native -> choice.target.toPersisted()
+            is NetworkDnsChoice.Doh -> PrivateDnsTarget(DNS_MODE_DOH, choice.profileId)
+            null -> null
+        }
     }
 
-    fun apply(context: Context, settings: AutomationSettingsSource, networkState: DetectedNetworkState): Boolean {
-        val target = resolveTarget(settings, networkState) ?: run {
-            Log.d(TAG, "No safe DNS target for the current network; DNS settings unchanged")
+    @Synchronized fun apply(context: Context, settings: AutomationSettingsSource, networkState: DetectedNetworkState): Boolean {
+        val token = ++generation
+        val target = resolveTarget(settings, networkState) ?: return false
+        return applyTarget(context.applicationContext, settings, networkState, target, token, 0)
+    }
+
+    @Synchronized private fun applyTarget(context: Context, settings: AutomationSettingsSource,
+        networkState: DetectedNetworkState, target: PrivateDnsTarget, token: Long, attempt: Int): Boolean {
+        if (token != generation || attempt > 40 || resolveTarget(settings, networkState) != target) return false
+        if (attempt > 0) {
+            if (!settings.isNetworkTypeDetectionEnabled()) return false
+            val detected = NetworkTypeDetectionUtils.getCurrentNetworkState(context, settings.areWifiNetworkRulesEnabled())
+            if (resolveTarget(settings, detected) != target) return false
+        }
+        val config = Prefs(context)
+        val isDoh = target.mode == DNS_MODE_DOH
+        val profile = if (isDoh) config.dohProfiles().firstOrNull { it.id == target.hostname } else null
+        if (isDoh && (profile == null || VpnService.prepare(context) != null)) {
+            Log.w(TAG, "Requested DoH profile or VPN permission unavailable; DNS unchanged")
             return false
         }
-        return NetworkTypeDetectionUtils.setPrivateDnsForNetworkType(
-            context = context,
-            networkType = networkState.networkType,
-            dnsMode = target.mode,
-            dnsHostname = target.hostname
-        )
+        if (isDoh && VpnDetectionUtils.isVpnActive(context)) return false
+        if (isDoh && config.selectedDohId() == profile?.id && DohVpnService.active.value?.url == profile?.url) return true
+        // Changing a running resolver requires closing its session before selecting another.
+        // Never start a second VPN or write a DoH identifier into Android's hostname setting.
+        val replacingIndependent = config.selectedDohId() != null
+        if ((isDoh || replacingIndependent) &&
+            (DohVpnService.startingOrActive || SparkleBridge.requestId(context) != null)) {
+            if (attempt == 0 && !SparkleBridge.stop(context)) return false
+            handler.postDelayed({ applyTarget(context, settings, networkState, target, token, attempt + 1) }, 250)
+            return true
+        }
+        if (isDoh) {
+            if (!config.chooseDohProfile(profile!!.id)) return false
+            SparkleBridge.setEnabled(context, true)
+            return SparkleBridge.startIndependent(context)
+        }
+        if (replacingIndependent && !config.chooseDohProfile(null)) return false
+        return NetworkTypeDetectionUtils.setPrivateDnsForNetworkType(context, networkState.networkType, target.mode, target.hostname)
     }
 }

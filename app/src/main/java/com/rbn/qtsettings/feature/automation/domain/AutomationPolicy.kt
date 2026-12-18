@@ -11,6 +11,7 @@ enum class MonitoringMode { TileOnly, Background, Unknown }
 sealed interface WifiRuleAction {
     data object Default : WifiRuleAction
     data class Set(val target: DnsTarget) : WifiRuleAction
+    data class Doh(val profileId: String) : WifiRuleAction
 }
 data class AutomationRule(val id: String, val matcher: WifiIdentity, val action: WifiRuleAction)
 data class AutomationSettings(
@@ -21,24 +22,35 @@ data class AutomationSettings(
     val wifiRulesEnabled: Boolean,
     val rules: List<AutomationRule>,
     val wifiDefault: DnsTarget,
-    val mobileDefault: DnsTarget
+    val mobileDefault: DnsTarget,
+    val wifiDohId: String? = null,
+    val mobileDohId: String? = null
 )
+
+sealed interface NetworkDnsChoice {
+    data class Native(val target: DnsTarget) : NetworkDnsChoice
+    data class Doh(val profileId: String) : NetworkDnsChoice
+}
 
 /** Baseline priorities. Unknown/redacted identities never guess a matching rule. */
 object AutomationPolicy {
     fun networkTarget(settings: AutomationSettings, network: AutomationNetwork): DnsTarget? =
-        when (network.kind) {
-            NetworkKind.Mobile -> settings.mobileDefault
-            NetworkKind.Wifi -> wifiTarget(settings.wifiRulesEnabled, settings.rules, network.wifi, settings.wifiDefault)
+        (networkChoice(settings, network) as? NetworkDnsChoice.Native)?.target
+
+    fun networkChoice(settings: AutomationSettings, network: AutomationNetwork): NetworkDnsChoice? {
+        val wifi = settings.wifiDohId?.let { NetworkDnsChoice.Doh(it) } ?: NetworkDnsChoice.Native(settings.wifiDefault)
+        val mobile = settings.mobileDohId?.let { NetworkDnsChoice.Doh(it) } ?: NetworkDnsChoice.Native(settings.mobileDefault)
+        return when (network.kind) {
+            NetworkKind.Mobile -> mobile
+            NetworkKind.Wifi -> wifiChoice(settings.wifiRulesEnabled, settings.rules, network.wifi, wifi)
             NetworkKind.None, NetworkKind.Other -> null
         }
+    }
 
-    fun wifiTarget(
-        rulesEnabled: Boolean,
-        rules: List<AutomationRule>,
-        identity: WifiIdentity?,
-        defaultTarget: DnsTarget
-    ): DnsTarget? {
+    fun wifiTarget(rulesEnabled: Boolean, rules: List<AutomationRule>, identity: WifiIdentity?, defaultTarget: DnsTarget): DnsTarget? =
+        (wifiChoice(rulesEnabled, rules, identity, NetworkDnsChoice.Native(defaultTarget)) as? NetworkDnsChoice.Native)?.target
+
+    private fun wifiChoice(rulesEnabled: Boolean, rules: List<AutomationRule>, identity: WifiIdentity?, defaultTarget: NetworkDnsChoice): NetworkDnsChoice? {
         if (!rulesEnabled || rules.isEmpty()) return defaultTarget
         if (identity == null || (identity.ssid == null && identity.bssid == null)) return null
         val rule = rules.filter {
@@ -48,7 +60,8 @@ object AutomationPolicy {
             (if (it.matcher.ssid != null) 1 else 0) + (if (it.matcher.bssid != null) 2 else 0)
         }
         return when (val action = rule?.action) {
-            is WifiRuleAction.Set -> action.target
+            is WifiRuleAction.Set -> NetworkDnsChoice.Native(action.target)
+            is WifiRuleAction.Doh -> NetworkDnsChoice.Doh(action.profileId)
             else -> defaultTarget
         }
     }

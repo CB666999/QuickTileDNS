@@ -13,6 +13,7 @@ internal fun automationTargetLabel(mode: String, hostname: String?, providers: L
     when (mode) {
         DNS_MODE_OFF -> stringResource(R.string.dns_mode_off_label)
         DNS_MODE_AUTO -> stringResource(R.string.dns_mode_auto_label)
-        DNS_MODE_ON -> providers.firstOrNull { it.hostname == hostname }?.name ?: hostname.orEmpty()
+        DNS_MODE_ON -> providers.firstOrNull { it.hostname == hostname && it.dohProfileId == null }?.name ?: hostname.orEmpty()
+        com.rbn.qtsettings.utils.Constants.DNS_MODE_DOH -> providers.firstOrNull { it.dohProfileId == hostname }?.name ?: "DoH (—)"
         else -> stringResource(R.string.wifi_rule_action_default)
     }

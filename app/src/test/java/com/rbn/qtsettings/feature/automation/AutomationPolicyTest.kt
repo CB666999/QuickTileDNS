@@ -49,6 +49,24 @@ class AutomationPolicyTest {
         assertEquals(DnsTarget.Off, AutomationPolicy.networkTarget(settings, AutomationNetwork(NetworkKind.Mobile)))
     }
 
+    @Test fun dedicatedDohChoicesAreNotNativeHostnamesAndWifiRulesOverrideThem() {
+        val configured = settings.copy(wifiDohId = "wifi-profile", mobileDohId = "mobile-profile")
+        assertEquals(NetworkDnsChoice.Doh("mobile-profile"),
+            AutomationPolicy.networkChoice(configured, AutomationNetwork(NetworkKind.Mobile)))
+        assertNull(AutomationPolicy.networkTarget(configured, AutomationNetwork(NetworkKind.Mobile)))
+        assertEquals(NetworkDnsChoice.Doh("wifi-profile"),
+            AutomationPolicy.networkChoice(configured, AutomationNetwork(NetworkKind.Wifi)))
+        val rules = listOf(rule("home", home, null, WifiRuleAction.Doh("home-profile")),
+            rule("ap", home, ap, WifiRuleAction.Set(DnsTarget.Off)))
+        assertEquals(NetworkDnsChoice.Doh("home-profile"), AutomationPolicy.networkChoice(
+            configured.copy(rules = rules), AutomationNetwork(NetworkKind.Wifi, WifiIdentity(home))))
+        assertEquals(NetworkDnsChoice.Native(DnsTarget.Off), AutomationPolicy.networkChoice(
+            configured.copy(rules = rules), AutomationNetwork(NetworkKind.Wifi, WifiIdentity(home, ap))))
+        assertNull(AutomationPolicy.networkChoice(configured.copy(rules = rules), AutomationNetwork(NetworkKind.Wifi)))
+        assertEquals(NetworkDnsChoice.Doh(""), AutomationPolicy.networkChoice(
+            configured.copy(mobileDohId = ""), AutomationNetwork(NetworkKind.Mobile)))
+    }
+
     @Test fun duplicateNetworkDoesNotOverrideManualAction_vpnDisconnectAndForcedRestartDoReevaluate() {
         val transitions = NetworkTransitionPolicy()
         val network = AutomationNetwork(NetworkKind.Wifi, WifiIdentity(home, ap))

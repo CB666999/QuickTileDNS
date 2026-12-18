@@ -17,7 +17,7 @@ internal data class ValidatedSettingsBackup(
 internal class SettingsBackupValidator(
     private val shortcutMaxCount: Int
 ) {
-    private val validDnsModes = setOf(DNS_MODE_OFF, DNS_MODE_AUTO, DNS_MODE_ON)
+    private val validDnsModes = setOf(DNS_MODE_OFF, DNS_MODE_AUTO, DNS_MODE_ON, com.rbn.qtsettings.utils.Constants.DNS_MODE_DOH)
     private val validDetectionModes = setOf(TILE_ONLY_DETECTION, BACKGROUND_DETECTION)
     fun validate(backup: SettingsBackup): ValidatedSettingsBackup {
         val dns = backup.dns ?: throw IllegalArgumentException("Backup is missing DNS settings")
@@ -61,7 +61,7 @@ internal class SettingsBackupValidator(
                 vpnDetectionMode = normalizeDetectionMode(dns.vpnDetectionMode),
                 networkTypeDetectionMode = normalizeDetectionMode(dns.networkTypeDetectionMode),
                 dnsStateOnWifi = wifiState,
-                dnsHostnameOnWifi = DnsHostnamePolicy.normalizeStateHostname(
+                dnsHostnameOnWifi = if (wifiState == com.rbn.qtsettings.utils.Constants.DNS_MODE_DOH) dns.dnsHostnameOnWifi else DnsHostnamePolicy.normalizeStateHostname(
                     wifiState,
                     dns.dnsHostnameOnWifi,
                     availableHostnames,
@@ -70,7 +70,7 @@ internal class SettingsBackupValidator(
                 wifiNetworkRules = wifiNetworkRules,
                 knownWifiNetworks = knownWifiNetworks,
                 dnsStateOnMobile = mobileState,
-                dnsHostnameOnMobile = DnsHostnamePolicy.normalizeStateHostname(
+                dnsHostnameOnMobile = if (mobileState == com.rbn.qtsettings.utils.Constants.DNS_MODE_DOH) dns.dnsHostnameOnMobile else DnsHostnamePolicy.normalizeStateHostname(
                     mobileState,
                     dns.dnsHostnameOnMobile,
                     availableHostnames,

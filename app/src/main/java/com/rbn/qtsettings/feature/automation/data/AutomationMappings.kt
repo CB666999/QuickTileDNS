@@ -37,7 +37,9 @@ fun AutomationSettingsSource.readSettings() = AutomationSettings(
     areWifiNetworkRulesEnabled(),
     getWifiNetworkRules().mapNotNull { it.toAutomationRule() },
     automationTarget(getDnsStateOnWifi(), getDnsHostnameOnWifi()),
-    automationTarget(getDnsStateOnMobile(), getDnsHostnameOnMobile())
+    automationTarget(getDnsStateOnMobile(), getDnsHostnameOnMobile()),
+    wifiDohId = if (getDnsStateOnWifi() == Constants.DNS_MODE_DOH) getDnsHostnameOnWifi().orEmpty() else null,
+    mobileDohId = if (getDnsStateOnMobile() == Constants.DNS_MODE_DOH) getDnsHostnameOnMobile().orEmpty() else null
 )
 
 internal fun WifiDnsRule.toAutomationRule(): AutomationRule? =
@@ -47,6 +49,7 @@ internal fun WifiDnsRule.toAutomationRule(): AutomationRule? =
             id = rule.id,
             matcher = matcher,
             action = if (rule.actionMode == Constants.WIFI_DNS_ACTION_DEFAULT) WifiRuleAction.Default
+                else if (rule.actionMode == Constants.DNS_MODE_DOH) WifiRuleAction.Doh(rule.dnsHostname.orEmpty())
                 else WifiRuleAction.Set(automationTarget(rule.actionMode, rule.dnsHostname))
         )
     }
