@@ -16,11 +16,13 @@ def check_capture(data):
 
 def restored_dns(metrics):
     results = []
-    for phase in ("stop", "client-loss"):
-        match = re.search(rf"strictDns={phase} uncachedA=ok elapsedMs=(\d+)\b", metrics)
+    for phase in ("baseline", "stop", "client-loss"):
+        match = re.search(rf"strictDns={phase} uncachedA=ok elapsedMs=(\d+) attempts=(\d+)\b", metrics)
         if not match:
             raise ValueError("Missing uncached strict DNS answer after " + phase)
-        results.append(f"Strict DNS after {phase}, uncached IPv4 answer in {match[1]} ms")
+        if not (0 <= int(match[1]) <= 30000 and 1 <= int(match[2]) <= 3):
+            raise ValueError("Strict DNS recovery outside the allowed bound: " + phase)
+        results.append(f"Strict DNS {phase}: uncached IPv4 answer in {match[1]} ms, attempts={match[2]}")
     return results
 
 

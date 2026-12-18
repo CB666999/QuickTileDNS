@@ -35,10 +35,14 @@ class DependencyTests(unittest.TestCase):
 class ProbeTests(unittest.TestCase):
     def test_strict_dns_must_answer_after_both_recovery_paths(self):
         from check_probe import restored_dns
-        stop = "strictDns=stop uncachedA=ok elapsedMs=102"
-        lost = "strictDns=client-loss uncachedA=ok elapsedMs=120"
-        self.assertEqual(len(restored_dns(stop + "\n" + lost)), 2)
-        for metrics in ("", stop, lost, stop + "\n" + stop, stop + "\n" + lost.replace("ok", "failed")):
+        base = "strictDns=baseline uncachedA=ok elapsedMs=90 attempts=1"
+        stop = "strictDns=stop uncachedA=ok elapsedMs=102 attempts=1"
+        lost = "strictDns=client-loss uncachedA=ok elapsedMs=120 attempts=2"
+        valid = "\n".join((base, stop, lost))
+        self.assertEqual(len(restored_dns(valid)), 3)
+        for metrics in ("", stop, lost, base + "\n" + stop, stop + "\n" + lost,
+                        valid.replace("elapsedMs=120", "elapsedMs=30001"),
+                        valid.replace("attempts=2", "attempts=4"), valid.replace("uncachedA=ok", "uncachedA=failed")):
             with self.assertRaises(ValueError):
                 restored_dns(metrics)
 

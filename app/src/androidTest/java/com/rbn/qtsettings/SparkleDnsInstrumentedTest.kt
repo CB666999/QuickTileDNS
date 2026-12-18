@@ -69,6 +69,14 @@ class SparkleDnsInstrumentedTest {
         try {
             shell("appops set ${app.packageName} ACTIVATE_VPN allow")
             assertNull(VpnService.prepare(app))
+            val weekly = InstrumentationRegistry.getArguments().getString("weekly") == "true"
+            if (weekly) {
+                // Establish that the emulator and the exact native upstream actually work
+                // before changing VPN routing. Never bypass strict DNS for this control.
+                assertTrue(Settings.Global.putString(resolver, PRIVATE_DNS_SPECIFIER, target.value))
+                assertTrue(Settings.Global.putString(resolver, PRIVATE_DNS_MODE, "hostname"))
+                verifyRestoredDns(cm, target.value, "baseline", "my.nextdns.io")
+            }
             // This scenario specifically tests borrowing Android DNS and the recovery lease.
             assertTrue(SparkleBridge.setKeepStrict(app, false))
             Blocklist.ensureLoaded(app)
@@ -143,7 +151,6 @@ class SparkleDnsInstrumentedTest {
             awaitState("Local block missing from history") {
                 QueryLog.snapshot().any { it.domain == domain && it.status == QueryStatus.BLOCKED }
             }
-            val weekly = InstrumentationRegistry.getArguments().getString("weekly") == "true"
             if (weekly) weeklyProbe(dns, domain)
             SparkleBridge.setEnabled(app, false)
             assertTrue(SparkleBridge.stop(app))
@@ -196,6 +203,7 @@ class SparkleDnsInstrumentedTest {
     // Require a fresh answer before the next test phase changes the network again.
     private fun verifyRestoredDns(cm: ConnectivityManager, host: String, phase: String, name: String) {
         val start = SystemClock.elapsedRealtime()
+        val deadline = start + 30_000
         awaitState("Strict DNS route missing after $phase") {
             val active = cm.activeNetwork ?: return@awaitState false
             val links = cm.getLinkProperties(active) ?: return@awaitState false
@@ -203,25 +211,53 @@ class SparkleDnsInstrumentedTest {
                 links.isPrivateDnsActive && links.privateDnsServerName == host
         }
         val network = requireNotNull(cm.activeNetwork)
-        val result = CompletableFuture<Boolean>()
-        DnsResolver.getInstance().query(
-            network, name, DnsResolver.TYPE_A,
-            DnsResolver.FLAG_NO_CACHE_LOOKUP or DnsResolver.FLAG_NO_CACHE_STORE,
-            Executor { it.run() }, null, object : DnsResolver.Callback<List<InetAddress>> {
-                override fun onAnswer(answer: List<InetAddress>, rcode: Int) {
-                    result.complete(rcode == 0 && answer.any {
-                        it is Inet4Address && !it.isAnyLocalAddress && !it.isLoopbackAddress
-                    })
+        fun assertNativeRoute() {
+            assertEquals("Physical network changed after $phase", network, cm.activeNetwork)
+            val links = requireNotNull(cm.getLinkProperties(network))
+            assertTrue("Strict DNS became inactive after $phase", links.isPrivateDnsActive)
+            assertEquals(host, links.privateDnsServerName)
+            assertFalse(cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != false)
+        }
+        var attempt = 0
+        while (SystemClock.elapsedRealtime() < deadline && attempt < 3) {
+            assertNativeRoute()
+            attempt++
+            val result = CompletableFuture<Boolean>()
+            val cancel = android.os.CancellationSignal()
+            DnsResolver.getInstance().query(
+                network, name, DnsResolver.TYPE_A,
+                DnsResolver.FLAG_NO_CACHE_LOOKUP or DnsResolver.FLAG_NO_CACHE_STORE,
+                Executor { it.run() }, cancel, object : DnsResolver.Callback<List<InetAddress>> {
+                    override fun onAnswer(answer: List<InetAddress>, rcode: Int) {
+                        result.complete(rcode == 0 && answer.any {
+                            it is Inet4Address && !it.isAnyLocalAddress && !it.isLoopbackAddress
+                        })
+                    }
+                    override fun onError(error: DnsResolver.DnsException) {
+                        result.completeExceptionally(error)
+                    }
                 }
-                override fun onError(error: DnsResolver.DnsException) {
-                    result.completeExceptionally(error)
-                }
+            )
+            try {
+                val remaining = (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(1)
+                val success = result.get(minOf(remaining, 8_000L), TimeUnit.MILLISECONDS)
+                assertTrue("No fresh IPv4 answer after $phase", success)
+                assertNativeRoute()
+                val elapsed = SystemClock.elapsedRealtime() - start
+                assertTrue("DNS recovery exceeded 30 seconds after $phase", elapsed <= 30_000)
+                android.util.Log.i("QtWeekly", "strictDns=$phase uncachedA=ok elapsedMs=$elapsed attempts=$attempt")
+                return
+            } catch (e: java.util.concurrent.TimeoutException) {
+                android.util.Log.w("QtWeekly", "strictDns=$phase attempt=$attempt timeout")
+            } catch (e: java.util.concurrent.ExecutionException) {
+                if (e.cause !is DnsResolver.DnsException) throw e
+                android.util.Log.w("QtWeekly", "strictDns=$phase attempt=$attempt resolverError")
+            } finally {
+                cancel.cancel()
             }
-        )
-        assertTrue("No fresh IPv4 answer after $phase", result.get(20, TimeUnit.SECONDS))
-        assertEquals(network, cm.activeNetwork)
-        assertEquals(host, cm.getLinkProperties(network)?.privateDnsServerName)
-        android.util.Log.i("QtWeekly", "strictDns=$phase uncachedA=ok elapsedMs=${SystemClock.elapsedRealtime() - start}")
+            SystemClock.sleep(200)
+        }
+        fail("No uncached strict DNS answer after $phase within 30 seconds (attempts=$attempt)")
     }
 
     private fun weeklyProbe(dns: InetAddress, domain: String) {
