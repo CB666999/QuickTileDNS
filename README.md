@@ -8,6 +8,7 @@ This is a clean source snapshot of the experimental IPv4 full-tunnel implementat
 
 - Private DNS quick settings tile and existing QuickTile settings.
 - NextDNS (enter your own profile hostname), Quad9 and other supported resolvers.
+- Select DNS-over-TLS (DoT) or DNS-over-HTTPS (DoH) per provider in System und Sicherung while the local VPN is stopped. The previous automatic defaults are preserved; other providers require a validated HTTPS URL and IPv4 bootstrap for DoH. Switching transports retains custom endpoints and does not change native Android Private DNS outside the VPN. There is no unencrypted transport fallback.
 - Local filter lists and allowlist, without a separate filtering server.
 - Experimental IPv4 full tunnel with local UDP/TCP DNS interception and protected forwarding; IPv6 is blocked while the VPN is active.
 - Known external encrypted DNS endpoints and DNS-over-TLS are blocked while active. Arbitrary app-owned DoH over ordinary HTTPS cannot be completely distinguished.
@@ -24,6 +25,8 @@ python3 scripts/check_security.py
 python3 -m unittest discover -s scripts -p 'test_weekly.py'
 ./gradlew :sparkle:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
 ```
+
+GitHub Actions runs two independent emulator validations for each of DoT and DoH.
 
 Debug APKs are for testing, not production releases. The full-tunnel transport is experimental; emulator tests and actual Samsung/Android network-change, DNS, IPv6 and recovery tests are required before claiming leak protection or release readiness.
 

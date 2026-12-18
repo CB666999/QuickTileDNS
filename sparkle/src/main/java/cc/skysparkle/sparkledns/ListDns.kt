@@ -6,7 +6,7 @@ import java.io.IOException
 import java.net.InetAddress
 import java.net.UnknownHostException
 
-/** Refresh jobs can run without a VPN. Resolve list and redirect hosts through the same DoH profile. */
+/** Refresh jobs can run without a VPN. Resolve list and redirect hosts through the same encrypted DNS profile. */
 internal class ListDns(private val context: Context) : Dns {
     override fun lookup(hostname: String): List<InetAddress> {
         val provider = Prefs(context).resolve()

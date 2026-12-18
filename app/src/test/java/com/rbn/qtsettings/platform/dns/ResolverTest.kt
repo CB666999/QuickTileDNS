@@ -50,6 +50,31 @@ class ResolverTest {
         assertEquals("", Prefs(app).resolve().url)
     }
 
+    @Test fun protocolChoicePersistsPerHostWithoutLosingEndpoint() {
+        val prefs = Prefs(app)
+        val next = "abc123.dns.nextdns.io"
+        assertFalse(requireNotNull(prefs.provider(next)).isDot)
+        assertTrue(prefs.setTransport(next.uppercase() + ".", DnsTransport.DOT))
+        assertEquals("tls://$next:853", Prefs(app).provider(next)?.url)
+        prefs.quickTileNextDnsProfile = "abc123"
+        assertTrue(prefs.resolve().isDot)
+        assertFalse(requireNotNull(prefs.provider("dns.quad9.net")).isDot)
+        assertTrue(prefs.setTransport(next, DnsTransport.DOH))
+        assertEquals("https://dns.nextdns.io/abc123", prefs.resolve().url)
+        assertFalse(prefs.setTransport(host, DnsTransport.DOH))
+        assertTrue(requireNotNull(prefs.provider(host)).isDot)
+        assertTrue(prefs.configure(host, endpoint, "192.0.2.1,192.0.2.2"))
+        assertTrue(prefs.setTransport(host, DnsTransport.DOT))
+        assertTrue(requireNotNull(prefs.provider(host)).isDot)
+        assertEquals(endpoint, prefs.httpsProvider(host)?.url)
+        assertTrue(prefs.setTransport(host, DnsTransport.DOH))
+        assertEquals(endpoint, Prefs(app).provider(host)?.url)
+        assertEquals(listOf("192.0.2.1", "192.0.2.2"), prefs.provider(host)?.bootstrap)
+        prefs.resetEndpoint(host)
+        assertTrue(requireNotNull(prefs.provider(host)).isDot)
+        assertFalse(prefs.setTransport("https://invalid.example", DnsTransport.DOT))
+    }
+
     @Test fun invalidResolversStayDisabled() {
         for (ip in listOf("", "dns.example", "1.2.3.400", "::1", "127.0.0.1", "1.1.1.1,wrong"))
             assertNull(ResolverCatalog.custom(host, endpoint, ip))

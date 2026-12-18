@@ -3,6 +3,8 @@ package cc.skysparkle.sparkledns
 import android.content.Context
 import androidx.core.content.edit
 
+enum class DnsTransport { DOT, DOH }
+
 class Prefs(context: Context) {
     private val sp = context.applicationContext.getSharedPreferences("doh", Context.MODE_PRIVATE)
 
@@ -56,35 +58,64 @@ class Prefs(context: Context) {
         putString("quicktile_nextdns_profile", ResolverCatalog.profile(host).orEmpty())
     }
 
-    fun provider(host: String): DohProvider? {
+    fun httpsProvider(host: String): DohProvider? {
         ResolverCatalog.standard(host)?.let { return it }
         if (!ResolverCatalog.valid(host)) return null
         val key = ResolverCatalog.key(host)
-        if (!sp.contains("endpoint:$key")) return ResolverCatalog.automatic(host)
         return ResolverCatalog.custom(host, sp.getString("endpoint:$key", "").orEmpty(),
             sp.getString("bootstrap:$key", "").orEmpty())
     }
 
+    fun transportChoice(host: String): DnsTransport? =
+        sp.getString("transport:${ResolverCatalog.key(host)}", null)?.let { value ->
+            DnsTransport.entries.firstOrNull { it.name == value }
+        }
+
+    fun setTransport(host: String, transport: DnsTransport): Boolean {
+        val candidate = when (transport) {
+            DnsTransport.DOT -> ResolverCatalog.dot(host)
+            DnsTransport.DOH -> httpsProvider(host)
+        }
+        if (candidate == null) return false
+        return sp.edit().putString("transport:${ResolverCatalog.key(host)}", transport.name).commit()
+    }
+
+    fun clearTransportChoice(host: String) {
+        sp.edit { remove("transport:${ResolverCatalog.key(host)}") }
+    }
+
+    fun provider(host: String): DohProvider? {
+        if (!ResolverCatalog.valid(host)) return null
+        val key = ResolverCatalog.key(host)
+        return when (transportChoice(host)) {
+            DnsTransport.DOT -> ResolverCatalog.dot(host)
+            DnsTransport.DOH -> httpsProvider(host)
+            null -> if (sp.contains("transport:$key")) null
+                else if (sp.contains("endpoint:$key")) httpsProvider(host)
+                else ResolverCatalog.automatic(host)
+        }
+    }
+
     fun resetEndpoint(host: String) {
         val key = ResolverCatalog.key(host)
-        sp.edit { remove("endpoint:$key"); remove("bootstrap:$key") }
+        sp.edit { remove("endpoint:$key"); remove("bootstrap:$key"); remove("transport:$key") }
     }
 
     fun configure(host: String, endpoint: String, ips: String): Boolean {
         val server = ResolverCatalog.custom(host, endpoint, ips) ?: return false
         val key = ResolverCatalog.key(host)
-        sp.edit {
-            putString("endpoint:$key", server.url)
-            putString("bootstrap:$key", server.bootstrap.joinToString(","))
-        }
-        return true
+        return sp.edit()
+            .putString("endpoint:$key", server.url)
+            .putString("bootstrap:$key", server.bootstrap.joinToString(","))
+            .putString("transport:$key", DnsTransport.DOH.name)
+            .commit()
     }
 
     fun resolve(): DohProvider {
         val host = sp.getString("selected_resolver", null)
         val server = if (host != null) provider(host) else quickTileNextDnsProfile
             .takeIf { it.matches(Regex("[a-fA-F0-9]{6}")) }
-            ?.let { ResolverCatalog.standard("$it.dns.nextdns.io") }
+            ?.let { provider("$it.dns.nextdns.io") }
         return server ?: DohProvider("unset", "DNS", "")
     }
 

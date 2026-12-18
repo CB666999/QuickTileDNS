@@ -32,8 +32,9 @@ object ResolverCatalog {
         }
     }
 
-    fun automatic(host: String): DohProvider? {
-        standard(host)?.let { return it }
+    fun automatic(host: String): DohProvider? = standard(host) ?: dot(host)
+
+    fun dot(host: String): DohProvider? {
         if (!valid(host)) return null
         val name = key(host)
         return DohProvider("dot:$name", name, "tls://$name:853")

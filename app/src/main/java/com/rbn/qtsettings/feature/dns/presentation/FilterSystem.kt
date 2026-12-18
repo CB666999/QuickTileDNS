@@ -92,33 +92,59 @@ internal fun FilterSystem(connect: () -> Unit, close: () -> Unit, onGrantSetting
         Text(provider ?: "Kein fester Anbieter")
         val tunnelOpen = DohVpnService.startingOrActive
         var saved by remember(provider) { mutableStateOf(provider?.let(prefs::provider)) }
-        if (provider != null && ResolverCatalog.valid(provider) && ResolverCatalog.standard(provider) == null) {
-            var endpoint by remember(provider) { mutableStateOf(saved?.takeUnless { it.isDot }?.url ?: "https://$provider/dns-query") }
-            var ips by remember(provider) { mutableStateOf(saved?.bootstrap?.joinToString(", ").orEmpty()) }
-            Text("Optionales DNS-over-HTTPS für $provider", style = MaterialTheme.typography.titleMedium)
-            Text("Standard ist DoT. Nur der Servername wird über Quad9 (DoH) aufgelöst. Mit eigener DoH-URL und Start-IP entfällt diese Abfrage.")
-            OutlinedTextField(endpoint, { endpoint = it }, singleLine = true, enabled = active == null,
-                label = { Text("DoH-URL mit Pfad, ohne Zugangsdaten") })
-            OutlinedTextField(ips, { ips = it }, singleLine = true, enabled = active == null,
-                label = { Text("Start-IPv4, durch Komma getrennt") })
-            if (saved?.isDot == false && active == null) {
-                TextButton(onClick = {
-                    prefs.resetEndpoint(provider)
-                    saved = prefs.provider(provider)
-                    ips = ""
-                    message = "Automatisches DoT ausgewählt"
-                }) { Text("Wieder DoT verwenden") }
-            }
-            val candidate = ResolverCatalog.custom(provider, endpoint, ips)
-            if (active != null) Text("Zum Bearbeiten zuerst den lokalen Filter ausschalten.")
-            else if (ips.isNotBlank() && candidate == null) Text("HTTPS-Adresse und mindestens eine IPv4 des DoH-Servers angeben.")
-            TextButton(onClick = {
-                if (gateway.read() == current && prefs.configure(provider, endpoint, ips)) {
+        if (provider != null && ResolverCatalog.valid(provider)) {
+            val editable = active == null && !tunnelOpen
+            var https by remember(provider) { mutableStateOf(prefs.httpsProvider(provider)) }
+            Text("DNS-Protokoll im VPN", style = MaterialTheme.typography.titleMedium)
+            fun selectTransport(transport: DnsTransport) {
+                if (gateway.read() == current && !DohVpnService.startingOrActive &&
+                    prefs.setTransport(provider, transport)) {
                     prefs.select(provider)
                     saved = prefs.provider(provider)
-                    message = "Gespeichert · jetzt DNS-Filter aktivieren"
-                } else message = "Anbieter und Angaben prüfen"
-            }, enabled = active == null && candidate != null && candidate != saved) { Text("DoH speichern") }
+                    message = "Gespeichert · ${saved?.protocolName}"
+                } else message = "Anbieter oder VPN-Status prüfen"
+            }
+            FilterChip(selected = saved?.isDot == true, enabled = editable,
+                onClick = { selectTransport(DnsTransport.DOT) },
+                label = { Text("DNS-over-TLS (DoT)") })
+            FilterChip(selected = saved != null && saved?.isDot == false, enabled = editable && https != null,
+                onClick = { selectTransport(DnsTransport.DOH) },
+                label = { Text("DNS-over-HTTPS (DoH)") })
+            Text("Die Auswahl gilt für den lokalen DNS-Filter und dessen Listenabfragen. Ohne VPN bleibt Androids privates DNS unverändert.")
+            if (!editable) Text("Zum Wechseln zuerst den lokalen Filter ausschalten.")
+            if (ResolverCatalog.standard(provider) == null) {
+                var endpoint by remember(provider) { mutableStateOf(https?.url ?: "https://$provider/dns-query") }
+                var ips by remember(provider) { mutableStateOf(https?.bootstrap?.joinToString(", ").orEmpty()) }
+                Text("Eigener DoH-Endpunkt", style = MaterialTheme.typography.titleMedium)
+                Text("Für DoH bitte URL und Start-IPv4 des Servers angeben. DoT nutzt eine verschlüsselte Quad9-Startabfrage für den Servernamen.")
+                OutlinedTextField(endpoint, { endpoint = it }, singleLine = true, enabled = editable,
+                    label = { Text("DoH-URL mit Pfad, ohne Zugangsdaten") })
+                OutlinedTextField(ips, { ips = it }, singleLine = true, enabled = editable,
+                    label = { Text("Start-IPv4, durch Komma getrennt") })
+                if (https != null) TextButton(enabled = editable, onClick = {
+                    if (gateway.read() == current && !DohVpnService.startingOrActive) {
+                        prefs.resetEndpoint(provider)
+                        https = null
+                        saved = prefs.provider(provider)
+                        ips = ""
+                        message = "DoH-Endpunkt entfernt · DoT ausgewählt"
+                    }
+                }) { Text("DoH-Endpunkt entfernen") }
+                val candidate = ResolverCatalog.custom(provider, endpoint, ips)
+                if (editable && ips.isNotBlank() && candidate == null)
+                    Text("HTTPS-Adresse und mindestens eine IPv4 des DoH-Servers angeben.")
+                TextButton(onClick = {
+                    if (gateway.read() == current && !DohVpnService.startingOrActive &&
+                        prefs.configure(provider, endpoint, ips)) {
+                        prefs.select(provider)
+                        https = prefs.httpsProvider(provider)
+                        saved = prefs.provider(provider)
+                        message = "Gespeichert · DoH ausgewählt"
+                    } else message = "Anbieter und Angaben prüfen"
+                }, enabled = editable && candidate != null && (candidate != https || saved?.isDot == true)) {
+                    Text("DoH speichern und auswählen")
+                }
+            }
         }
         Text("VPN-Freigabe · " + if (VpnService.prepare(context) == null) "erteilt" else "ausstehend")
         Text("Systemzugriff · " + if (gateway.hasPermission()) "erteilt" else "fehlt")

@@ -57,6 +57,6 @@ cleanup() {
   adb shell dumpsys battery reset
 }
 trap cleanup EXIT
-timeout 300 adb shell am instrument -w -e weekly true -e class com.rbn.qtsettings.SparkleDnsInstrumentedTest "$runner" | tee audit/device.txt
+timeout 300 adb shell am instrument -w -e weekly true -e transport "${1:-doh}" -e class com.rbn.qtsettings.SparkleDnsInstrumentedTest "$runner" | tee audit/device.txt
 grep -Fq 'OK (1 test)' audit/device.txt
 wait "$server"

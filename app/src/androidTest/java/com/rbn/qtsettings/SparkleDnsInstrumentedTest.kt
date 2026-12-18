@@ -11,6 +11,9 @@ import android.provider.Settings
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import cc.skysparkle.sparkledns.Blocklist
+import cc.skysparkle.sparkledns.DnsTransport
+import cc.skysparkle.sparkledns.Prefs
+import cc.skysparkle.sparkledns.isDot
 import cc.skysparkle.sparkledns.DnsMessage
 import cc.skysparkle.sparkledns.DohVpnService
 import cc.skysparkle.sparkledns.QueryLog
@@ -63,6 +66,10 @@ class SparkleDnsInstrumentedTest {
         val gateway = AndroidDnsSystemGateway(app)
         val oldStrict = SparkleBridge.keepStrict(app)
         val target = DnsTarget.Hostname("abc123.dns.nextdns.io")
+        val prefs = Prefs(app)
+        val previousTransport = prefs.transportChoice(target.value)
+        val transport = if (InstrumentationRegistry.getArguments().getString("transport") == "dot")
+            DnsTransport.DOT else DnsTransport.DOH
         val domain = "local-block.example.org"
         val dns = InetAddress.getByName("10.111.222.2")
         shell("pm grant ${app.packageName} android.permission.WRITE_SECURE_SETTINGS")
@@ -82,11 +89,13 @@ class SparkleDnsInstrumentedTest {
             Blocklist.ensureLoaded(app)
             assertTrue(Blocklist.addCustom(app, domain))
             SparkleBridge.setEnabled(app, true)
+            assertTrue(prefs.setTransport(target.value, transport))
             assertEquals(SystemQuickActionResult.SUCCESS, SystemQuickActions.setActiveDns(app, target.value))
             awaitState("VPN failed to become the DNS network") {
                 DohVpnService.active.value != null &&
                     cm.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
             }
+            assertEquals(transport == DnsTransport.DOT, requireNotNull(DohVpnService.active.value).isDot)
             assertEquals(target, gateway.read())
             assertTrue("Fresh resolver probe", DohVpnService.checkSystemRoute())
             assertTrue("Second probe must not reuse a cached response", DohVpnService.checkSystemRoute())
@@ -191,6 +200,8 @@ class SparkleDnsInstrumentedTest {
             SparkleBridge.stop(app)
             RecoveryLease.release(app)
             SparkleBridge.setKeepStrict(app, oldStrict)
+            if (previousTransport == null) prefs.clearTransportChoice(target.value)
+            else prefs.setTransport(target.value, previousTransport)
             QueryLog.enableRecording(false)
             Blocklist.removeCustom(app, domain)
             Settings.Global.putString(resolver, PRIVATE_DNS_SPECIFIER, oldHost)
