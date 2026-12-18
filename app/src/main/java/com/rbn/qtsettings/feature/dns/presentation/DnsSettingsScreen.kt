@@ -98,10 +98,19 @@ private fun dnsStatus(state: DnsSettingsState): DnsStatus {
     val provider = (active as? DnsTarget.Hostname)?.let { target ->
         state.settings.providers.find { it.target.value.equals(target.value, ignoreCase = true) }
     }
+    state.activeResolver?.let { resolver ->
+        // The native hostname can remain set for recovery while DoH is running.
+        val actualIcon = if (state.activeDohId != null || active !is DnsTarget.Hostname)
+            painterResource(R.drawable.ic_dns_on) else icon
+        return DnsStatus(resolver.statusName(), resolver.url, actualIcon)
+    }
+    state.tunnelStatus?.let { pending ->
+        return DnsStatus("DNS", pending, painterResource(R.drawable.ic_dns_on))
+    }
     return when (active) {
         DnsTarget.Off -> DnsStatus(stringResource(R.string.dns_state_off), null, icon)
         DnsTarget.Automatic -> DnsStatus(stringResource(R.string.dns_state_auto), null, icon)
-        is DnsTarget.Hostname -> DnsStatus(provider?.name ?: active.value, provider?.let { active.value }, icon)
+        is DnsTarget.Hostname -> DnsStatus("${provider?.name ?: active.value} (DoT)", active.value, icon)
         null -> DnsStatus(stringResource(R.string.dns_status_unavailable), null, icon)
     }
 }

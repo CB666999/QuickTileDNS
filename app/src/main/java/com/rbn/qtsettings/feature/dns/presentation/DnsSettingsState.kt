@@ -2,6 +2,8 @@ package com.rbn.qtsettings.feature.dns.presentation
 
 import cc.skysparkle.sparkledns.DnsTransport
 import cc.skysparkle.sparkledns.CustomServer
+import cc.skysparkle.sparkledns.DohProvider
+import cc.skysparkle.sparkledns.protocolName
 import com.rbn.qtsettings.data.DnsHostnameEntry
 import com.rbn.qtsettings.data.DnsHostnamePolicy
 import com.rbn.qtsettings.feature.dns.domain.*
@@ -11,8 +13,29 @@ data class DnsSettingsState(
     val active: DnsTarget? = null,
     val hasPermission: Boolean = false,
     val dohProfiles: List<CustomServer> = emptyList(),
-    val selectedDohId: String? = null
-)
+    val selectedDohId: String? = null,
+    val activeResolver: DohProvider? = null,
+    val tunnelStatus: String? = null
+) {
+    // Selection is not evidence that the route is active. The service reports
+    // the actual resolver, including independent profiles with native DNS Off.
+    val activeDohId: String? get() = dohProfiles.firstOrNull {
+        it.id == selectedDohId && it.url == activeResolver?.url
+    }?.id
+
+    val activeNativeTarget: DnsTarget? get() = when {
+        tunnelStatus != null && activeResolver == null -> null
+        activeDohId != null -> null
+        activeResolver != null && active !is DnsTarget.Hostname -> null
+        else -> active
+    }
+}
+
+/** Protocol and endpoint are taken from the established tunnel, never a preference. */
+internal fun DohProvider.statusName(): String {
+    val suffix = " ($protocolName)"
+    return if (name.endsWith(suffix, ignoreCase = true)) name else name + suffix
+}
 
 data class DnsEditorState(
     val visible: Boolean = false,

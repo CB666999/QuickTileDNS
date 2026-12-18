@@ -34,10 +34,14 @@ class DnsSettingsViewModel(
     init {
         refresh()
         viewModelScope.launch { store.state.collect { settings -> mutableState.update { it.copy(settings = settings) } } }
+        viewModelScope.launch { DohVpnService.active.collect { refresh() } }
+        viewModelScope.launch { DohVpnService.status.collect { refresh() } }
     }
     fun refresh() {
         mutableState.update { it.copy(settings = store.read(), active = actions.read(), hasPermission = actions.hasPermission(),
-            dohProfiles = resolverPrefs?.dohProfiles().orEmpty(), selectedDohId = resolverPrefs?.selectedDohId()) }
+            dohProfiles = resolverPrefs?.dohProfiles().orEmpty(), selectedDohId = resolverPrefs?.selectedDohId(),
+            activeResolver = DohVpnService.active.value,
+            tunnelStatus = DohVpnService.status.value.takeIf { DohVpnService.startingOrActive }) }
     }
     fun onAction(action: DnsSettingsAction) {
         when (action) {

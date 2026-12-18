@@ -69,7 +69,7 @@ fun DnsProvidersScreen(
                         onCheckedChange = {
                             onAction(if (off) DnsSettingsAction.ToggleOff(it) else DnsSettingsAction.ToggleAuto(it))
                         },
-                        isActive = state.active == target,
+                        isActive = state.activeNativeTarget == target,
                         activeLabel = stringResource(R.string.dns_active),
                         activateLabel = stringResource(R.string.dns_set_active_mode, label),
                         onActivate = { onAction(DnsSettingsAction.Activate(target)) },
@@ -90,7 +90,7 @@ fun DnsProvidersScreen(
                     DnsHostnameList(
                         entries = entries,
                         sortMode = sortMode,
-                        activeDnsHostname = (state.active as? DnsTarget.Hostname)?.value,
+                        activeDnsHostname = (state.activeNativeTarget as? DnsTarget.Hostname)?.value,
                         scrollState = scroll,
                         scrollViewport = viewport,
                         onSelectionChanged = { id, selected -> onAction(DnsSettingsAction.Selected(id, selected)) },
@@ -122,7 +122,7 @@ fun DnsProvidersScreen(
                     val selected = state.selectedDohId == profile.id
                     DnsHostnameRow(
                         entry = DnsHostnameEntry(profile.id, profile.name, profile.url, false, selected, null),
-                        isActive = selected, isDragged = false, reorderEnabled = false,
+                        isActive = state.activeDohId == profile.id, isDragged = false, reorderEnabled = false,
                         canMoveUp = false, canMoveDown = false,
                         onSelectionChanged = { onAction(DnsSettingsAction.SelectDoh(if (it) profile.id else null)) },
                         onSetActiveClicked = { onAction(DnsSettingsAction.SelectDoh(profile.id)) },

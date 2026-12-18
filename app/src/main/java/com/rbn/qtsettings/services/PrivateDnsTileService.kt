@@ -86,6 +86,9 @@ class PrivateDnsTileService : TileService() {
             cc.skysparkle.sparkledns.DohVpnService.active.collectLatest { updateTile() }
         }
         scope.launch {
+            cc.skysparkle.sparkledns.DohVpnService.status.collectLatest { updateTile() }
+        }
+        scope.launch {
             dnsRevert.remainingSeconds.collectLatest { remaining ->
                 if (remaining == null) updateTile() else renderSubtitle(remaining)
             }
@@ -356,10 +359,22 @@ class PrivateDnsTileService : TileService() {
         val independent = resolverConfig.dohProfiles().firstOrNull {
             it.id == resolverConfig.selectedDohId() && it.url == activeDoh?.url
         }
-        if (independent != null) {
+        if (activeDoh != null) {
             tile.state = Tile.STATE_ACTIVE
-            tile.label = independent.label.take(15)
-            tile.subtitle = "DoH"
+            val name = independent?.label ?: activeDoh.name
+            tile.label = if (name.length > 15) name.take(12) + "..." else name
+            if (dnsRevert.remainingSeconds.value == null) tile.subtitle = activeDoh.protocolName
+            val host = (dnsActions.read() as? DnsTarget.Hostname)?.value
+            tile.icon = Icon.createWithResource(this,
+                if (independent != null || host == null) R.drawable.ic_dns_on else getDnsIcon(host))
+            tile.updateTile()
+            return
+        }
+        if (cc.skysparkle.sparkledns.DohVpnService.startingOrActive) {
+            tile.state = Tile.STATE_INACTIVE
+            tile.label = "DNS"
+            if (dnsRevert.remainingSeconds.value == null)
+                tile.subtitle = cc.skysparkle.sparkledns.DohVpnService.status.value
             tile.icon = Icon.createWithResource(this, R.drawable.ic_dns_on)
             tile.updateTile()
             return
@@ -400,8 +415,8 @@ class PrivateDnsTileService : TileService() {
                     tile.label = getString(R.string.dns_state_on_with_host)
                 }
                 tile.icon = Icon.createWithResource(this, getDnsIcon(currentActualHostname))
-                if (dnsRevert.remainingSeconds.value == null && activeDoh != null) {
-                    tile.subtitle = activeDoh.protocolName
+                if (dnsRevert.remainingSeconds.value == null) {
+                    tile.subtitle = "DoT"
                 }
                 if (currentActualHostname.isNullOrBlank() && PermissionUtils.hasWriteSecureSettingsPermission(
                         this
