@@ -287,6 +287,17 @@ class SparkleDnsInstrumentedTest {
                 " dnsServers=${links?.dnsServers?.size ?: 0}")
         }
         routeDiagnostic("routeReady")
+        // A restored strict DNS setting is not sufficient: Android must also
+        // validate the physical network before its resolver can answer.
+        // Keep the 30-second deadline and never fall back to unencrypted DNS.
+        while (SystemClock.elapsedRealtime() < deadline &&
+            cm.getNetworkCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) != true) {
+            assertEquals("Physical network changed after $phase", network, cm.activeNetwork)
+            SystemClock.sleep(200)
+        }
+        routeDiagnostic("validationReady")
+        assertTrue("Physical network never validated strict DNS after $phase",
+            cm.getNetworkCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true)
         fun assertNativeRoute() {
             assertEquals("Physical network changed after $phase", network, cm.activeNetwork)
             val links = requireNotNull(cm.getLinkProperties(network))
