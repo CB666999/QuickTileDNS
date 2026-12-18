@@ -16,7 +16,10 @@ internal class NativeDnsRevalidation(private val startedAt: Long) {
         physicalDefault: Boolean, strictValidated: Boolean
     ): Decision {
         if (!sameStrictSelection || newSession) return Decision.CANCELLED
-        if (physicalDefault && strictValidated) return Decision.READY
+        // Validation flags can survive the VPN handover while the resolver is stale.
+        // Request at least one fresh strict-DNS evaluation on the physical default.
+        if (physicalDefault && strictValidated && attempts > 0 &&
+            lastAttemptAt?.let { now - it >= 7_000L } == true) return Decision.READY
         if (now - startedAt >= 23_000L) return Decision.EXPIRED
         if (!physicalDefault || now - startedAt < 750L || attempts >= 3)
             return Decision.WAIT
