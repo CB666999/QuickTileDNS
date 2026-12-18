@@ -171,7 +171,7 @@ class DnsSettingsViewModel(
                 setEditor(draft.copy(transportError = R.string.dns_transport_stop_vpn))
                 return
             }
-            if (resolverPrefs?.saveDohProfile(draft.standaloneId, name, draft.dohUrl, draft.bootstrap) != true) {
+            if (resolverPrefs?.saveDohProfile(draft.standaloneId, name, draft.dohUrl) != true) {
                 setEditor(draft.copy(transportError = R.string.doh_profile_invalid))
                 return
             }
@@ -191,7 +191,7 @@ class DnsSettingsViewModel(
             }
             val saved = when {
                 draft.transport == DnsTransport.DOH && ResolverCatalog.standard(hostname) == null ->
-                    resolverPrefs?.configure(hostname, draft.dohUrl, draft.bootstrap) == true
+                    resolverPrefs?.configure(hostname, draft.dohUrl) == true
                 else -> resolverPrefs?.setTransport(hostname, draft.transport) == true
             }
             if (!saved) {

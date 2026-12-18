@@ -78,7 +78,7 @@ internal class DotTransport(
 
 // Only the resolver's hostname reaches the bootstrap service. A failed
 // bootstrap cannot send the original DNS request to another resolver.
-internal fun bootstrapDot(context: Context, host: String, protect: (Socket) -> Boolean): List<InetAddress> {
+internal fun bootstrapResolver(context: Context, host: String, protect: (Socket) -> Boolean): List<InetAddress> {
     val bootstrap = DohClient(context, requireNotNull(ResolverCatalog.standard("dns.quad9.net")), protect)
     return try {
         val request = DnsMessage.buildQuery(host)

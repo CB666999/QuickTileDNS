@@ -33,7 +33,9 @@ internal fun DnsHostnameActionsMenu(
     onInfoClicked: () -> Unit,
     onEditClicked: () -> Unit,
     onDeleteClicked: () -> Unit,
-    canActivate: Boolean = true
+    canActivate: Boolean = true,
+    canEdit: Boolean = true,
+    independentDoh: Boolean = false
 ) {
     var actionsExpanded by remember(entry.id) { mutableStateOf(false) }
     Box {
@@ -56,7 +58,9 @@ internal fun DnsHostnameActionsMenu(
             DropdownMenuItem(
                 text = {
                     Text(
-                        if (isActive) {
+                        if (independentDoh) {
+                            stringResource(if (isActive) R.string.doh_profile_selected else R.string.doh_profile_select)
+                        } else if (isActive) {
                             stringResource(R.string.dns_active)
                         } else {
                             stringResource(R.string.dns_set_active)
@@ -92,6 +96,7 @@ internal fun DnsHostnameActionsMenu(
                     leadingIcon = {
                         Icon(Icons.Filled.Edit, contentDescription = null)
                     },
+                    enabled = canEdit,
                     onClick = {
                         actionsExpanded = false
                         onEditClicked()
@@ -114,6 +119,7 @@ internal fun DnsHostnameActionsMenu(
                             tint = MaterialTheme.colorScheme.error
                         )
                     },
+                    enabled = canEdit,
                     onClick = {
                         actionsExpanded = false
                         onDeleteClicked()

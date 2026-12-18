@@ -101,7 +101,7 @@ class Prefs(context: Context) {
         sp.edit { remove("endpoint:$key"); remove("bootstrap:$key"); remove("transport:$key") }
     }
 
-    fun configure(host: String, endpoint: String, ips: String): Boolean {
+    fun configure(host: String, endpoint: String, ips: String = ""): Boolean {
         val server = ResolverCatalog.custom(host, endpoint, ips) ?: return false
         val key = ResolverCatalog.key(host)
         return sp.edit()
@@ -113,15 +113,18 @@ class Prefs(context: Context) {
 
     // Independent DoH profiles are never written to Android's Private DNS hostname.
     fun dohProfiles(): List<CustomServer> = CustomServers.decode(sp.getString("doh_profiles", "").orEmpty())
+        // Old independent profiles may contain a manually entered IPv4.
+        // Migrate to URL-only configuration; preserve ID, name and endpoint.
+        .map { it.copy(bootstrap = "") }
         .filter { ResolverCatalog.independent(it) != null }
 
     fun selectedDohId(): String? = sp.getString("selected_doh_profile", null)
 
-    fun saveDohProfile(id: String?, name: String, endpoint: String, addresses: String): Boolean {
+    fun saveDohProfile(id: String?, name: String, endpoint: String): Boolean {
         val entries = dohProfiles()
         if (id != null && entries.none { it.id == id }) return false
         val candidate = CustomServer(id ?: java.util.UUID.randomUUID().toString(),
-            endpoint.trim(), addresses.trim(), label = name.trim())
+            endpoint.trim(), label = name.trim())
         val validated = ResolverCatalog.independent(candidate) ?: return false
         // Store normalized values, including the TLS URL, not a synthetic DoT host.
         val normalized = candidate.copy(url = validated.url, bootstrap = validated.bootstrap.joinToString(","))

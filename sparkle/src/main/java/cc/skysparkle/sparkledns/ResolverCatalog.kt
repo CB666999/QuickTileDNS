@@ -40,9 +40,19 @@ object ResolverCatalog {
         return DohProvider("dot:$name", name, "tls://$name:853")
     }
 
-    fun custom(host: String, endpoint: String, addresses: String): DohProvider? {
+    fun custom(host: String, endpoint: String, addresses: String = ""): DohProvider? {
         if (!valid(host) || standard(host) != null) return null
         return independent(CustomServer(key(host), endpoint, addresses, label = key(host)))
+    }
+
+    /** Literal addresses for established HTTPS resolver hostnames, not URL paths.
+     * Other hostnames are resolved over protected, authenticated Quad9 HTTPS.
+     */
+    fun knownHttpsBootstrap(host: String): List<String> = when (key(host)) {
+        "dns.nextdns.io" -> listOf("45.90.28.0", "45.90.30.0")
+        "dns.quad9.net", "cloudflare-dns.com", "dns.adguard-dns.com", "dns.google" ->
+            standard(host)?.bootstrap.orEmpty()
+        else -> emptyList()
     }
 
     /** Validate a DoH-only profile without requiring or inventing a native DoT name. */
@@ -50,9 +60,9 @@ object ResolverCatalog {
         if (server.id.isBlank() || server.label.isBlank()) return null
         val url = server.url.trim().toHttpUrlOrNull() ?: return null
         if (!url.isHttps || !valid(url.host) || url.username.isNotEmpty() || url.password.isNotEmpty() ||
-            url.fragment != null || url.query != null || url.encodedPath == "/") return null
+            url.fragment != null || url.query != null) return null
         val ips = parseIps(server.bootstrap).distinct()
-        if (ips.size !in 1..8 || ips.any { ip ->
+        if (ips.size > 8 || ips.any { ip ->
             val parts = ip.split('.')
             parts.size != 4 || parts.any { part ->
                 val octet = part.toIntOrNull()

@@ -75,7 +75,7 @@ class SparkleDnsInstrumentedTest {
             assertTrue(Settings.Global.putString(resolver, PRIVATE_DNS_MODE, "off"))
             assertTrue(Settings.Global.putString(resolver, PRIVATE_DNS_SPECIFIER, null))
             assertTrue(prefs.saveDohProfile(null, "Independent NextDNS",
-                "https://dns.nextdns.io/abc123", "45.90.28.0,45.90.30.0"))
+                "https://dns.nextdns.io/abc123"))
             profile = prefs.selectedDohId()
             SparkleBridge.setEnabled(app, true)
             assertTrue(SparkleBridge.startIndependent(app))

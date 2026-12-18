@@ -72,7 +72,10 @@ fun DnsHostnameRow(
     onDragStopped: () -> Unit,
     onDragCancelled: () -> Unit,
     modifier: Modifier = Modifier,
-    canActivate: Boolean = true
+    canActivate: Boolean = true,
+    canSelect: Boolean = true,
+    canEdit: Boolean = true,
+    independentDoh: Boolean = false
 ) {
     var rowCenterY by remember(entry.id) { mutableFloatStateOf(0f) }
     val moveUpLabel = stringResource(R.string.dns_move_up)
@@ -111,6 +114,7 @@ fun DnsHostnameRow(
                 .weight(1f)
                 .toggleable(
                     value = entry.isSelectedForCycle,
+                    enabled = canSelect,
                     role = Role.Checkbox,
                     interactionSource = toggleInteractionSource,
                     indication = null,
@@ -138,7 +142,7 @@ fun DnsHostnameRow(
                         Spacer(modifier = Modifier.width(4.dp))
                         Icon(
                             imageVector = Icons.Filled.CheckCircle,
-                            contentDescription = stringResource(R.string.dns_active),
+                            contentDescription = stringResource(if (independentDoh) R.string.doh_profile_selected else R.string.dns_active),
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(16.dp)
                         )
@@ -169,7 +173,7 @@ fun DnsHostnameRow(
                 }
             }
 
-            Checkbox(checked = entry.isSelectedForCycle, onCheckedChange = null)
+            Checkbox(checked = entry.isSelectedForCycle, onCheckedChange = null, enabled = canSelect)
         }
 
         if (reorderEnabled) {
@@ -211,6 +215,6 @@ fun DnsHostnameRow(
             )
         }
 
-        DnsHostnameActionsMenu(entry, isActive, onSetActiveClicked, onInfoClicked, onEditClicked, onDeleteClicked, canActivate)
+        DnsHostnameActionsMenu(entry, isActive, onSetActiveClicked, onInfoClicked, onEditClicked, onDeleteClicked, canActivate, canEdit, independentDoh)
     }
 }

@@ -132,7 +132,7 @@
     <string name="dns_set_active">Als aktives DNS festlegen</string>
     <string name="dns_active">Aktives DNS</string>
     <string name="dns_custom_entry_badge">Eigener DNS</string>
-    <string name="dns_add_custom_hostname_button">Eigenen Hostnamen hinzufügen</string>
+    <string name="dns_add_custom_hostname_button">Eigenen DNS-Anbieter hinzufügen</string>
     <string name="dns_edit_hostname_title">Hostname bearbeiten</string>
     <string name="dns_add_hostname_title">Hostname hinzufügen</string>
     <string name="dns_hostname_name_label">Anzeigename</string>
@@ -575,12 +575,15 @@
     <string name="dns_transport_bootstrap">Start-IPv4 (durch Komma getrennt)</string>
     <string name="dns_transport_hint">Ohne Filter-VPN bleibt Androids privates DNS unverändert.</string>
     <string name="dns_transport_stop_vpn">Zum Ändern des DNS-Protokolls zuerst den Filter-VPN ausschalten.</string>
-    <string name="dns_transport_invalid">DNS-Protokoll nicht gespeichert. Hostname, HTTPS-URL und Start-IPv4 prüfen.</string>
-    <string name="doh_profiles_title">Eigenständige DoH-Profile</string>
+    <string name="dns_transport_invalid">DNS-Protokoll nicht gespeichert. Hostname oder HTTPS-URL prüfen.</string>
+    <string name="doh_profiles_title">DoH-Anbieter (Filter-VPN)</string>
     <string name="doh_profile_add">DoH-Profil hinzufügen</string>
     <string name="doh_profile_edit">DoH-Profil bearbeiten</string>
     <string name="doh_profile_delete">Löschen</string>
-    <string name="doh_profile_follow_native">Privatem DNS folgen (DoT / bestehende Zuordnung)</string>
+    <string name="doh_profile_follow_native">Privates DNS verwenden (DoT)</string>
     <string name="doh_profile_hint">DoH benötigt keinen DoT-Hostnamen. Das Profil gilt nur für den Filter-VPN; Androids privates DNS bleibt separat.</string>
-    <string name="doh_profile_invalid">DoH-Profil nicht gespeichert. HTTPS-URL und Start-IPv4 prüfen.</string>
+    <string name="doh_profile_invalid">DoH-Profil nicht gespeichert. HTTPS-URL prüfen.</string>
+    <string name="doh_bootstrap_automatic">Startadresse wird automatisch ermittelt.</string>
+    <string name="doh_profile_selected">Ausgewählt</string>
+    <string name="doh_profile_select">Auswählen</string>
 </resources>

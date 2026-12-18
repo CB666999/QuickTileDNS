@@ -77,8 +77,8 @@ fun DnsHostnameEditForm(
                 else {
                     AppTextField(value = state.dohUrl, onValueChange = onDohUrlChange, enabled = editable,
                         label = stringResource(R.string.dns_transport_url), modifier = Modifier.fillMaxWidth())
-                    AppTextField(value = state.bootstrap, onValueChange = onBootstrapChange, enabled = editable,
-                        label = stringResource(R.string.dns_transport_bootstrap), modifier = Modifier.fillMaxWidth())
+                    Text(stringResource(R.string.doh_bootstrap_automatic),
+                        style = MaterialTheme.typography.bodySmall)
                 }
             }
             if (state.standalone) Text(stringResource(if (editable) R.string.doh_profile_hint else R.string.dns_transport_stop_vpn), style = MaterialTheme.typography.bodySmall)

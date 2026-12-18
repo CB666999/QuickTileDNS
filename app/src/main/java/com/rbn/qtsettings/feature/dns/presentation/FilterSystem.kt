@@ -119,28 +119,24 @@ internal fun FilterSystem(connect: () -> Unit, close: () -> Unit, onGrantSetting
             if (!editable) Text("Zum Wechseln zuerst den lokalen Filter ausschalten.")
             if (ResolverCatalog.standard(provider) == null) {
                 var endpoint by remember(provider) { mutableStateOf(https?.url ?: "https://$provider/dns-query") }
-                var ips by remember(provider) { mutableStateOf(https?.bootstrap?.joinToString(", ").orEmpty()) }
                 Text("Eigener DoH-Endpunkt", style = MaterialTheme.typography.titleMedium)
-                Text("Für DoH bitte URL und Start-IPv4 des Servers angeben. DoT nutzt eine verschlüsselte Quad9-Startabfrage für den Servernamen.")
+                Text("Für DoH genügt die HTTPS-URL. Die Startadresse wird automatisch über verschlüsseltes DNS ermittelt.")
                 OutlinedTextField(endpoint, { endpoint = it }, singleLine = true, enabled = editable,
                     label = { Text("DoH-URL mit Pfad, ohne Zugangsdaten") })
-                OutlinedTextField(ips, { ips = it }, singleLine = true, enabled = editable,
-                    label = { Text("Start-IPv4, durch Komma getrennt") })
                 if (https != null) TextButton(enabled = editable, onClick = {
                     if (gateway.read() == current && !DohVpnService.startingOrActive) {
                         prefs.resetEndpoint(provider)
                         https = null
                         saved = prefs.provider(provider)
-                        ips = ""
                         message = "DoH-Endpunkt entfernt · DoT ausgewählt"
                     }
                 }) { Text("DoH-Endpunkt entfernen") }
-                val candidate = ResolverCatalog.custom(provider, endpoint, ips)
-                if (editable && ips.isNotBlank() && candidate == null)
-                    Text("HTTPS-Adresse und mindestens eine IPv4 des DoH-Servers angeben.")
+                val candidate = ResolverCatalog.custom(provider, endpoint)
+                if (editable && endpoint.isNotBlank() && candidate == null)
+                    Text("Eine gültige HTTPS-Adresse des DoH-Servers angeben.")
                 TextButton(onClick = {
                     if (gateway.read() == current && !DohVpnService.startingOrActive &&
-                        prefs.configure(provider, endpoint, ips)) {
+                        prefs.configure(provider, endpoint)) {
                         prefs.select(provider)
                         https = prefs.httpsProvider(provider)
                         saved = prefs.provider(provider)

@@ -1,6 +1,7 @@
 package com.rbn.qtsettings
 
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
@@ -71,7 +72,7 @@ class DnsEditorInstrumentedTest {
             compose.onNodeWithText("DNS-over-HTTPS (DoH)").performScrollTo().performClick()
             compose.onAllNodes(hasSetTextAction())[0].performTextReplacement("Independent DoH")
             compose.onAllNodes(hasSetTextAction())[1].performTextReplacement("https://resolver.example/dns-query")
-            compose.onAllNodes(hasSetTextAction())[2].performTextReplacement("192.0.2.1")
+            compose.onAllNodes(hasSetTextAction()).assertCountEquals(2)
             compose.onNodeWithText(context.getString(R.string.dialog_save)).performClick()
             compose.runOnIdle {
                 assertEquals(before, store.read().providers)
@@ -79,6 +80,7 @@ class DnsEditorInstrumentedTest {
                 assertEquals(profile.id, prefs.selectedDohId())
                 assertEquals("Independent DoH", prefs.selectedDohProvider()?.name)
                 assertEquals("https://resolver.example/dns-query", prefs.selectedDohProvider()?.url)
+                assertEquals(emptyList<String>(), prefs.selectedDohProvider()?.bootstrap)
             }
         } finally {
             compose.runOnIdle {

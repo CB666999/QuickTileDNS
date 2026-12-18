@@ -138,7 +138,7 @@
     <string name="dns_set_active">Set as active DNS</string>
     <string name="dns_active">Active DNS</string>
     <string name="dns_custom_entry_badge">Custom</string>
-    <string name="dns_add_custom_hostname_button">Add Custom Hostname</string>
+    <string name="dns_add_custom_hostname_button">Add custom DNS provider</string>
     <string name="dns_edit_hostname_title">Edit Hostname</string>
     <string name="dns_add_hostname_title">Add Hostname</string>
     <string name="dns_hostname_name_label">Display Name</string>
@@ -585,12 +585,15 @@
     <string name="dns_transport_bootstrap">Bootstrap IPv4 (comma-separated)</string>
     <string name="dns_transport_hint">Without the filter VPN, Android Private DNS is unchanged.</string>
     <string name="dns_transport_stop_vpn">Stop the filter VPN before changing the DNS protocol.</string>
-    <string name="dns_transport_invalid">DNS protocol not saved. Check hostname, HTTPS URL and bootstrap IPv4.</string>
-    <string name="doh_profiles_title">Independent DoH profiles</string>
+    <string name="dns_transport_invalid">DNS protocol not saved. Check the hostname or HTTPS URL.</string>
+    <string name="doh_profiles_title">DoH providers (filter VPN)</string>
     <string name="doh_profile_add">Add DoH profile</string>
     <string name="doh_profile_edit">Edit DoH profile</string>
     <string name="doh_profile_delete">Delete</string>
-    <string name="doh_profile_follow_native">Follow Private DNS (DoT / existing mapping)</string>
+    <string name="doh_profile_follow_native">Use Private DNS (DoT)</string>
     <string name="doh_profile_hint">DoH does not require a DoT hostname. The profile applies to the filter VPN; Android Private DNS is separate.</string>
-    <string name="doh_profile_invalid">DoH profile not saved. Check the HTTPS URL and bootstrap IPv4.</string>
+    <string name="doh_profile_invalid">DoH profile not saved. Check the HTTPS URL.</string>
+    <string name="doh_bootstrap_automatic">Bootstrap address is resolved automatically.</string>
+    <string name="doh_profile_selected">Selected</string>
+    <string name="doh_profile_select">Select</string>
 </resources>

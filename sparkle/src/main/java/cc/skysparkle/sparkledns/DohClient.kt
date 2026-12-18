@@ -28,7 +28,7 @@ class DohClient(context: Context, provider: DohProvider, protectSocket: (Socket)
     private val appContext = context.applicationContext
     private val transport = lazy<Transport> {
         if (provider.isDot) DotTransport(provider.name, protectSocket, {
-            bootstrapDot(appContext, provider.name, protectSocket)
+            bootstrapResolver(appContext, provider.name, protectSocket)
         }) else OkHttpTransport(appContext, provider, protectSocket)
     }
     private val closed = AtomicBoolean(false)
@@ -85,7 +85,11 @@ private class OkHttpTransport(context: Context, private val provider: DohProvide
     private val client = Http.client.newBuilder()
         .connectionPool(pool)
         .dispatcher(dispatcher)
-        .dns(BootstrapDns(provider.bootstrap))
+        .dns(BootstrapDns(
+            provider.bootstrap.ifEmpty { ResolverCatalog.knownHttpsBootstrap(url.host) },
+            expectedHost = url.host,
+            encryptedLookup = { host -> bootstrapResolver(context, host, protectSocket) }
+        ))
         .socketFactory(ProtectedSocketFactory(protectSocket))
         .proxy(Proxy.NO_PROXY)
         .followRedirects(false)
@@ -162,8 +166,13 @@ private class OkHttpTransport(context: Context, private val provider: DohProvide
     }
 }
 
-// Uses fixed IPs for the DoH host when given, so the server is reachable even if system DNS blocks it
-internal class BootstrapDns(private val ips: List<String>) : Dns {
+// Use literal IPv4 for known servers. For other HTTPS hosts ask only the
+// protected Quad9 bootstrap resolver for that host, never for a client query.
+internal class BootstrapDns(
+    private val ips: List<String>,
+    private val expectedHost: String? = null,
+    private val encryptedLookup: ((String) -> List<InetAddress>)? = null
+) : Dns {
     private val addresses by lazy {
         ips.mapNotNull { ip ->
             val parts = ip.split('.')
@@ -172,9 +181,23 @@ internal class BootstrapDns(private val ips: List<String>) : Dns {
         }
     }
 
-    override fun lookup(hostname: String): List<InetAddress> =
-        if (addresses.isNotEmpty()) addresses
-        else throw UnknownHostException("No valid IPv4 bootstrap address")
+    override fun lookup(hostname: String): List<InetAddress> {
+        if (expectedHost != null && !hostname.equals(expectedHost, ignoreCase = true))
+            throw UnknownHostException("Unexpected bootstrap hostname")
+        if (addresses.isNotEmpty()) return addresses
+        // Explicit but invalid legacy addresses are not silently replaced.
+        if (ips.isNotEmpty() || encryptedLookup == null || !ResolverCatalog.valid(hostname))
+            throw UnknownHostException("No valid IPv4 bootstrap address")
+        val resolved = try {
+            encryptedLookup.invoke(hostname)
+        } catch (e: IOException) {
+            throw UnknownHostException("Encrypted bootstrap failed").apply { initCause(e) }
+        }
+        return resolved.filterIsInstance<Inet4Address>()
+            .filter { !it.isAnyLocalAddress && !it.isLoopbackAddress && !it.isMulticastAddress &&
+                (it.address[0].toInt() and 255) in 1..223 }
+            .distinct().take(8).ifEmpty { throw UnknownHostException("No usable IPv4 bootstrap answer") }
+    }
 }
 
 // Protect before connect; never allow a failed protection attempt to escape the tunnel.

@@ -50,7 +50,7 @@ class SparkleBridgeTest {
         shadowOf(app).grantPermissions(Manifest.permission.WRITE_SECURE_SETTINGS)
         val config = Prefs(app)
         val endpoint = "https://resolver.example/dns-query"
-        assertTrue(config.saveDohProfile(null, "Independent", endpoint, "192.0.2.1"))
+        assertTrue(config.saveDohProfile(null, "Independent", endpoint))
         SparkleBridge.setEnabled(app, true)
         val resolver = app.contentResolver
         Settings.Global.putString(resolver, PRIVATE_DNS_SPECIFIER, host)
@@ -73,7 +73,7 @@ class SparkleBridgeTest {
         pending()
         val config = Prefs(app)
         val endpoint = "https://resolver.example/dns-query"
-        assertTrue(config.saveDohProfile(null, "Independent", endpoint, "192.0.2.1"))
+        assertTrue(config.saveDohProfile(null, "Independent", endpoint))
         assertFalse(SparkleBridge.connected(app, url))
         assertTrue(SparkleBridge.connected(app, endpoint))
         assertEquals("off", mode())

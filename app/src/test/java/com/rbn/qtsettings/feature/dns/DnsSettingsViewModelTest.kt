@@ -119,27 +119,27 @@ class DnsSettingsViewModelTest {
         assertEquals(id, store.read().providers.single { !it.predefined }.id)
     }
 
-    @Test fun independentDohRequiresValidEndpointAndIpv4ButNoNativeHostname() {
+    @Test fun independentDohRequiresOnlyNameAndValidHttpsUrl() {
         val prefs = Prefs(RuntimeEnvironment.getApplication())
         val host = "resolver.example"
         vm.onAction(DnsSettingsAction.Edit(null))
         vm.editName("Custom")
         vm.editTransport(DnsTransport.DOH)
-        vm.editDohUrl("https://resolver.example/dns-query")
+        vm.editDohUrl("http://resolver.example/dns-query")
         vm.saveEditor()
         assertTrue(vm.editor.value.visible)
         assertEquals(R.string.doh_profile_invalid, vm.editor.value.transportError)
         assertNull(vm.editor.value.hostnameError)
         assertNull(prefs.transportChoice(host))
         assertTrue(prefs.dohProfiles().isEmpty())
-        vm.editBootstrap("192.0.2.1")
+        vm.editDohUrl("https://resolver.example/dns-query")
         vm.saveEditor()
         assertFalse(vm.editor.value.visible)
         assertNull(prefs.transportChoice(host))
         assertTrue(store.read().providers.all { it.predefined })
         val profile = prefs.dohProfiles().single()
         assertEquals(profile.id, prefs.selectedDohId())
-        assertEquals(listOf("192.0.2.1"), prefs.selectedDohProvider()?.bootstrap)
+        assertEquals(emptyList<String>(), prefs.selectedDohProvider()?.bootstrap)
         assertEquals("https://resolver.example/dns-query", prefs.resolve().url)
         vm.onAction(DnsSettingsAction.EditDoh(profile.id))
         assertEquals("Custom", vm.editor.value.name)
