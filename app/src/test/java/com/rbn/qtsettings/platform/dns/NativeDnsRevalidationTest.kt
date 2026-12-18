@@ -17,7 +17,8 @@ class NativeDnsRevalidationTest {
         assertEquals(Decision.WAIT, p.at(2_000, physical = false, validated = true))
         assertEquals(Decision.REFRESH, p.at(2_500))
         assertEquals(Decision.WAIT, p.at(2_600))
-        assertEquals(Decision.READY, p.at(5_000, validated = true))
+        assertEquals(Decision.WAIT, p.at(5_000, validated = true))
+        assertEquals(Decision.READY, p.at(9_500, validated = true))
         assertEquals(1, p.attempts)
     }
 
@@ -38,6 +39,14 @@ class NativeDnsRevalidationTest {
         assertEquals(Decision.REFRESH, p.at(750))
         assertEquals(Decision.CANCELLED, p.at(8_000, same = false))
         assertEquals(Decision.CANCELLED, p.at(8_000, newSession = true))
+        assertEquals(1, p.attempts)
+    }
+
+    @Test fun cachedValidationCannotSkipFreshEvaluation() {
+        val p = NativeDnsRevalidation(0)
+        assertEquals(Decision.REFRESH, p.at(750, validated = true))
+        assertEquals(Decision.WAIT, p.at(1_250, validated = true))
+        assertEquals(Decision.READY, p.at(7_750, validated = true))
         assertEquals(1, p.attempts)
     }
 
