@@ -1,6 +1,9 @@
 package com.rbn.qtsettings.feature.dns
 
 import android.content.Context
+import cc.skysparkle.sparkledns.DnsTransport
+import cc.skysparkle.sparkledns.Prefs
+import cc.skysparkle.sparkledns.isDot
 import androidx.lifecycle.SavedStateHandle
 import com.rbn.qtsettings.R
 import com.rbn.qtsettings.feature.dns.data.DnsSettingsStore
@@ -29,7 +32,7 @@ class DnsSettingsViewModelTest {
 
     private fun viewModel(savedState: SavedStateHandle): DnsSettingsViewModel {
         val actions = DnsActions(gateway)
-        return DnsSettingsViewModel(store, actions, DnsAutoRevert(actions, revertScope), savedState)
+        return DnsSettingsViewModel(store, actions, DnsAutoRevert(actions, revertScope), savedState, Prefs(RuntimeEnvironment.getApplication()))
     }
 
     @Before fun setup() {
@@ -93,6 +96,47 @@ class DnsSettingsViewModelTest {
         assertEquals(DnsTarget.Hostname("dns.example"), added.target)
         assertFalse(restored.editor.value.visible)
     }
+    @Test fun protocolDraftRestoresAndOnlyPersistsOnSave() {
+        val prefs = Prefs(RuntimeEnvironment.getApplication())
+        val host = "abc123.dns.nextdns.io"
+        assertTrue(prefs.setTransport(host, DnsTransport.DOT))
+        store.add("NextDNS", host)
+        val id = store.read().providers.single { !it.predefined }.id
+        vm.onAction(DnsSettingsAction.Edit(id))
+        assertEquals(DnsTransport.DOT, vm.editor.value.transport)
+        vm.editTransport(DnsTransport.DOH)
+        val restored = viewModel(SavedStateHandle(handle.keys().associateWith { handle.get<Any?>(it) }))
+        assertEquals(DnsTransport.DOH, restored.editor.value.transport)
+        assertTrue(prefs.provider(host)!!.isDot)
+        restored.dismissEditor()
+        assertTrue(prefs.provider(host)!!.isDot)
+        vm.onAction(DnsSettingsAction.Edit(id))
+        vm.editTransport(DnsTransport.DOH)
+        vm.saveEditor()
+        assertFalse(vm.editor.value.visible)
+        assertEquals(DnsTransport.DOH, prefs.transportChoice(host))
+        assertEquals("https://dns.nextdns.io/abc123", prefs.provider(host)?.url)
+        assertEquals(id, store.read().providers.single { !it.predefined }.id)
+    }
+
+    @Test fun customDohRequiresValidEndpointAndIpv4() {
+        val prefs = Prefs(RuntimeEnvironment.getApplication())
+        val host = "resolver.example"
+        vm.onAction(DnsSettingsAction.Edit(null))
+        vm.editName("Custom"); vm.editHostname(host)
+        vm.editTransport(DnsTransport.DOH)
+        vm.editDohUrl("https://resolver.example/dns-query")
+        vm.saveEditor()
+        assertTrue(vm.editor.value.visible)
+        assertEquals(R.string.dns_transport_invalid, vm.editor.value.transportError)
+        assertNull(prefs.transportChoice(host))
+        vm.editBootstrap("192.0.2.1")
+        vm.saveEditor()
+        assertFalse(vm.editor.value.visible)
+        assertEquals(DnsTransport.DOH, prefs.transportChoice(host))
+        assertEquals(listOf("192.0.2.1"), prefs.provider(host)?.bootstrap)
+    }
+
     @Test fun blankFieldsHaveIndependentErrors_andNeverSave() {
         vm.onAction(DnsSettingsAction.Edit(null)); vm.saveEditor()
         assertEquals(DnsEditorError.NameEmpty, vm.editor.value.nameError)

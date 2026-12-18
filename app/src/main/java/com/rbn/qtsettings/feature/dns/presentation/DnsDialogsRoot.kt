@@ -11,7 +11,10 @@ fun DnsDialogsRoot(viewModel: DnsSettingsViewModel) {
     val editor by viewModel.editor.collectAsStateWithLifecycle()
     if (editor.visible) DnsHostnameEditForm(
         editor, viewModel::editName, viewModel::editHostname,
-        viewModel::dismissEditor, viewModel::saveEditor
+        viewModel::dismissEditor, viewModel::saveEditor,
+        onTransportChange = viewModel::editTransport,
+        onDohUrlChange = viewModel::editDohUrl,
+        onBootstrapChange = viewModel::editBootstrap
     )
     val pendingId by viewModel.pendingDeletion.collectAsStateWithLifecycle()
     val state by viewModel.state.collectAsStateWithLifecycle()

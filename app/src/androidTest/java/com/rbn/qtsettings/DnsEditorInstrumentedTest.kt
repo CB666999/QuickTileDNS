@@ -5,6 +5,10 @@ import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.assertIsSelected
+import cc.skysparkle.sparkledns.DnsTransport
+import cc.skysparkle.sparkledns.Prefs
 import androidx.compose.ui.test.performTextReplacement
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.platform.app.InstrumentationRegistry
@@ -17,6 +21,39 @@ import org.junit.Test
 
 class DnsEditorInstrumentedTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
+
+    @Test fun hostnameDialogOffersBothProtocolsAndSavesOnlyOnConfirmation() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        compose.dismissInitialDialogsIfPresent(context)
+        val store = AppStores.getInstance(context).dns
+        val prefs = Prefs(context)
+        val host = "abc123.dns.nextdns.io"
+        val previous = prefs.transportChoice(host)
+        var id = ""
+        try {
+            compose.runOnIdle {
+                prefs.setTransport(host, DnsTransport.DOT)
+                store.add("Protocol test", host)
+                id = store.read().providers.last { it.name == "Protocol test" }.id
+                ViewModelProvider(compose.activity)[DnsSettingsViewModel::class.java].onAction(DnsSettingsAction.Edit(id))
+            }
+            compose.onNodeWithText("DNS-over-TLS (DoT)").performScrollTo().assertIsSelected()
+            compose.onNodeWithText("DNS-over-HTTPS (DoH)").performScrollTo().performClick()
+            compose.onNodeWithText(context.getString(R.string.dialog_cancel)).performClick()
+            compose.runOnIdle {
+                assertEquals(DnsTransport.DOT, prefs.transportChoice(host))
+                ViewModelProvider(compose.activity)[DnsSettingsViewModel::class.java].onAction(DnsSettingsAction.Edit(id))
+            }
+            compose.onNodeWithText("DNS-over-HTTPS (DoH)").performScrollTo().performClick()
+            compose.onNodeWithText(context.getString(R.string.dialog_save)).performClick()
+            compose.runOnIdle { assertEquals(DnsTransport.DOH, prefs.transportChoice(host)) }
+        } finally {
+            compose.runOnIdle {
+                if (id.isNotEmpty()) store.delete(id)
+                if (previous == null) prefs.clearTransportChoice(host) else prefs.setTransport(host, previous)
+            }
+        }
+    }
 
     @Test fun draftSurvivesActivityRecreation_cancelLeavesStoredProvidersUntouched() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext

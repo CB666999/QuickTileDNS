@@ -2,6 +2,14 @@ package com.rbn.qtsettings.feature.dns.presentation
 
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import cc.skysparkle.sparkledns.DnsTransport
+import cc.skysparkle.sparkledns.DohVpnService
+import cc.skysparkle.sparkledns.ResolverCatalog
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.window.DialogProperties
@@ -23,7 +31,10 @@ fun DnsHostnameEditForm(
     onNameChange: (String) -> Unit,
     onHostnameChange: (String) -> Unit,
     onDismiss: () -> Unit,
-    onSave: () -> Unit
+    onSave: () -> Unit,
+    onTransportChange: ((DnsTransport) -> Unit)? = null,
+    onDohUrlChange: (String) -> Unit = {},
+    onBootstrapChange: (String) -> Unit = {}
 ) {
     AppDialog(
         title = stringResource(if (state.id == null) R.string.dns_add_hostname_title else R.string.dns_edit_hostname_title),
@@ -44,5 +55,31 @@ fun DnsHostnameEditForm(
             errorText = state.hostnameError?.let { stringResource(it.resource()) },
             modifier = Modifier.fillMaxWidth()
         )
+        if (onTransportChange != null) {
+            val status by DohVpnService.status.collectAsState()
+            val active by DohVpnService.active.collectAsState()
+            // Read status as well, so starting/stopping updates the enabled state.
+            val editable = active == null && !DohVpnService.startingOrActive && status.isNotEmpty()
+            Text(stringResource(R.string.dns_transport_label), style = MaterialTheme.typography.labelLarge)
+            FilterChip(selected = state.transport == DnsTransport.DOT, enabled = editable,
+                onClick = { onTransportChange(DnsTransport.DOT) },
+                label = { Text("DNS-over-TLS (DoT)") })
+            FilterChip(selected = state.transport == DnsTransport.DOH, enabled = editable,
+                onClick = { onTransportChange(DnsTransport.DOH) },
+                label = { Text("DNS-over-HTTPS (DoH)") })
+            if (state.transport == DnsTransport.DOH) {
+                val standard = ResolverCatalog.standard(state.hostname)
+                if (standard != null) Text(standard.url, style = MaterialTheme.typography.bodySmall)
+                else {
+                    AppTextField(value = state.dohUrl, onValueChange = onDohUrlChange, enabled = editable,
+                        label = stringResource(R.string.dns_transport_url), modifier = Modifier.fillMaxWidth())
+                    AppTextField(value = state.bootstrap, onValueChange = onBootstrapChange, enabled = editable,
+                        label = stringResource(R.string.dns_transport_bootstrap), modifier = Modifier.fillMaxWidth())
+                }
+            }
+            Text(stringResource(if (editable) R.string.dns_transport_hint else R.string.dns_transport_stop_vpn),
+                style = MaterialTheme.typography.bodySmall)
+            state.transportError?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
+        }
     }
 }

@@ -1,5 +1,6 @@
 package com.rbn.qtsettings.feature.dns.presentation
 
+import cc.skysparkle.sparkledns.DnsTransport
 import com.rbn.qtsettings.data.DnsHostnameEntry
 import com.rbn.qtsettings.data.DnsHostnamePolicy
 import com.rbn.qtsettings.feature.dns.domain.*
@@ -16,7 +17,12 @@ data class DnsEditorState(
     val name: String = "",
     val hostname: String = "",
     val nameError: DnsEditorError? = null,
-    val hostnameError: DnsEditorError? = null
+    val hostnameError: DnsEditorError? = null,
+    val transport: DnsTransport = DnsTransport.DOT,
+    val transportDirty: Boolean = false,
+    val dohUrl: String = "",
+    val bootstrap: String = "",
+    val transportError: Int? = null
 )
 
 sealed interface DnsSettingsAction {

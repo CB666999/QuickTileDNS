@@ -570,4 +570,10 @@
     <string name="about_third_party_licenses">Drittanbieter-Lizenzen</string>
     <string name="licenses_intro">Diese App baut auf diesen Open-Source-Bibliotheken auf. Tippe auf eine Bibliothek, um ihre Lizenz zu lesen.</string>
     <string name="shizuku_android17_help">Android 17 kann in Shizuku eine leere App-Liste anzeigen. Bei laufendem Dienst QuickTile über das App-Symbol öffnen und erneut prüfen. Eine erneute Kopplung ist dafür nicht nötig.</string>
+    <string name="dns_transport_label">DNS-Protokoll im Filter-VPN</string>
+    <string name="dns_transport_url">DoH-URL (HTTPS)</string>
+    <string name="dns_transport_bootstrap">Start-IPv4 (durch Komma getrennt)</string>
+    <string name="dns_transport_hint">Ohne Filter-VPN bleibt Androids privates DNS unverändert.</string>
+    <string name="dns_transport_stop_vpn">Zum Ändern des DNS-Protokolls zuerst den Filter-VPN ausschalten.</string>
+    <string name="dns_transport_invalid">DNS-Protokoll nicht gespeichert. Hostname, HTTPS-URL und Start-IPv4 prüfen.</string>
 </resources>

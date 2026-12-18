@@ -8,7 +8,7 @@ This is a clean source snapshot of the experimental IPv4 full-tunnel implementat
 
 - Private DNS quick settings tile and existing QuickTile settings.
 - NextDNS (enter your own profile hostname), Quad9 and other supported resolvers.
-- Select DNS-over-TLS (DoT) or DNS-over-HTTPS (DoH) per provider in System und Sicherung while the local VPN is stopped. The previous automatic defaults are preserved; other providers require a validated HTTPS URL and IPv4 bootstrap for DoH. Switching transports retains custom endpoints and does not change native Android Private DNS outside the VPN. There is no unencrypted transport fallback.
+- Select DNS-over-TLS (DoT) or DNS-over-HTTPS (DoH) per provider in the add/edit hostname dialog under Anbieter & Tile or in System und Sicherung while the local VPN is stopped. The previous automatic defaults are preserved; other providers require a validated HTTPS URL and IPv4 bootstrap for DoH. Switching transports retains custom endpoints and does not change native Android Private DNS outside the VPN. There is no unencrypted transport fallback.
 - Local filter lists and allowlist, without a separate filtering server.
 - Experimental IPv4 full tunnel with local UDP/TCP DNS interception and protected forwarding; IPv6 is blocked while the VPN is active.
 - Known external encrypted DNS endpoints and DNS-over-TLS are blocked while active. Arbitrary app-owned DoH over ordinary HTTPS cannot be completely distinguished.

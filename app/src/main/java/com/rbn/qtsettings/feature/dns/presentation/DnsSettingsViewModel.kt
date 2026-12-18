@@ -1,6 +1,11 @@
 package com.rbn.qtsettings.feature.dns.presentation
 
 import androidx.lifecycle.SavedStateHandle
+import cc.skysparkle.sparkledns.DnsTransport
+import cc.skysparkle.sparkledns.DohVpnService
+import cc.skysparkle.sparkledns.Prefs
+import cc.skysparkle.sparkledns.ResolverCatalog
+import cc.skysparkle.sparkledns.isDot
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.rbn.qtsettings.R
@@ -16,7 +21,8 @@ class DnsSettingsViewModel(
     private val store: DnsSettingsSource,
     private val actions: DnsActions,
     private val autoRevert: DnsAutoRevert,
-    private val savedState: SavedStateHandle
+    private val savedState: SavedStateHandle,
+    private val resolverPrefs: Prefs? = null
 ) : ViewModel() {
     private val mutableState = MutableStateFlow(DnsSettingsState(settings = store.read()))
     val state = mutableState.asStateFlow()
@@ -66,7 +72,7 @@ class DnsSettingsViewModel(
             is DnsSettingsAction.Edit -> {
                 val provider = store.read().providers.find { it.id == action.id && !it.predefined }
                 if (action.id != null && provider == null) return
-                setEditor(DnsEditorState(true, provider?.id, provider?.name.orEmpty(), provider?.target?.value.orEmpty()))
+                setEditor(withResolver(DnsEditorState(true, provider?.id, provider?.name.orEmpty(), provider?.target?.value.orEmpty())))
             }
             is DnsSettingsAction.Delete -> savedState["dns.delete"] = action.id
         }
@@ -105,7 +111,36 @@ class DnsSettingsViewModel(
 
     fun reorder(ids: List<String>): Boolean = store.reorder(ids).also { refresh() }
     fun editName(value: String) = setEditor(editor.value.copy(name = value, nameError = null))
-    fun editHostname(value: String) = setEditor(editor.value.copy(hostname = value, hostnameError = null))
+    private fun withResolver(draft: DnsEditorState): DnsEditorState {
+        val host = draft.hostname
+        val https = resolverPrefs?.httpsProvider(host) ?: ResolverCatalog.standard(host)
+        val effective = resolverPrefs?.provider(host) ?: ResolverCatalog.automatic(host)
+        return draft.copy(
+            transport = if (effective?.isDot == false) DnsTransport.DOH else DnsTransport.DOT,
+            transportDirty = false,
+            dohUrl = https?.url.orEmpty(),
+            bootstrap = https?.bootstrap?.joinToString(", ").orEmpty(),
+            transportError = null
+        )
+    }
+
+    fun editHostname(value: String) {
+        val old = editor.value
+        val draft = old.copy(hostname = value, hostnameError = null)
+        setEditor(if (ResolverCatalog.key(old.hostname) == ResolverCatalog.key(value)) draft else withResolver(draft))
+    }
+
+    fun editTransport(value: DnsTransport) {
+        if (DohVpnService.startingOrActive) return
+        val draft = editor.value
+        setEditor(draft.copy(transport = value, transportDirty = true, transportError = null,
+            dohUrl = draft.dohUrl.ifBlank {
+                if (ResolverCatalog.valid(draft.hostname)) "https://${ResolverCatalog.key(draft.hostname)}/dns-query" else ""
+            }))
+    }
+
+    fun editDohUrl(value: String) = setEditor(editor.value.copy(dohUrl = value, transportDirty = true, transportError = null))
+    fun editBootstrap(value: String) = setEditor(editor.value.copy(bootstrap = value, transportDirty = true, transportError = null))
     fun dismissEditor() = setEditor(DnsEditorState())
     fun saveEditor() {
         val draft = editor.value
@@ -115,6 +150,21 @@ class DnsSettingsViewModel(
         if (!validation.valid) {
             setEditor(draft.copy(name = name, hostname = hostname, nameError = validation.nameError, hostnameError = validation.hostnameError))
             return
+        }
+        if (draft.transportDirty) {
+            if (DohVpnService.startingOrActive) {
+                setEditor(draft.copy(transportError = R.string.dns_transport_stop_vpn))
+                return
+            }
+            val saved = when {
+                draft.transport == DnsTransport.DOH && ResolverCatalog.standard(hostname) == null ->
+                    resolverPrefs?.configure(hostname, draft.dohUrl, draft.bootstrap) == true
+                else -> resolverPrefs?.setTransport(hostname, draft.transport) == true
+            }
+            if (!saved) {
+                setEditor(draft.copy(transportError = R.string.dns_transport_invalid))
+                return
+            }
         }
         if (draft.id == null) store.add(name, hostname) else store.edit(draft.id, name, hostname)
         dismissEditor()
@@ -132,6 +182,11 @@ class DnsSettingsViewModel(
         savedState["dns.edit.hostname"] = value.hostname
         savedState["dns.edit.nameError"] = value.nameError?.name
         savedState["dns.edit.hostnameError"] = value.hostnameError?.name
+        savedState["dns.edit.transport"] = value.transport.name
+        savedState["dns.edit.transportDirty"] = value.transportDirty
+        savedState["dns.edit.dohUrl"] = value.dohUrl
+        savedState["dns.edit.bootstrap"] = value.bootstrap
+        savedState["dns.edit.transportError"] = value.transportError
         mutableEditor.value = value
     }
     private fun readEditor() = DnsEditorState(
@@ -140,6 +195,11 @@ class DnsSettingsViewModel(
         savedState["dns.edit.name"] ?: "",
         savedState["dns.edit.hostname"] ?: "",
         savedState.get<String>("dns.edit.nameError")?.let(DnsEditorError::valueOf),
-        savedState.get<String>("dns.edit.hostnameError")?.let(DnsEditorError::valueOf)
-    )
+        savedState.get<String>("dns.edit.hostnameError")?.let(DnsEditorError::valueOf),
+        savedState.get<String>("dns.edit.transport")?.let { name -> DnsTransport.entries.firstOrNull { it.name == name } } ?: DnsTransport.DOT,
+        savedState["dns.edit.transportDirty"] ?: false,
+        savedState["dns.edit.dohUrl"] ?: "",
+        savedState["dns.edit.bootstrap"] ?: "",
+        savedState["dns.edit.transportError"]
+    ).let { if (savedState.get<String>("dns.edit.transport") == null) withResolver(it) else it }
 }

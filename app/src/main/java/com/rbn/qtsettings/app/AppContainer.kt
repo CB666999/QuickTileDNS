@@ -92,7 +92,8 @@ class AppContainer(context: Context) {
         override fun <T : ViewModel> create(modelClass: Class<T>, extras: CreationExtras): T {
             require(modelClass == DnsSettingsViewModel::class.java)
             @Suppress("UNCHECKED_CAST")
-            return DnsSettingsViewModel(dnsSettingsStore, dnsActions, dnsAutoRevert, extras.createSavedStateHandle()) as T
+            return DnsSettingsViewModel(dnsSettingsStore, dnsActions, dnsAutoRevert, extras.createSavedStateHandle(),
+                cc.skysparkle.sparkledns.Prefs(applicationContext)) as T
         }
     }
     val automationViewModelFactory = object : ViewModelProvider.Factory {
