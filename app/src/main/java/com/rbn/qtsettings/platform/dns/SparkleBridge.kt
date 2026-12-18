@@ -4,15 +4,8 @@ import android.content.Context
 import androidx.core.content.edit
 import cc.skysparkle.sparkledns.commitChecked
 import android.content.Intent
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.net.VpnService
-import android.os.Handler
-import android.os.Looper
-import android.os.SystemClock
 import android.provider.Settings
-import android.util.Log
-import java.net.Inet4Address
 import cc.skysparkle.sparkledns.DohVpnService
 import cc.skysparkle.sparkledns.Prefs
 import com.rbn.qtsettings.platform.automation.VpnDetectionUtils
@@ -25,9 +18,7 @@ internal object SparkleBridge {
     val restoreFailed = kotlinx.coroutines.flow.MutableStateFlow(false)
     // Guard late VPN-ready/reconnect callbacks while an explicit stop is queued.
     private var stopRequested = false
-    private data class StopLease(val id: String?, val restored: Boolean, val refreshHost: String?)
-    private var pendingStopLease: StopLease? = null
-    private var nativeRefreshGeneration = 0L
+    private var pendingStopLease: Pair<String?, Boolean>? = null
 
     fun resumeAfterBoot(context: Context) {
         if (!Prefs(context).boot || !enabled(context) || mode(context) != DNS_MODE_ON) return
@@ -90,17 +81,13 @@ internal object SparkleBridge {
     /** Restore native DNS before releasing the TUN. Lease cleanup can follow its closure. */
     @Synchronized fun stopped(context: Context, id: String?, releaseLease: Boolean = true): Boolean {
         if (id == requestId(context)) {
-            // Capture the borrowed strict setting before restore() clears ownership.
-            val borrowedHost = host(context)?.takeIf {
-                !keepStrict(context) && owns(context) && mode(context) == DNS_MODE_OFF
-            }
             val restored = restore(context)
             if (releaseLease) {
                 RecoveryLease.release(context, keepLease = !restored)
                 stopRequested = false
             } else {
                 // Keep the process-death recovery binding armed until the TUN has closed.
-                pendingStopLease = StopLease(id, restored, borrowedHost?.takeIf { restored })
+                pendingStopLease = id to restored
                 stopRequested = true
             }
         } else if (requestId(context) == null && pendingStopLease == null && releaseLease) {
@@ -112,63 +99,15 @@ internal object SparkleBridge {
 
     @Synchronized fun released(context: Context, id: String?) {
         val pending = pendingStopLease
-        if (pending != null && pending.id == id) {
+        if (pending != null && pending.first == id) {
             pendingStopLease = null
-            RecoveryLease.release(context, keepLease = !pending.restored)
+            RecoveryLease.release(context, keepLease = !pending.second)
             stopRequested = false
-            pending.refreshHost?.let { refreshNativeDnsAfterRelease(context, it) }
         } else if (pending == null && (requestId(context) == null || requestId(context) == id)) {
             // A failed callback must not leave the app permanently unable to start.
             // If ownership remains, the pre-existing recovery lease stays armed.
             stopRequested = false
         }
-    }
-
-    // The Settings write before TUN closure prevents a cleartext gap, but Android may
-    // start private-DNS validation before the physical default route is restored.
-    // Once that route is back, notify its existing Settings observer again. Do not
-    // toggle Off/Automatic, replace the host or perform an unencrypted DNS probe.
-    @Synchronized internal fun nativeRefreshAllowed(context: Context, expectedHost: String): Boolean =
-        !stopRequested && requestId(context) == null && !DohVpnService.startingOrActive &&
-            mode(context) == DNS_MODE_ON && host(context) == expectedHost
-
-    private fun refreshNativeDnsAfterRelease(context: Context, expectedHost: String) {
-        val app = context.applicationContext
-        val cm = app.getSystemService(ConnectivityManager::class.java) ?: return
-        val handler = Handler(Looper.getMainLooper())
-        val generation = ++nativeRefreshGeneration
-        val deadline = SystemClock.elapsedRealtime() + 5_000L
-        val check = object : Runnable {
-            override fun run() = synchronized(SparkleBridge) {
-                if (generation != nativeRefreshGeneration ||
-                    !nativeRefreshAllowed(app, expectedHost) ||
-                    SystemClock.elapsedRealtime() >= deadline) return@synchronized
-                val ready = runCatching {
-                    val network = cm.activeNetwork ?: return@runCatching false
-                    val caps = cm.getNetworkCapabilities(network) ?: return@runCatching false
-                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
-                        cm.getLinkProperties(network)?.routes?.any {
-                            it.isDefaultRoute && it.destination.address is Inet4Address
-                        } == true && cm.activeNetwork == network
-                }.getOrDefault(false)
-                if (!ready) {
-                    handler.postDelayed(this, 250L)
-                    return@synchronized
-                }
-                runCatching {
-                    app.contentResolver.notifyChange(Settings.Global.getUriFor(PRIVATE_DNS_MODE), null, 0)
-                    Log.i("QtNativeDns", "Strict DNS refresh requested after physical route returned")
-                }.onFailure {
-                    // OEMs may restrict notification of Settings URIs. The original
-                    // strict configuration and recovery mechanism remain in place.
-                    Log.w("QtNativeDns", "Strict DNS refresh notification unavailable")
-                }
-                Unit
-            }
-        }
-        // TUN close is asynchronous in ConnectivityService; allow the initial
-        // removal callback to settle before looking for the physical default.
-        handler.postDelayed(check, 500L)
     }
 
     // Keep strict native DNS until the reader is up. Only borrow the mode, never erase the host.
@@ -206,7 +145,6 @@ internal object SparkleBridge {
             return true
         }
         if (nativeApplied) {
-            nativeRefreshGeneration++
             if (!prefs(context).commitChecked { remove("requested").remove("requestId") }) return false
             RecoveryLease.release(context)
             restoreFailed.value = false
@@ -248,7 +186,6 @@ internal object SparkleBridge {
         if (strict && (!strictConfigured(context) || host(context) != hostname)) return false
         val requiredMode = if (strict) DNS_MODE_ON else DNS_MODE_OFF
         if (owns(context) && mode(context) == requiredMode && DohVpnService.active.value == provider) return true
-        nativeRefreshGeneration++
         val started = runCatching {
             if (VpnService.prepare(context) != null || VpnDetectionUtils.isVpnActive(context)) return@runCatching false
             config.select(hostname)

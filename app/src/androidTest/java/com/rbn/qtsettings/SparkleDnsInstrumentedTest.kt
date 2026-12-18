@@ -162,6 +162,7 @@ class SparkleDnsInstrumentedTest {
             }
             if (weekly) weeklyProbe(dns, domain)
             SparkleBridge.setEnabled(app, false)
+            val stopStarted = SystemClock.elapsedRealtime()
             assertTrue(SparkleBridge.stop(app))
             awaitState("VPN still active") { DohVpnService.active.value == null }
             awaitState("Android retained the VPN DNS route after stop") {
@@ -177,7 +178,7 @@ class SparkleDnsInstrumentedTest {
             }
             assertEquals("hostname", Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
             assertEquals(target.value, Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER))
-            if (weekly) verifyRestoredDns(cm, target.value, "stop", "my.nextdns.io")
+            if (weekly) verifyRestoredDns(cm, target.value, "stop", "my.nextdns.io", stopStarted)
             // Simulate the client disappearing without its stop callback. The other
             // process must restore strict mode on unbind, without the periodic job.
             val token = java.util.UUID.randomUUID().toString()
@@ -189,12 +190,13 @@ class SparkleDnsInstrumentedTest {
             if (weekly) awaitState("Private DNS never disengaged before simulated client loss") {
                 cm.getLinkProperties(cm.activeNetwork)?.isPrivateDnsActive == false
             }
+            val lossStarted = SystemClock.elapsedRealtime()
             RecoveryLease.release(app, keepLease = true)
             awaitState("Lost VPN client did not restore strict DNS") {
                 Settings.Global.getString(resolver, PRIVATE_DNS_MODE) == "hostname"
             }
             assertEquals(target.value, Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER))
-            if (weekly) verifyRestoredDns(cm, target.value, "client-loss", "test.nextdns.io")
+            if (weekly) verifyRestoredDns(cm, target.value, "client-loss", "test.nextdns.io", lossStarted)
         } finally {
             SparkleBridge.setEnabled(app, false)
             SparkleBridge.stop(app)
@@ -237,12 +239,13 @@ class SparkleDnsInstrumentedTest {
                 cm.getLinkProperties(cm.activeNetwork)?.isPrivateDnsActive == false
             }
             // No app DNS lookup may run while strict mode is disabled.
+            val lossStarted = SystemClock.elapsedRealtime()
             RecoveryLease.release(app, keepLease = true)
             awaitState("Native control strict DNS not restored") {
                 Settings.Global.getString(resolver, PRIVATE_DNS_MODE) == "hostname"
             }
             assertEquals(target, Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER))
-            verifyRestoredDns(cm, target, "client-loss", "test.nextdns.io")
+            verifyRestoredDns(cm, target, "client-loss", "test.nextdns.io", lossStarted)
             captureControl("end")
         } finally {
             RecoveryLease.release(app)
@@ -262,8 +265,10 @@ class SparkleDnsInstrumentedTest {
 
     // The Settings write returns before Android finishes revalidating strict Private DNS.
     // Require a fresh answer before the next test phase changes the network again.
-    private fun verifyRestoredDns(cm: ConnectivityManager, host: String, phase: String, name: String) {
-        val start = SystemClock.elapsedRealtime()
+    private fun verifyRestoredDns(
+        cm: ConnectivityManager, host: String, phase: String, name: String,
+        start: Long = SystemClock.elapsedRealtime(),
+    ) {
         val deadline = start + 30_000
         awaitState("Strict DNS route missing after $phase") {
             val active = cm.activeNetwork ?: return@awaitState false

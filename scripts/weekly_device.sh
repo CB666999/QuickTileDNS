@@ -54,8 +54,8 @@ cleanup() {
   adb logcat -d -s QtWeekly:I >audit/metrics.txt
   # Only synthetic recovery metrics, not raw resolver logs or packet captures.
   grep -E 'strictDns=(baseline|stop|client-loss) ' audit/metrics.txt || true
-  # The refresh contains no hostname, address or query data.
-  adb logcat -d -s QtNativeDns:I | grep -F 'Strict DNS refresh' || true
+  # Only fixed handover event names, a boolean and elapsed milliseconds.
+  adb logcat -d -s QtHandover:I | grep -E 'nativeSettingStrict=(true|false) elapsedMs=[0-9]+|tunCloseReturned elapsedMs=[0-9]+' || true
   adb shell dumpsys meminfo "$package" >audit/meminfo.txt
   adb shell dumpsys batterystats "$package" >audit/battery.txt
   adb shell dumpsys battery reset

@@ -486,10 +486,16 @@ class DohVpnService : VpnService() {
         clearMonitor()
         mainHandler.removeCallbacks(updateCheck)
         val closingId = sessionId
-        // Quiesce the packet reader first. Restore strict DNS at the last possible
-        // moment before closing the TUN, without allowing cleartext native DNS egress.
-        runCatching { session?.stop { restoreNativeDns() } }
-        restoreNativeDns() // also handles a pending start or an already stopped reader
+        // Restore the native strict setting while the local DNS reader is still live.
+        // Android may start resolving the private DNS hostname during the Settings
+        // transaction. A quiesced reader would drop those lookups on the old route.
+        // Do not re-notify Settings, toggle DNS again or allow foreign DoT through.
+        // Release immediately afterwards; no wait for validation and no kill switch.
+        val handoverStart = SystemClock.elapsedRealtime()
+        val nativeStrict = restoreNativeDns()
+        if (closingId != null) Log.i("QtHandover", "nativeSettingStrict=$nativeStrict elapsedMs=${SystemClock.elapsedRealtime() - handoverStart}")
+        runCatching { session?.stop() }
+        if (closingId != null) Log.i("QtHandover", "tunCloseReturned elapsedMs=${SystemClock.elapsedRealtime() - handoverStart}")
         session = null
         _active.value = null
         service = null
@@ -681,21 +687,14 @@ private class Session(
 
     fun start() = reader.start()
 
-    fun stop(beforeClose: () -> Unit = {}) {
-        if (!alive.getAndSet(false)) {
-            beforeClose()
-            return
-        }
+    fun stop() {
+        if (!alive.getAndSet(false)) return
         pool.shutdownNow()
         runCatching { wakeup[1].close() }
         // The pipe wakes the reader at once; let it leave before its descriptor is closed and
         // possibly reused by something else
         if (Thread.currentThread() !== reader) runCatching { reader.join(READER_JOIN_MS) }
-        try {
-            beforeClose()
-        } finally {
-            runCatching { tun.close() }
-        }
+        runCatching { tun.close() }
         // Release Android routing first; socket cleanup must not prolong an outage.
         closer.execute {
             udp.close()
