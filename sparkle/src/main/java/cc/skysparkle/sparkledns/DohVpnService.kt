@@ -45,6 +45,8 @@ private const val ALERT_CHANNEL_ID = "vpn_alerts"
 private const val ALERT_NOTIFICATION_ID = 2
 private const val MAX_BAD_PACKETS = 100
 private const val READER_JOIN_MS = 1000L
+// Bounded propagation interval, not a validation wait. No delay on revoke/failure.
+private const val NATIVE_HANDOVER_MS = 1000L
 private const val PRIVATE_DNS_SETTLE_MS = 1800L
 private const val ROUTE_CONFIRMATION_TIMEOUT_MS = 30_000L
 
@@ -124,6 +126,9 @@ class DohVpnService : VpnService() {
     private var sessionId: String? = null
     @Volatile private var session: Session? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var stopHandover: Runnable? = null
+    private var handoverId: String? = null
+    private var handoverStarted = 0L
 
     // While protection is on the process lives for days: overdue blocklists are caught here even
     // when the system keeps holding back the update job
@@ -137,10 +142,7 @@ class DohVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            // No kill switch. Restore the selected native DNS and immediately release
-            // the full-tunnel route. Waiting with port 853 blocked prevents validation.
-            stopSession()
-            stopSelf(startId)
+            beginExplicitStop(startId)
             return START_NOT_STICKY
         }
         // A cancelled or stale Android restart must never open an unsolicited tunnel.
@@ -482,18 +484,57 @@ class DohVpnService : VpnService() {
         }
     }
 
-    private fun stopSession() {
+    private fun beginExplicitStop(startId: Int) {
+        // Only a live compatibility-mode VPN has borrowed the native strict mode.
+        // An external Off/Automatic choice, revoke, failure or a second stop must
+        // not wait for DNS. Pending stop ownership remains armed until actual close.
+        val borrowed = runCatching {
+            session != null && sessionId != null && !keepStrict() &&
+                android.provider.Settings.Global.getString(contentResolver, "private_dns_mode") == "off"
+        }.getOrDefault(false)
+        if (!borrowed || stopHandover != null) {
+            stopSession()
+            stopSelf(startId)
+            return
+        }
         clearMonitor()
         mainHandler.removeCallbacks(updateCheck)
-        val closingId = sessionId
-        // Restore the native strict setting while the local DNS reader is still live.
-        // Android may start resolving the private DNS hostname during the Settings
-        // transaction. A quiesced reader would drop those lookups on the old route.
-        // Do not re-notify Settings, toggle DNS again or allow foreign DoT through.
-        // Release immediately afterwards; no wait for validation and no kill switch.
-        val handoverStart = SystemClock.elapsedRealtime()
+        handoverId = sessionId
+        handoverStarted = SystemClock.elapsedRealtime()
         val nativeStrict = restoreNativeDns()
-        if (closingId != null) Log.i("QtHandover", "nativeSettingStrict=$nativeStrict elapsedMs=${SystemClock.elapsedRealtime() - handoverStart}")
+        Log.i("QtHandover", "nativeSettingStrict=$nativeStrict elapsedMs=${SystemClock.elapsedRealtime() - handoverStarted}")
+        if (!nativeStrict) {
+            stopSession()
+            stopSelf(startId)
+            return
+        }
+        // Give Android a bounded interval to process the strict-mode Settings event
+        // on its physical networks. The TUN reader and its normal encrypted upstream
+        // remain alive. Never reopen port 853/53, change the resolver, or wait for
+        // validation indefinitely; this is not a kill switch.
+        runCatching { updateStatus("Privater DNS wird wiederhergestellt …") }
+        val finish = Runnable {
+            stopSession()
+            stopSelf(startId)
+        }
+        stopHandover = finish
+        if (!mainHandler.postDelayed(finish, NATIVE_HANDOVER_MS)) finish.run()
+    }
+
+    private fun stopSession() {
+        stopHandover?.let { mainHandler.removeCallbacks(it) }
+        stopHandover = null
+        clearMonitor()
+        mainHandler.removeCallbacks(updateCheck)
+        val prepared = handoverId
+        val closingId = prepared ?: sessionId
+        val handoverStart = if (prepared != null) handoverStarted else SystemClock.elapsedRealtime()
+        handoverId = null
+        handoverStarted = 0L
+        if (prepared == null) {
+            val nativeStrict = restoreNativeDns()
+            if (closingId != null) Log.i("QtHandover", "nativeSettingStrict=$nativeStrict elapsedMs=${SystemClock.elapsedRealtime() - handoverStart}")
+        }
         runCatching { session?.stop() }
         if (closingId != null) Log.i("QtHandover", "tunCloseReturned elapsedMs=${SystemClock.elapsedRealtime() - handoverStart}")
         session = null

@@ -54,6 +54,30 @@ class ProbeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             restored_dns(metrics)
 
+    def test_dot_diagnostic_counts_only_after_control_end(self):
+        import struct
+        from check_probe import dot_after_control
+        def packet(src, dst, flags, payload=b""):
+            ip = bytearray(20)
+            ip[0] = 0x45
+            ip[2:4] = (40 + len(payload)).to_bytes(2, "big")
+            ip[9] = 6
+            tcp = bytearray(20)
+            tcp[:4] = struct.pack("!HH", src, dst)
+            tcp[12], tcp[13] = 0x50, flags
+            wire = bytes(ip + tcp) + payload
+            return struct.pack("<IIII", 0, 0, len(wire), len(wire)) + wire
+        header = struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 101)
+        before = packet(40000, 853, 2)
+        marker = packet(40000, 18987, 24, b"qt-control-end")
+        after = (packet(40000, 853, 2) + packet(853, 40000, 18)
+                 + packet(40000, 853, 24, b"a") + packet(853, 40000, 24, b"b")
+                 + packet(853, 40000, 4))
+        self.assertIsNone(dot_after_control(header + before))
+        self.assertEqual(dot_after_control(header + before + marker + after),
+                         dict(syn=1, synack=1, reset=1, outboundPayload=1, inboundPayload=1))
+        self.assertIsNone(dot_after_control(b"invalid"))
+
     def test_capture_requires_both_controls_and_rejects_leaks(self):
         from check_probe import check_capture
         start, end = b"qt-control-start", b"qt-control-end"

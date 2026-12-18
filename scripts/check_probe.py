@@ -14,6 +14,66 @@ def check_capture(data):
             raise ValueError("Unexpected egress: " + repr(marker))
 
 
+def dot_after_control(data):
+    """Diagnostic only: publish counts, never IPs, payloads, or packet timestamps."""
+    import struct
+    endian = {b"\xd4\xc3\xb2\xa1": "<", b"\x4d\x3c\xb2\xa1": "<",
+              b"\xa1\xb2\xc3\xd4": ">", b"\xa1\xb2\x3c\x4d": ">"}.get(data[:4])
+    if not endian or len(data) < 24:
+        return None
+    link = struct.unpack_from(endian + "I", data, 20)[0] & 0xFFFF
+    if link not in (1, 101, 113, 228, 229, 276):
+        return None
+    counts = dict(syn=0, synack=0, reset=0, outboundPayload=0, inboundPayload=0)
+    seen_end = False
+    offset = 24
+    while offset + 16 <= len(data):
+        size = struct.unpack_from(endian + "I", data, offset + 8)[0]
+        offset += 16
+        if size > len(data) - offset:
+            break
+        frame = data[offset:offset+size]
+        offset += size
+        if b"qt-control-end" in frame:
+            seen_end = True
+            continue
+        if not seen_end:
+            continue
+        ipoff = {1: 14, 101: 0, 113: 16, 228: 0, 229: 0, 276: 20}[link]
+        if len(frame) <= ipoff:
+            continue
+        # Ignore fragments and unsupported IPv6 extension headers.
+        version = frame[ipoff] >> 4
+        if version == 4 and len(frame) >= ipoff + 20:
+            ihl = (frame[ipoff] & 15) * 4
+            if ihl < 20 or frame[ipoff+9] != 6 or int.from_bytes(frame[ipoff+6:ipoff+8], "big") & 0x3fff:
+                continue
+            tcp = ipoff + ihl
+            end = min(len(frame), ipoff + int.from_bytes(frame[ipoff+2:ipoff+4], "big"))
+        elif version == 6 and len(frame) >= ipoff + 40 and frame[ipoff+6] == 6:
+            tcp = ipoff + 40
+            end = min(len(frame), tcp + int.from_bytes(frame[ipoff+4:ipoff+6], "big"))
+        else:
+            continue
+        if end < tcp + 20:
+            continue
+        src, dst = struct.unpack_from("!HH", frame, tcp)
+        if src != 853 and dst != 853:
+            continue
+        flags = frame[tcp+13]
+        if flags & 4:
+            counts["reset"] += 1
+        if flags & 2:
+            if flags & 16 and src == 853:
+                counts["synack"] += 1
+            elif not flags & 16 and dst == 853:
+                counts["syn"] += 1
+        header = (frame[tcp+12] >> 4) * 4
+        if header >= 20 and end > tcp + header:
+            counts["outboundPayload" if dst == 853 else "inboundPayload"] += 1
+    return counts if seen_end else None
+
+
 def restored_dns(metrics, phases=("baseline", "stop", "client-loss")):
     results = []
     for phase in phases:
@@ -30,6 +90,10 @@ def report(native_control=False):
     capture = Path("/tmp/quicktile.pcap").read_bytes()
     print("Capture bytes:", len(capture), "control markers:", capture.count(b"qt-control-"))
     check_capture(capture)
+    # Native DNS handshake counters, including failed runs; do not treat these
+    # counters as proof of encryption/validation or change the acceptance criteria.
+    counters = dot_after_control(capture)
+    print("TCP/853 after control end:", counters if counters is not None else "unavailable")
     folder = Path("audit")
     metrics = (folder/"metrics.txt").read_text()
     if native_control:
