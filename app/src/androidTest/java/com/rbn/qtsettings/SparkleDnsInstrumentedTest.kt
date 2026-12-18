@@ -397,7 +397,16 @@ class SparkleDnsInstrumentedTest {
         } finally { client.shutdown() }
         shell("dumpsys connectivity > /data/local/tmp/qt-resolver.txt")
         cc.skysparkle.sparkledns.QueryLog.enableRecording(true)
-        val system = runCatching { InetAddress.getAllByName("my.nextdns.io").any { it is Inet4Address } }
+        // Android's system resolver can still be switching its DNS network just
+        // after VPN activation, even when direct UDP and upstream DoT work.
+        // Require an actual system-resolver IPv4 answer, never substitute the
+        // direct UDP result or allow cleartext fallback.
+        val systemDeadline = SystemClock.elapsedRealtime() + 15_000L
+        var system = runCatching { InetAddress.getAllByName("my.nextdns.io").any { it is Inet4Address } }
+        while (system.getOrDefault(false) != true && SystemClock.elapsedRealtime() < systemDeadline) {
+            SystemClock.sleep(500)
+            system = runCatching { InetAddress.getAllByName("my.nextdns.io").any { it is Inet4Address } }
+        }
         shell("dumpsys connectivity >> /data/local/tmp/qt-resolver.txt")
         val events = cc.skysparkle.sparkledns.QueryLog.snapshot().filter { it.domain == "my.nextdns.io" }
             .map { "${it.type}=${it.status} (${it.latencyMs}ms)" }
