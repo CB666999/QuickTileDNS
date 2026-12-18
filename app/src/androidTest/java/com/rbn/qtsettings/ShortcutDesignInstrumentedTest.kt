@@ -1,6 +1,9 @@
 package com.rbn.qtsettings
 
 import android.graphics.Bitmap
+import cc.skysparkle.sparkledns.DnsTransport
+import com.rbn.qtsettings.feature.dns.domain.DnsSettings
+import com.rbn.qtsettings.feature.usb.domain.UsbSettings
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -55,6 +58,29 @@ class ShortcutDesignInstrumentedTest {
         compose.onNodeWithText("Provider 20").performScrollTo().assertIsDisplayed().performClick()
         assertEquals(actions.last(), selected)
         assertEquals(1, executions)
+    }
+
+    @Test fun shortcutDialogExposesDistinctDotAndDohChoicesForAllFourProviders() {
+        val providers = listOf(
+            "AdGuard" to "dns.adguard-dns.com", "Cloudflare" to "one.one.one.one",
+            "NextDNS" to "abc123.dns.nextdns.io", "Quad9" to "dns.quad9.net"
+        ).mapIndexed { index, (name, host) ->
+            DnsProvider("$index", name, DnsTarget.Hostname(host), false, true)
+        }
+        val actions = QuickActionResolver.buildQuickActions(instrumentation.targetContext,
+            DnsSettings(toggleOff = false, toggleAuto = false, providers = providers),
+            UsbSettings(), TileType.DNS)
+        val chosen = mutableListOf<QuickActionKind.DnsHostname>()
+        compose.setContent { QuickTileSettingsTheme {
+            QuickActionsDialog(TileType.DNS, actions, {}, {}, { chosen += it.kind as QuickActionKind.DnsHostname })
+        } }
+        providers.forEach { provider ->
+            compose.onNodeWithText(provider.name).performScrollTo().assertIsDisplayed().performClick()
+            compose.onNodeWithText("${provider.name} (DoH)").performScrollTo().assertIsDisplayed().performClick()
+        }
+        assertEquals(providers.flatMap {
+            listOf(QuickActionKind.DnsHostname(it, DnsTransport.DOT), QuickActionKind.DnsHostname(it, DnsTransport.DOH))
+        }, chosen)
     }
 
     @Test fun emptyQuickActions_cancelAndOpenAppDoNotExecuteAnAction() {

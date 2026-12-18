@@ -4,11 +4,19 @@ import android.app.KeyguardManager
 import android.content.ComponentName
 import android.content.Intent
 import android.os.Bundle
+import android.net.VpnService
+import androidx.activity.result.contract.ActivityResultContracts
+import cc.skysparkle.sparkledns.DnsTransport
+import com.rbn.qtsettings.platform.dns.SparkleBridge
+import kotlinx.coroutines.CancellationException
 import android.service.quicksettings.TileService
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.core.content.IntentCompat
 import androidx.lifecycle.lifecycleScope
 import com.rbn.qtsettings.core.designsystem.theme.QuickTileSettingsTheme
@@ -31,9 +39,35 @@ class QuickActionDialogActivity : ComponentActivity() {
     private val container get() = (application as QuickTileSettingsApplication).container
     private val wifiScanSupported get() = TileAvailability.wifiScan(this)
 
+    private var pendingDnsId: String? = null
+    private var pendingTransport: DnsTransport? = null
+    private var executing by mutableStateOf(false)
+
+    private val vpnPermission = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val id = pendingDnsId
+        val transport = pendingTransport
+        pendingDnsId = null
+        pendingTransport = null
+        val provider = container.dnsSettingsStore.read().providers.firstOrNull { it.id == id && it.selectedForCycle }
+        if (result.resultCode == RESULT_OK && provider != null && transport != null) {
+            executeDnsTransport(QuickActionKind.DnsHostname(provider, transport))
+        } else {
+            executing = false
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("pendingDnsId", pendingDnsId)
+        outState.putString("pendingTransport", pendingTransport?.name)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setShowWhenLocked(true)
+        pendingDnsId = savedInstanceState?.getString("pendingDnsId")
+        pendingTransport = savedInstanceState?.getString("pendingTransport")?.let { name -> DnsTransport.entries.firstOrNull { it.name == name } }
+        executing = pendingDnsId != null
 
         // Wi-Fi scan throttling needs a chosen Root/Shizuku method, not WRITE_SECURE_SETTINGS.
         if (resolveTileType() == TileType.WIFI_SCAN) {
@@ -62,9 +96,10 @@ class QuickActionDialogActivity : ComponentActivity() {
                 QuickActionsDialog(
                     tileType = tileType,
                     actions = actions,
-                    onDismiss = { finish() },
-                    onOpenApp = { openApp(tileType) },
-                    onActionClick = { action -> runQuickAction(action) }
+                    onDismiss = { if (!executing) finish() },
+                    onOpenApp = { if (!executing) openApp(tileType) },
+                    onActionClick = { action -> runQuickAction(action) },
+                    busy = executing
                 )
             }
         }
@@ -110,6 +145,7 @@ class QuickActionDialogActivity : ComponentActivity() {
     }
 
     private fun runQuickAction(action: QuickAction) {
+        if (executing) return
         val requiresUnlock = when (action.kind) {
             QuickActionKind.DnsAuto,
             is QuickActionKind.DnsHostname,
@@ -145,6 +181,25 @@ class QuickActionDialogActivity : ComponentActivity() {
 
     private fun executeQuickAction(action: QuickAction) {
         val kind = action.kind
+        if (kind is QuickActionKind.DnsHostname) {
+            if (executing) return
+            executing = true
+            val needsVpn = kind.transport == DnsTransport.DOH || SparkleBridge.enabled(this)
+            try {
+                val consent = if (needsVpn) VpnService.prepare(this) else null
+                if (consent != null) {
+                    pendingDnsId = kind.entry.id
+                    pendingTransport = kind.transport
+                    vpnPermission.launch(consent)
+                } else executeDnsTransport(kind)
+            } catch (_: Exception) {
+                pendingDnsId = null
+                pendingTransport = null
+                executing = false
+                Toast.makeText(this, R.string.toast_error_saving_settings, Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
         if (kind is QuickActionKind.ScanThrottle) {
             // Root or Shizuku answers asynchronously; the dialog closes once it has.
             lifecycleScope.launch {
@@ -169,15 +224,7 @@ class QuickActionDialogActivity : ComponentActivity() {
                     )
                 }
 
-                is QuickActionKind.DnsHostname -> {
-                    handleDnsActionResult(
-                        result = SystemQuickActions.setActiveDns(this, kind.entry.target.value),
-                        successMessage = getString(
-                            R.string.shortcut_toast_dns_hostname,
-                            kind.entry.name
-                        )
-                    )
-                }
+                is QuickActionKind.DnsHostname -> Unit // Handled asynchronously above.
 
                 is QuickActionKind.UsbDebugging -> {
                     val usbSettings = container.usbSettingsStore.read()
@@ -242,6 +289,25 @@ class QuickActionDialogActivity : ComponentActivity() {
             Toast.makeText(this, R.string.toast_error_saving_settings, Toast.LENGTH_SHORT).show()
         } finally {
             finish()
+        }
+    }
+
+    private fun executeDnsTransport(kind: QuickActionKind.DnsHostname) {
+        executing = true
+        lifecycleScope.launch {
+            try {
+                val result = SystemQuickActions.setActiveDnsTransport(
+                    this@QuickActionDialogActivity, kind.entry.target.value, kind.transport
+                )
+                handleDnsActionResult(result, getString(R.string.shortcut_toast_dns_hostname,
+                    "${kind.entry.name} (${if (kind.transport == DnsTransport.DOH) "DoH" else "DoT"})"))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                Toast.makeText(this@QuickActionDialogActivity, R.string.toast_error_saving_settings, Toast.LENGTH_SHORT).show()
+            } finally {
+                finish()
+            }
         }
     }
 

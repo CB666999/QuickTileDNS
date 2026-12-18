@@ -1,6 +1,16 @@
 package com.rbn.qtsettings.platform.shortcuts
 
 import android.content.Context
+import android.net.VpnService
+import cc.skysparkle.sparkledns.Blocklist
+import cc.skysparkle.sparkledns.DnsTransport
+import cc.skysparkle.sparkledns.DohVpnService
+import cc.skysparkle.sparkledns.Prefs
+import cc.skysparkle.sparkledns.ResolverCatalog
+import com.rbn.qtsettings.platform.automation.VpnDetectionUtils
+import com.rbn.qtsettings.platform.dns.SparkleBridge
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import com.rbn.qtsettings.feature.dns.data.toPersisted
 import com.rbn.qtsettings.feature.dns.domain.DnsActionResult
 import com.rbn.qtsettings.feature.dns.domain.DnsActions
@@ -27,6 +37,53 @@ object SystemQuickActions {
 
     fun setActiveDns(context: Context, hostname: String): SystemQuickActionResult =
         dnsActions(context).set(DnsTarget.Hostname(hostname)).toQuickActionResult()
+
+    /**
+     * Switch through the existing native DNS gateway and VPN recovery path.
+     * DoH needs the VPN; DoT keeps the user's existing filter switch state.
+     */
+    internal suspend fun setActiveDnsTransport(
+        context: Context, hostname: String, transport: DnsTransport
+    ): SystemQuickActionResult {
+        val actions = dnsActions(context)
+        if (!actions.hasPermission()) return SystemQuickActionResult.PERMISSION_MISSING
+        val prefs = Prefs(context)
+        val candidate = when (transport) {
+            DnsTransport.DOT -> ResolverCatalog.dot(hostname)
+            DnsTransport.DOH -> prefs.httpsProvider(hostname)
+        } ?: return SystemQuickActionResult.INVALID_DNS_HOSTNAME
+        val useVpn = transport == DnsTransport.DOH || SparkleBridge.enabled(context)
+        if (useVpn && (VpnService.prepare(context) != null || VpnDetectionUtils.isVpnActive(context)))
+            return SystemQuickActionResult.FAILED
+
+        // The existing service restores native strict DNS and releases the TUN before
+        // a new transport may be committed. Do not edit the live session's preferences.
+        if (DohVpnService.startingOrActive || SparkleBridge.requestId(context) != null) {
+            if (prefs.selectedDohId() == null && actions.read() == DnsTarget.Hostname(hostname) &&
+                DohVpnService.active.value?.url == candidate.url && prefs.transportChoice(hostname) == transport) {
+                return SystemQuickActionResult.SUCCESS
+            }
+            if (!SparkleBridge.stop(context)) return SystemQuickActionResult.FAILED
+            val stopped = withTimeoutOrNull(30_000L) {
+                while (DohVpnService.startingOrActive || SparkleBridge.requestId(context) != null ||
+                    VpnDetectionUtils.isVpnActive(context)) delay(100)
+                true
+            } == true
+            if (!stopped || SparkleBridge.restoreFailed.value) return SystemQuickActionResult.FAILED
+        }
+        if (!prefs.chooseHostnameTransport(hostname, transport)) return SystemQuickActionResult.FAILED
+        if (transport == DnsTransport.DOH) {
+            SparkleBridge.setEnabled(context, true)
+            Blocklist.setEnabled(context, true)
+        }
+        val result = setActiveDns(context, hostname)
+        if (result != SystemQuickActionResult.SUCCESS || !useVpn) return result
+        // A queued service start is not a confirmed encrypted connection.
+        return if (withTimeoutOrNull(30_000L) {
+            while (DohVpnService.active.value?.url != candidate.url) delay(100)
+            true
+        } == true) SystemQuickActionResult.SUCCESS else SystemQuickActionResult.FAILED
+    }
 
     fun setDnsMode(context: Context, mode: String): SystemQuickActionResult {
         val actions = dnsActions(context)

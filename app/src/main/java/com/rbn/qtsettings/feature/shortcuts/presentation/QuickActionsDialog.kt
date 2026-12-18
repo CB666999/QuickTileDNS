@@ -1,6 +1,7 @@
 package com.rbn.qtsettings.feature.shortcuts.presentation
 
 import androidx.compose.material3.Text
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -12,7 +13,8 @@ import com.rbn.qtsettings.core.designsystem.SettingsGroup
 @Composable
 internal fun QuickActionsDialog(
     tileType: TileType, actions: List<QuickAction>, onDismiss: () -> Unit,
-    onOpenApp: () -> Unit, onActionClick: (QuickAction) -> Unit
+    onOpenApp: () -> Unit, onActionClick: (QuickAction) -> Unit,
+    busy: Boolean = false
 ) {
     AppDialog(
         title = stringResource(when (tileType) {
@@ -23,9 +25,10 @@ internal fun QuickActionsDialog(
         }),
         onDismissRequest = onDismiss,
         confirmLabel = stringResource(R.string.quick_action_open_app), onConfirm = onOpenApp,
-        dismissLabel = stringResource(R.string.dialog_cancel)
+        dismissLabel = stringResource(R.string.dialog_cancel), confirmEnabled = !busy
     ) {
-        if (actions.isEmpty()) Text(stringResource(R.string.quick_action_no_actions))
+        if (busy) CircularProgressIndicator()
+        else if (actions.isEmpty()) Text(stringResource(R.string.quick_action_no_actions))
         else SettingsGroup(actions, itemKey = { it.kind }) { action ->
             SettingsActionRow(action.label, action.description, painterResource(action.iconRes),
                 onClick = { onActionClick(action) })

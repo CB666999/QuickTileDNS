@@ -2,6 +2,8 @@ package com.rbn.qtsettings.feature.shortcuts.presentation
 
 import android.content.ComponentName
 import android.content.Context
+import cc.skysparkle.sparkledns.DnsTransport
+import cc.skysparkle.sparkledns.Prefs
 import com.rbn.qtsettings.R
 import com.rbn.qtsettings.feature.dns.domain.DnsProvider
 import com.rbn.qtsettings.feature.dns.domain.DnsSettings
@@ -28,7 +30,7 @@ internal data class QuickAction(
 internal sealed interface QuickActionKind {
     data object DnsOff : QuickActionKind
     data object DnsAuto : QuickActionKind
-    data class DnsHostname(val entry: DnsProvider) : QuickActionKind
+    data class DnsHostname(val entry: DnsProvider, val transport: DnsTransport = DnsTransport.DOT) : QuickActionKind
     data class UsbDebugging(val enable: Boolean) : QuickActionKind
     data class ScanThrottle(val enable: Boolean) : QuickActionKind
 }
@@ -110,13 +112,25 @@ internal object QuickActionResolver {
                 kind = QuickActionKind.DnsAuto
             )
         }
+        val prefs = Prefs(context)
         dns.providers.filter { it.selectedForCycle }.forEach { entry ->
+            val hostname = entry.target.value
             actions += QuickAction(
                 label = entry.name,
-                description = entry.target.value,
+                description = "DoT · $hostname",
                 iconRes = getDnsIcon(entry),
-                kind = QuickActionKind.DnsHostname(entry)
+                kind = QuickActionKind.DnsHostname(entry, DnsTransport.DOT)
             )
+            // Only offer HTTPS when the exact provider has a validated endpoint.
+            // NextDNS uses its configured profile ID; never invent a profile or fall back.
+            prefs.httpsProvider(hostname)?.let { https ->
+                actions += QuickAction(
+                    label = "${entry.name} (DoH)",
+                    description = https.url,
+                    iconRes = getDnsIcon(entry),
+                    kind = QuickActionKind.DnsHostname(entry, DnsTransport.DOH)
+                )
+            }
         }
         return actions
     }

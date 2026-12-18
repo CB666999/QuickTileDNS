@@ -80,6 +80,17 @@ class Prefs(context: Context) {
         return sp.edit().putString("transport:${ResolverCatalog.key(host)}", transport.name).commit()
     }
 
+    /** An explicit hostname shortcut replaces an independent selection, but never deletes it. */
+    fun chooseHostnameTransport(host: String, transport: DnsTransport): Boolean {
+        val candidate = when (transport) {
+            DnsTransport.DOT -> ResolverCatalog.dot(host)
+            DnsTransport.DOH -> httpsProvider(host)
+        }
+        if (candidate == null) return false
+        return sp.edit().remove("selected_doh_profile")
+            .putString("transport:${ResolverCatalog.key(host)}", transport.name).commit()
+    }
+
     fun clearTransportChoice(host: String) {
         sp.edit { remove("transport:${ResolverCatalog.key(host)}") }
     }

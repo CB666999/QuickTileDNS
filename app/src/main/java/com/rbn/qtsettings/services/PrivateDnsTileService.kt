@@ -1,5 +1,6 @@
 package com.rbn.qtsettings.services
 
+import cc.skysparkle.sparkledns.protocolName
 import android.content.Context
 import android.content.SharedPreferences
 import android.database.ContentObserver
@@ -399,6 +400,9 @@ class PrivateDnsTileService : TileService() {
                     tile.label = getString(R.string.dns_state_on_with_host)
                 }
                 tile.icon = Icon.createWithResource(this, getDnsIcon(currentActualHostname))
+                if (dnsRevert.remainingSeconds.value == null && activeDoh != null) {
+                    tile.subtitle = activeDoh.protocolName
+                }
                 if (currentActualHostname.isNullOrBlank() && PermissionUtils.hasWriteSecureSettingsPermission(
                         this
                     )
