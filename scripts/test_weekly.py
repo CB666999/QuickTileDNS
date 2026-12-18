@@ -46,6 +46,14 @@ class ProbeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 restored_dns(metrics)
 
+    def test_native_control_does_not_replace_full_tunnel_restoration(self):
+        from check_probe import restored_dns
+        metrics = ("strictDns=baseline uncachedA=ok elapsedMs=50 attempts=1\n"
+                   "strictDns=client-loss uncachedA=ok elapsedMs=100 attempts=1")
+        self.assertEqual(len(restored_dns(metrics, ("baseline", "client-loss"))), 2)
+        with self.assertRaises(ValueError):
+            restored_dns(metrics)
+
     def test_capture_requires_both_controls_and_rejects_leaks(self):
         from check_probe import check_capture
         start, end = b"qt-control-start", b"qt-control-end"

@@ -14,9 +14,9 @@ def check_capture(data):
             raise ValueError("Unexpected egress: " + repr(marker))
 
 
-def restored_dns(metrics):
+def restored_dns(metrics, phases=("baseline", "stop", "client-loss")):
     results = []
-    for phase in ("baseline", "stop", "client-loss"):
+    for phase in phases:
         match = re.search(rf"strictDns={phase} uncachedA=ok elapsedMs=(\d+) attempts=(\d+)\b", metrics)
         if not match:
             raise ValueError("Missing uncached strict DNS answer after " + phase)
@@ -26,12 +26,17 @@ def restored_dns(metrics):
     return results
 
 
-def report():
+def report(native_control=False):
     capture = Path("/tmp/quicktile.pcap").read_bytes()
     print("Capture bytes:", len(capture), "control markers:", capture.count(b"qt-control-"))
     check_capture(capture)
     folder = Path("audit")
     metrics = (folder/"metrics.txt").read_text()
+    if native_control:
+        summary = ["Native strict DNS control (no VPN started)", *restored_dns(metrics, ("baseline", "client-loss"))]
+        print("\n".join(summary))
+        (folder/"probe.md").write_text("\n\n".join(summary) + "\n")
+        return
     match = re.search(r"queries=200 cpuMs=\d+ elapsedMs=\d+ baseKiB=\d+ peakKiB=\d+", metrics)
     if not match:
         raise ValueError("No workload measurements")
@@ -51,4 +56,5 @@ def report():
 
 
 if __name__ == "__main__":
-    report()
+    import sys
+    report(native_control=sys.argv[1:] == ["native"])

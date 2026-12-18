@@ -52,11 +52,17 @@ cleanup() {
   adb shell cat /data/local/tmp/qt-resolver.txt >audit/resolver.txt 2>/dev/null || true
   adb logcat -d -s DnsResolver:I resolv:I SkysparkleDNS:I >audit/transport.txt
   adb logcat -d -s QtWeekly:I >audit/metrics.txt
+  # Only synthetic recovery metrics, not raw resolver logs or packet captures.
+  grep -E 'strictDns=(baseline|stop|client-loss) ' audit/metrics.txt || true
   adb shell dumpsys meminfo "$package" >audit/meminfo.txt
   adb shell dumpsys batterystats "$package" >audit/battery.txt
   adb shell dumpsys battery reset
 }
 trap cleanup EXIT
-timeout 300 adb shell am instrument -w -e weekly true -e transport "${1:-doh}" -e class com.rbn.qtsettings.SparkleDnsInstrumentedTest "$runner" | tee audit/device.txt
+if [[ "${1:-doh}" == native ]]; then
+  timeout 300 adb shell am instrument -w -e nativeControl true -e class 'com.rbn.qtsettings.SparkleDnsInstrumentedTest#emulatorNativeStrictDnsRecoveryWithoutVpn' "$runner" | tee audit/device.txt
+else
+  timeout 300 adb shell am instrument -w -e weekly true -e transport "${1:-doh}" -e class 'com.rbn.qtsettings.SparkleDnsInstrumentedTest#emulatorFullRoutingLocalDnsAndRestore' "$runner" | tee audit/device.txt
+fi
 grep -Fq 'OK (1 test)' audit/device.txt
 wait "$server"

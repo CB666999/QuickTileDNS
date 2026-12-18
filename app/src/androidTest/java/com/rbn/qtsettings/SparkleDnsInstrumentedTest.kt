@@ -210,6 +210,56 @@ class SparkleDnsInstrumentedTest {
         }
     }
 
+    /** Independent emulator control: native strict DNS recovery without ever starting a VPN.
+     * This distinguishes native resolver/environment problems from full-tunnel teardown.
+     */
+    @Test fun emulatorNativeStrictDnsRecoveryWithoutVpn() {
+        assumeTrue(Build.HARDWARE in setOf("ranchu", "goldfish"))
+        assumeTrue(InstrumentationRegistry.getArguments().getString("nativeControl") == "true")
+        val cm = requireNotNull(app.getSystemService(ConnectivityManager::class.java))
+        val resolver = app.contentResolver
+        val oldMode = Settings.Global.getString(resolver, PRIVATE_DNS_MODE)
+        val oldHost = Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER)
+        val target = "abc123.dns.nextdns.io"
+        shell("pm grant ${app.packageName} android.permission.WRITE_SECURE_SETTINGS")
+        try {
+            assertFalse(DohVpnService.startingOrActive)
+            assertFalse(cm.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true)
+            assertTrue(Settings.Global.putString(resolver, PRIVATE_DNS_SPECIFIER, target))
+            assertTrue(Settings.Global.putString(resolver, PRIVATE_DNS_MODE, "hostname"))
+            captureControl("start")
+            verifyRestoredDns(cm, target, "baseline", "my.nextdns.io")
+            val token = java.util.UUID.randomUUID().toString()
+            RecoveryLease.bind(app, token)
+            awaitState("Native control recovery service did not bind") { RecoveryLease.arm(app, token, target) }
+            assertTrue(Settings.Global.putString(resolver, PRIVATE_DNS_MODE, "off"))
+            awaitState("Native control Private DNS never disengaged") {
+                cm.getLinkProperties(cm.activeNetwork)?.isPrivateDnsActive == false
+            }
+            // No app DNS lookup may run while strict mode is disabled.
+            RecoveryLease.release(app, keepLease = true)
+            awaitState("Native control strict DNS not restored") {
+                Settings.Global.getString(resolver, PRIVATE_DNS_MODE) == "hostname"
+            }
+            assertEquals(target, Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER))
+            verifyRestoredDns(cm, target, "client-loss", "test.nextdns.io")
+            captureControl("end")
+        } finally {
+            RecoveryLease.release(app)
+            Settings.Global.putString(resolver, PRIVATE_DNS_SPECIFIER, oldHost)
+            Settings.Global.putString(resolver, PRIVATE_DNS_MODE, oldMode)
+        }
+    }
+
+    private fun captureControl(phase: String) {
+        java.net.Socket().use { socket ->
+            socket.soTimeout = 5000
+            socket.connect(java.net.InetSocketAddress("10.0.2.2", 18987), 5000)
+            socket.getOutputStream().write("qt-control-$phase".toByteArray())
+            assertEquals(42, socket.getInputStream().read())
+        }
+    }
+
     // The Settings write returns before Android finishes revalidating strict Private DNS.
     // Require a fresh answer before the next test phase changes the network again.
     private fun verifyRestoredDns(cm: ConnectivityManager, host: String, phase: String, name: String) {
@@ -222,6 +272,16 @@ class SparkleDnsInstrumentedTest {
                 links.isPrivateDnsActive && links.privateDnsServerName == host
         }
         val network = requireNotNull(cm.activeNetwork)
+        fun routeDiagnostic(event: String) {
+            val current = cm.activeNetwork
+            val links = cm.getLinkProperties(current)
+            val caps = cm.getNetworkCapabilities(current)
+            android.util.Log.i("QtWeekly", "strictDns=$phase event=$event elapsedMs=${SystemClock.elapsedRealtime() - start}" +
+                " strict=${links?.isPrivateDnsActive == true} sameNetwork=${current == network}" +
+                " validated=${caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true}" +
+                " dnsServers=${links?.dnsServers?.size ?: 0}")
+        }
+        routeDiagnostic("routeReady")
         fun assertNativeRoute() {
             assertEquals("Physical network changed after $phase", network, cm.activeNetwork)
             val links = requireNotNull(cm.getLinkProperties(network))
@@ -233,6 +293,7 @@ class SparkleDnsInstrumentedTest {
         while (SystemClock.elapsedRealtime() < deadline && attempt < 3) {
             assertNativeRoute()
             attempt++
+            routeDiagnostic("attempt$attempt")
             val result = CompletableFuture<Boolean>()
             val cancel = android.os.CancellationSignal()
             DnsResolver.getInstance().query(
@@ -251,7 +312,7 @@ class SparkleDnsInstrumentedTest {
             )
             try {
                 val remaining = (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(1)
-                val success = result.get(minOf(remaining, 8_000L), TimeUnit.MILLISECONDS)
+                val success = result.get(minOf(remaining, 10_000L), TimeUnit.MILLISECONDS)
                 assertTrue("No fresh IPv4 answer after $phase", success)
                 assertNativeRoute()
                 val elapsed = SystemClock.elapsedRealtime() - start
@@ -259,15 +320,17 @@ class SparkleDnsInstrumentedTest {
                 android.util.Log.i("QtWeekly", "strictDns=$phase uncachedA=ok elapsedMs=$elapsed attempts=$attempt")
                 return
             } catch (e: java.util.concurrent.TimeoutException) {
-                android.util.Log.w("QtWeekly", "strictDns=$phase attempt=$attempt timeout")
+                routeDiagnostic("timeout$attempt")
             } catch (e: java.util.concurrent.ExecutionException) {
                 if (e.cause !is DnsResolver.DnsException) throw e
-                android.util.Log.w("QtWeekly", "strictDns=$phase attempt=$attempt resolverError")
+                val error = e.cause as DnsResolver.DnsException
+                routeDiagnostic("resolverError${attempt}Code${error.code}")
             } finally {
                 cancel.cancel()
             }
             SystemClock.sleep(200)
         }
+        routeDiagnostic("failed")
         fail("No uncached strict DNS answer after $phase within 30 seconds (attempts=$attempt)")
     }
 
