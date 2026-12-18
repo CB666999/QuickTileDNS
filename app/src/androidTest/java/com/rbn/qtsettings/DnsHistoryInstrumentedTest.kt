@@ -99,6 +99,35 @@ class DnsHistoryInstrumentedTest {
         }
     }
 
+    @Test fun simultaneousAAndHttpsShareOneCardAndKeepIndividualDetails() {
+        val domain = "grouped.probe.example"
+        try {
+            QueryLog.enableRecording(true)
+            QueryLog.clear()
+            // A real log timestamps each request; retry a fixture that crosses a second boundary.
+            for (attempt in 1..5) {
+                QueryLog.clear()
+                val remaining = 1000 - System.currentTimeMillis() % 1000
+                if (remaining < 300) Thread.sleep(remaining + 25)
+                QueryLog.record(DnsMessage.Question(domain, 1), QueryStatus.BLOCKED, 1, -1, 3,
+                    blockedBy = listOf("Gruppentest"))
+                QueryLog.record(DnsMessage.Question(domain, 65), QueryStatus.BLOCKED, 2, -1, 0,
+                    blockedBy = listOf("Gruppentest"))
+                if (QueryLog.snapshot().map { it.time / 1000 }.distinct().size == 1) break
+            }
+            assertEquals(1, QueryLog.snapshot().map { it.time / 1000 }.distinct().size)
+            compose.setContent { QuickTileSettingsTheme { QueryHistory {} } }
+            compose.onAllNodesWithText(domain).assertCountEquals(1)
+            compose.onNodeWithText("A · HTTPS · 2 DNS-Anfragen").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText(domain).performScrollTo().performClick()
+            compose.onNodeWithText("A · NXDOMAIN · 1 ms").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("HTTPS · NODATA · 2 ms").performScrollTo().assertIsDisplayed()
+            assertEquals(2, QueryLog.snapshot().size)
+        } finally {
+            QueryLog.enableRecording(false)
+        }
+    }
+
     @Test fun expandedEntryKeepsBothSourceNamesAfterRemoval() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext
         val file = File.createTempFile("source", ".txt", app.cacheDir)

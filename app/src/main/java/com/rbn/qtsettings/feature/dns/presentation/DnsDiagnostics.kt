@@ -129,6 +129,8 @@ internal fun QueryHistory(close: () -> Unit) {
         val search = domain ?: term.trim()
         entries.filter { it.matchesFilter(search, filter, source) }
     }
+    val oldestRecent = entries.getOrNull(QueryLog.MAX_ENTRIES - 1)?.id
+    val groups = remember(shown, oldestRecent) { groupQueryEntries(shown, oldestRecent) }
     LaunchedEffect(recording, paused, expanded) {
         if (recording && !paused && expanded == null) QueryLog.changes().collect { entries = QueryLog.history() }
     }
@@ -170,7 +172,8 @@ internal fun QueryHistory(close: () -> Unit) {
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(if (shown.size > limit) "$limit von ${shown.size} Treffern" else "${shown.size} Treffer", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+            Text(if (groups.size > limit) "$limit von ${groups.size} Einträgen · ${shown.size} Anfragen"
+                else "${groups.size} Einträge · ${shown.size} Anfragen", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
             TextButton(onClick = { paused = !paused; expanded = null }) { Text(if (paused) "Live fortsetzen" else "Pausieren") }
             IconButton(onClick = { QueryLog.clear(); entries = emptyList(); expanded = null; source = null; showLists = false }) {
                 Icon(Icons.Outlined.Delete, "Verlauf löschen")
@@ -182,18 +185,21 @@ internal fun QueryHistory(close: () -> Unit) {
             entries.isEmpty() -> "Noch keine Anfragen aufgezeichnet."
             else -> "Keine passenden Anfragen im Verlauf."
         })
-        val oldestRecent = entries.getOrNull(QueryLog.MAX_ENTRIES - 1)?.id
-        shown.take(limit).forEach { entry ->
-            key(entry.id) {
-                QueryRow(entry, expanded == entry.id, oldestRecent != null && entry.id < oldestRecent) { expanded = if (expanded == entry.id) null else entry.id }
+        groups.take(limit).forEach { group ->
+            key(group.newest.id) {
+                QueryRow(group, expanded == group.newest.id) {
+                    expanded = if (expanded == group.newest.id) null else group.newest.id
+                }
             }
         }
-        if (limit < shown.size) TextButton(onClick = { limit += 25 }) { Text("Weitere Anfragen") }
+        if (limit < groups.size) TextButton(onClick = { limit += 25 }) { Text("Weitere Anfragen") }
     }
 }
 
 @Composable
-private fun QueryRow(entry: QueryEntry, open: Boolean, older: Boolean, toggle: () -> Unit) {
+private fun QueryRow(group: QueryHistoryGroup, open: Boolean, toggle: () -> Unit) {
+    val entry = group.newest
+    val older = group.older
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val scheme = MaterialTheme.colorScheme
@@ -215,10 +221,14 @@ private fun QueryRow(entry: QueryEntry, open: Boolean, older: Boolean, toggle: (
                 Column(Modifier.fillMaxWidth().clickable(onClick = toggle).padding(12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(entry.domain, Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
-                        Text(WireDnsMessage.typeName(entry.type), style = MaterialTheme.typography.labelMedium)
+                        if (group.entries.size == 1)
+                            Text(WireDnsMessage.typeName(entry.type), style = MaterialTheme.typography.labelMedium)
                         Icon(if (open) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, if (open) "Schließen" else "Details")
                     }
                     Text("${if (entry.status == QueryStatus.OK) entry.resolver else entry.status.label()} · $stamp", color = color, style = MaterialTheme.typography.labelMedium)
+                    if (group.entries.size > 1) Text(
+                        group.types.joinToString(" · ") { WireDnsMessage.typeName(it) } +
+                            " · ${group.entries.size} DNS-Anfragen", style = MaterialTheme.typography.labelMedium)
                     if (older) Text("Letzte Sperre dieser Domain · älterer Eintrag", style = MaterialTheme.typography.bodySmall)
                     if (!open && entry.status == QueryStatus.BLOCKED && entry.sources.isNotEmpty()) {
                         Text(if (entry.sources.size == 1) "Sperrliste" else "Sperrlisten", style = MaterialTheme.typography.labelMedium, color = color)
@@ -234,14 +244,17 @@ private fun QueryRow(entry: QueryEntry, open: Boolean, older: Boolean, toggle: (
                     } else Text(entry.description(), color = color)
                     if (entry.status == QueryStatus.BLOCKED) Text("Lokal beantwortet · nicht weitergeleitet")
                     else if (entry.status == QueryStatus.OK) Text("Lokal nicht gesperrt. Filterdetails des DNS-Anbieters sind hier nicht verfügbar.")
-                    val code = when (entry.rcode) {
-                        0 -> if (entry.status == QueryStatus.BLOCKED) "NODATA" else "NOERROR"
-                        2 -> "SERVFAIL"
-                        3 -> "NXDOMAIN"
-                        null -> "Keine Antwort"
-                        else -> "RCODE ${entry.rcode}"
+                    group.entries.forEach { query ->
+                        val code = when (query.rcode) {
+                            0 -> if (query.status == QueryStatus.BLOCKED) "NODATA" else "NOERROR"
+                            2 -> "SERVFAIL"
+                            3 -> "NXDOMAIN"
+                            null -> "Keine Antwort"
+                            else -> "RCODE ${query.rcode}"
+                        }
+                        val type = if (group.entries.size > 1) "${WireDnsMessage.typeName(query.type)} · " else ""
+                        Text("$type$code · ${query.latencyMs} ms", style = MaterialTheme.typography.bodySmall)
                     }
-                    Text("$code · ${entry.latencyMs} ms", style = MaterialTheme.typography.bodySmall)
                     Companies.of(entry.domain)?.let { Text("Anbieter · ${it.label}") }
                     if (entry.status == QueryStatus.BLOCKED) {
                         var action by remember { mutableStateOf("") }
