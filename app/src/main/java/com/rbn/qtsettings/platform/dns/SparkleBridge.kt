@@ -97,12 +97,25 @@ internal object SparkleBridge {
         return mode(context) == DNS_MODE_ON && !host(context).isNullOrBlank()
     }
 
+    // Once the TUN has closed, request Android to re-check the physical
+    // network. Strict Private DNS remains configured throughout; this does
+    // not switch resolvers or allow a cleartext DNS fallback.
+    private fun revalidateNativeNetwork(context: Context) {
+        val cm = context.getSystemService(android.net.ConnectivityManager::class.java) ?: return
+        val network = cm.activeNetwork ?: return
+        val capabilities = cm.getNetworkCapabilities(network) ?: return
+        if (capabilities.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) return
+        if (android.provider.Settings.Global.getString(context.contentResolver, PRIVATE_DNS_MODE) != DNS_MODE_ON) return
+        runCatching { cm.reportNetworkConnectivity(network, false) }
+    }
+
     @Synchronized fun released(context: Context, id: String?) {
         val pending = pendingStopLease
         if (pending != null && pending.first == id) {
             pendingStopLease = null
             RecoveryLease.release(context, keepLease = !pending.second)
             stopRequested = false
+            revalidateNativeNetwork(context)
         } else if (pending == null && (requestId(context) == null || requestId(context) == id)) {
             // A failed callback must not leave the app permanently unable to start.
             // If ownership remains, the pre-existing recovery lease stays armed.
