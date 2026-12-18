@@ -18,6 +18,7 @@ data class ShortcutRequest(val action: String, val tile: ShortcutTile, val short
             Constants.ACTION_DNS_ADGUARD -> ShortcutRequest(action, ShortcutTile.Dns, ShortcutCatalog.SHORTCUT_ID_DNS_ADGUARD)
             Constants.ACTION_DNS_CLOUDFLARE -> ShortcutRequest(action, ShortcutTile.Dns, ShortcutCatalog.SHORTCUT_ID_DNS_CLOUDFLARE)
             Constants.ACTION_DNS_QUAD9 -> ShortcutRequest(action, ShortcutTile.Dns, ShortcutCatalog.SHORTCUT_ID_DNS_QUAD9)
+            Constants.ACTION_DNS_DOH -> ShortcutRequest(action, ShortcutTile.Dns, null)
             Constants.ACTION_DNS_CUSTOM -> ShortcutRequest(action, ShortcutTile.Dns, null)
             Constants.ACTION_USB_ON -> ShortcutRequest(action, ShortcutTile.Usb, ShortcutCatalog.SHORTCUT_ID_USB_ON)
             Constants.ACTION_USB_OFF -> ShortcutRequest(action, ShortcutTile.Usb, ShortcutCatalog.SHORTCUT_ID_USB_OFF)

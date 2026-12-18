@@ -24,10 +24,11 @@ class ShortcutExecutionPolicyTest {
 
     @Test fun everyPublishedActionIsRecognised_andOthersAreIgnored() {
         listOf(Constants.ACTION_DNS_OFF, Constants.ACTION_DNS_AUTO, Constants.ACTION_DNS_ADGUARD,
-            Constants.ACTION_DNS_CLOUDFLARE, Constants.ACTION_DNS_QUAD9, Constants.ACTION_DNS_CUSTOM)
+            Constants.ACTION_DNS_CLOUDFLARE, Constants.ACTION_DNS_QUAD9, Constants.ACTION_DNS_CUSTOM, Constants.ACTION_DNS_DOH)
             .forEach { assertEquals(ShortcutTile.Dns, ShortcutRequest.from(it)?.tile) }
         listOf(Constants.ACTION_USB_ON, Constants.ACTION_USB_OFF)
             .forEach { assertEquals(ShortcutTile.Usb, ShortcutRequest.from(it)?.tile) }
+        assertNull(ShortcutRequest.from(Constants.ACTION_DNS_DOH)?.shortcutId)
         assertNull("Custom DNS IDs depend on the entry", ShortcutRequest.from(Constants.ACTION_DNS_CUSTOM)?.shortcutId)
         assertNull(ShortcutRequest.from(null))
         assertNull(ShortcutRequest.from("com.rbn.qtsettings.action.UNKNOWN"))

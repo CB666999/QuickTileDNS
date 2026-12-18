@@ -1,6 +1,7 @@
 package com.rbn.qtsettings.feature.shortcuts.domain
 
 import com.rbn.qtsettings.data.DnsHostnameEntry
+import cc.skysparkle.sparkledns.ResolverCatalog
 
 /** Stable IDs and ordering shared by persistence, launcher publishing and execution. */
 object ShortcutCatalog {
@@ -45,10 +46,18 @@ object ShortcutCatalog {
         return createCustomDnsShortcutId(entry.id)
     }
 
+    /** Separate launcher actions only for resolvers with a known HTTPS endpoint.
+     * The old IDs remain stable for installed/pinned DoT shortcuts.
+     */
+    fun getDohShortcutIdForDnsEntry(entry: DnsHostnameEntry): String? =
+        ResolverCatalog.standard(entry.hostname)?.let { "$DOH_DNS_SHORTCUT_PREFIX${entry.id}" }
+
+    const val DOH_DNS_SHORTCUT_PREFIX = "dns_doh_"
+
     fun getAvailableShortcutIds(hostnames: List<DnsHostnameEntry>, wifiScanSupported: Boolean = true): Set<String> {
         val availableDnsIds = hostnames.map { getShortcutIdForDnsEntry(it) }
         val builtIns = if (wifiScanSupported) builtInShortcutIds else builtInShortcutIds - wifiScanShortcutIds
-        return builtIns + availableDnsIds
+        return builtIns + availableDnsIds + hostnames.mapNotNull(::getDohShortcutIdForDnsEntry)
     }
 
     fun migrateLegacyShortcutIds(shortcutIds: Set<String>): Set<String> {
@@ -74,7 +83,7 @@ object ShortcutCatalog {
             listOf(
                 SHORTCUT_ID_DNS_OFF,
                 SHORTCUT_ID_DNS_AUTO
-            ) + orderedDnsIds + missingPredefinedDnsIds + listOf(
+            ) + orderedDnsIds + missingPredefinedDnsIds + hostnames.mapNotNull(::getDohShortcutIdForDnsEntry) + listOf(
                 SHORTCUT_ID_USB_ON,
                 SHORTCUT_ID_USB_OFF
             ) + wifiScanIds

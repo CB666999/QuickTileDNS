@@ -234,6 +234,12 @@ class ShortcutSettingsStore(
         return entry.takeIf { canExecuteShortcutId(shortcutId) }
     }
 
+    fun resolveDohShortcutEntry(entryId: String?): DnsHostnameEntry? {
+        val entry = providers.value.firstOrNull { it.id == entryId } ?: return null
+        val id = ShortcutCatalog.getDohShortcutIdForDnsEntry(entry) ?: return null
+        return entry.takeIf { canExecuteShortcutId(id) }
+    }
+
     /** Every gate (exposure, favorites, execution) only knows the actions this device can run. */
     private fun availableShortcutIds() = ShortcutCatalog.getAvailableShortcutIds(providers.value, wifiScanSupported)
 

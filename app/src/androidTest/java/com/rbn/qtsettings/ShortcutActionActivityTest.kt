@@ -312,6 +312,23 @@ class ShortcutActionActivityTest {
         Log.i(TAG, "ACTION_DNS_QUAD9 sets Quad9 DNS")
     }
 
+    @Test
+    fun dohShortcutWithMissingOrDisabledProviderCannotChangeDns() {
+        val before = getGlobalString(Constants.PRIVATE_DNS_MODE)
+        val hostBefore = getGlobalString(Constants.PRIVATE_DNS_SPECIFIER)
+        val entry = prefsManager.dns.dnsHostnames.value.first { it.id == "quad9_default" }
+        val doh = requireNotNull(ShortcutCatalog.getDohShortcutIdForDnsEntry(entry))
+        setShortcutEnabled(doh, false)
+        launchWithAction(Constants.ACTION_DNS_DOH) {
+            putExtra(Constants.EXTRA_DNS_ENTRY_ID, entry.id)
+        }.use { }
+        launchWithAction(Constants.ACTION_DNS_DOH) {
+            putExtra(Constants.EXTRA_DNS_ENTRY_ID, "missing")
+        }.use { }
+        assertEquals(before, getGlobalString(Constants.PRIVATE_DNS_MODE))
+        assertEquals(hostBefore, getGlobalString(Constants.PRIVATE_DNS_SPECIFIER))
+    }
+
     // === Custom DNS ===
 
     @Test

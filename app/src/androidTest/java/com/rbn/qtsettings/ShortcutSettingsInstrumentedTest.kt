@@ -16,6 +16,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.rbn.qtsettings.app.AppStores
 import com.rbn.qtsettings.feature.shortcuts.domain.ShortcutCatalog
+import com.rbn.qtsettings.utils.Constants
 import com.rbn.qtsettings.platform.tiles.TileAvailability
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -110,6 +111,34 @@ class ShortcutSettingsInstrumentedTest {
             R.string.shortcut_usb_on_short,
             R.string.shortcut_usb_off_short
         ).forEach { scrollToShortcut(context.getString(it)) }
+    }
+
+    @Test
+    fun shortcutSettings_dohRowsPublishActualLauncherActionsForAllFourProviders() {
+        val prefsManager = AppStores.getInstance(context)
+        val shortcutManager = context.getSystemService(ShortcutManager::class.java)
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            prefsManager.dns.addCustomDnsHostname("NextDNS", "abc123.dns.nextdns.io")
+        }
+        val providers = prefsManager.dns.dnsHostnames.value
+        composeTestRule.navigateToShortcutSettings(context)
+        providers.forEach { entry ->
+            val doh = requireNotNull(ShortcutCatalog.getDohShortcutIdForDnsEntry(entry))
+            val title = "${entry.name} (DoH)"
+            scrollToShortcut(title)
+            composeTestRule.onNodeWithText(title).performClick()
+            composeTestRule.waitForIdle()
+            val shortcut = shortcutManager.dynamicShortcuts.single { it.id == doh }
+            assertEquals(title, shortcut.shortLabel.toString())
+            assertEquals(Constants.ACTION_DNS_DOH, shortcut.intent?.action)
+            assertEquals(entry.id, shortcut.intent?.getStringExtra(Constants.EXTRA_DNS_ENTRY_ID))
+            assertTrue(doh in prefsManager.shortcuts.enabledShortcutIds.value)
+            val dot = ShortcutCatalog.getShortcutIdForDnsEntry(entry)
+            assertFalse(dot in prefsManager.shortcuts.enabledShortcutIds.value)
+            composeTestRule.onNodeWithText(title).performClick()
+            composeTestRule.waitForIdle()
+            assertFalse(shortcutManager.dynamicShortcuts.any { it.id == doh })
+        }
     }
 
     // === Toggle interaction ===
@@ -372,8 +401,9 @@ class ShortcutSettingsInstrumentedTest {
                 ShortcutCatalog.SHORTCUT_ID_USB_OFF,
                 context.getString(R.string.shortcut_usb_off_short)
             )
-            prefsManager.dns.dnsHostnames.value.filter { !it.isPredefined }.forEach { entry ->
-                put(ShortcutCatalog.getShortcutIdForDnsEntry(entry), entry.name)
+            prefsManager.dns.dnsHostnames.value.forEach { entry ->
+                if (!entry.isPredefined) put(ShortcutCatalog.getShortcutIdForDnsEntry(entry), entry.name)
+                ShortcutCatalog.getDohShortcutIdForDnsEntry(entry)?.let { put(it, "${entry.name} (DoH)") }
             }
         }
     }

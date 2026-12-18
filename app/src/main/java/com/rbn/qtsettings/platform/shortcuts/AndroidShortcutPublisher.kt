@@ -17,6 +17,7 @@ import com.rbn.qtsettings.utils.Constants.ACTION_DNS_ADGUARD
 import com.rbn.qtsettings.utils.Constants.ACTION_DNS_AUTO
 import com.rbn.qtsettings.utils.Constants.ACTION_DNS_CLOUDFLARE
 import com.rbn.qtsettings.utils.Constants.ACTION_DNS_CUSTOM
+import com.rbn.qtsettings.utils.Constants.ACTION_DNS_DOH
 import com.rbn.qtsettings.utils.Constants.ACTION_DNS_OFF
 import com.rbn.qtsettings.utils.Constants.ACTION_DNS_QUAD9
 import com.rbn.qtsettings.utils.Constants.ACTION_USB_OFF
@@ -121,6 +122,10 @@ class AndroidShortcutPublisher(context: Context) : ShortcutPublisher {
             .filter { effectiveEnabledIds.contains(ShortcutCatalog.getShortcutIdForDnsEntry(it)) }
             .associateBy { ShortcutCatalog.getShortcutIdForDnsEntry(it) }
 
+        val dohShortcutsById = dnsHostnames.mapNotNull { entry ->
+            ShortcutCatalog.getDohShortcutIdForDnsEntry(entry)?.let { id -> id to entry }
+        }.toMap().filterKeys { it in effectiveEnabledIds }
+
         val orderedEnabledShortcutIds = ShortcutCatalog.getOrderedShortcutIds(
             hostnames = dnsHostnames,
             favoriteShortcutIds = effectiveFavoriteIds,
@@ -128,16 +133,29 @@ class AndroidShortcutPublisher(context: Context) : ShortcutPublisher {
         )
             .filter { shortcutId ->
                 builtInShortcutsById.containsKey(shortcutId) ||
-                        customShortcutsById.containsKey(shortcutId)
+                        customShortcutsById.containsKey(shortcutId) || dohShortcutsById.containsKey(shortcutId)
             }
             .take(shortcutManager.maxShortcutCountPerActivity)
 
         val orderedShortcutInfos = orderedEnabledShortcutIds
             .mapIndexedNotNull { rank, shortcutId ->
                 val builtInDefinition = builtInShortcutsById[shortcutId]
-                if (builtInDefinition != null) {
+                val dohEntry = dohShortcutsById[shortcutId]
+                if (dohEntry != null) {
+                    ShortcutInfo.Builder(context, shortcutId)
+                        .setShortLabel("${dohEntry.name} (DoH)")
+                        .setLongLabel("${dohEntry.name} (DoH)")
+                        .setIcon(Icon.createWithResource(context, R.drawable.ic_shortcut_dns_on))
+                        .setIntent(Intent(context, ShortcutActionActivity::class.java).apply {
+                            action = ACTION_DNS_DOH
+                            putExtra(EXTRA_DNS_ENTRY_ID, dohEntry.id)
+                        })
+                        .setRank(rank)
+                        .build()
+                } else if (builtInDefinition != null) {
                     ShortcutInfo.Builder(context, builtInDefinition.id)
-                        .setShortLabel(context.getString(builtInDefinition.shortLabelRes))
+                        .setShortLabel(context.getString(builtInDefinition.shortLabelRes) +
+                            if (builtInDefinition.action in setOf(ACTION_DNS_ADGUARD, ACTION_DNS_CLOUDFLARE, ACTION_DNS_QUAD9)) " (DoT)" else "")
                         .setLongLabel(context.getString(builtInDefinition.longLabelRes))
                         .setIcon(Icon.createWithResource(context, builtInDefinition.iconRes))
                         .setIntent(Intent(context, ShortcutActionActivity::class.java).apply {
@@ -148,7 +166,7 @@ class AndroidShortcutPublisher(context: Context) : ShortcutPublisher {
                 } else {
                     val entry = customShortcutsById[shortcutId] ?: return@mapIndexedNotNull null
                     ShortcutInfo.Builder(context, shortcutId)
-                        .setShortLabel(entry.name)
+                        .setShortLabel(entry.name + if (ShortcutCatalog.getDohShortcutIdForDnsEntry(entry) != null) " (DoT)" else "")
                         .setLongLabel(
                             context.getString(
                                 R.string.shortcut_dns_custom_long,
@@ -178,7 +196,7 @@ class AndroidShortcutPublisher(context: Context) : ShortcutPublisher {
                 e
             )
             val customOnly =
-                orderedShortcutInfos.filter { it.id.startsWith(ShortcutCatalog.CUSTOM_DNS_SHORTCUT_PREFIX) }
+                orderedShortcutInfos.filter { it.id.startsWith(ShortcutCatalog.CUSTOM_DNS_SHORTCUT_PREFIX) || it.id.startsWith(ShortcutCatalog.DOH_DNS_SHORTCUT_PREFIX) }
             try {
                 publishDynamicShortcuts(
                     context = context,

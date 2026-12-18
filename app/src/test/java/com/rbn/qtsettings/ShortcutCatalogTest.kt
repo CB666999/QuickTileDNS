@@ -77,6 +77,26 @@ class ShortcutCatalogTest {
         assertEquals("dns_custom_$uuid", ShortcutCatalog.getShortcutIdForDnsEntry(entry))
     }
 
+    @Test
+    fun onlyConfiguredKnownProvidersHaveDistinctDohIds() {
+        val entries = listOf(
+            DnsHostnameEntry("adguard_default", "AdGuard", "dns.adguard-dns.com", true),
+            DnsHostnameEntry("cloudflare_default", "Cloudflare", "one.one.one.one", true),
+            DnsHostnameEntry("next", "NextDNS", "abc123.dns.nextdns.io", false),
+            DnsHostnameEntry("quad9_default", "Quad9", "dns.quad9.net", true)
+        )
+        val available = ShortcutCatalog.getAvailableShortcutIds(entries)
+        val ordered = ShortcutCatalog.getOrderedShortcutIds(entries)
+        entries.forEach {
+            val dot = ShortcutCatalog.getShortcutIdForDnsEntry(it)
+            val doh = requireNotNull(ShortcutCatalog.getDohShortcutIdForDnsEntry(it))
+            assertTrue(dot != doh && dot in available && doh in available)
+            assertEquals(1, ordered.count { id -> id == doh })
+        }
+        assertEquals(null, ShortcutCatalog.getDohShortcutIdForDnsEntry(
+            DnsHostnameEntry("invalid", "Unknown", "resolver.example", false)))
+    }
+
     // === migrateLegacyShortcutIds ===
 
     @Test
@@ -156,8 +176,8 @@ class ShortcutCatalogTest {
     }
 
     @Test
-    fun getAvailableShortcutIds_predefinedHostnamesOnly_noNewIdsAdded() {
-        // Predefined entries map to IDs already in the built-in set -> no new IDs
+    fun getAvailableShortcutIds_predefinedHostnames_addSeparateDohIds() {
+        // Legacy DoT IDs stay stable; each known HTTPS endpoint adds one new ID.
         val predefined = listOf(
             DnsHostnameEntry(
                 id = "adguard_default",
@@ -173,7 +193,8 @@ class ShortcutCatalogTest {
             )
         )
         val result = ShortcutCatalog.getAvailableShortcutIds(predefined)
-        assertEquals("Predefined entries must not grow the ID set beyond 9", 9, result.size)
+        assertEquals(11, result.size)
+        assertTrue(predefined.all { requireNotNull(ShortcutCatalog.getDohShortcutIdForDnsEntry(it)) in result })
     }
 
     @Test
@@ -353,7 +374,7 @@ class ShortcutCatalogTest {
             1,
             result.count { it == ShortcutCatalog.SHORTCUT_ID_DNS_ADGUARD }
         )
-        assertEquals("Total must still be 9", 9, result.size)
+        assertEquals("One separate DoH action", 10, result.size)
     }
 
     @Test

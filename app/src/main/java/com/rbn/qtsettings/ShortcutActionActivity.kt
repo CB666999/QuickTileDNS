@@ -3,6 +3,13 @@ package com.rbn.qtsettings
 import android.app.KeyguardManager
 import android.content.Intent
 import android.os.Bundle
+import android.net.VpnService
+import androidx.activity.result.contract.ActivityResultContracts
+import cc.skysparkle.sparkledns.DnsTransport
+import cc.skysparkle.sparkledns.ResolverCatalog
+import com.rbn.qtsettings.feature.shortcuts.domain.ShortcutCatalog
+import com.rbn.qtsettings.platform.dns.SparkleBridge
+import kotlinx.coroutines.CancellationException
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.lifecycleScope
@@ -20,6 +27,7 @@ import com.rbn.qtsettings.utils.Constants.ACTION_DNS_ADGUARD
 import com.rbn.qtsettings.utils.Constants.ACTION_DNS_AUTO
 import com.rbn.qtsettings.utils.Constants.ACTION_DNS_CLOUDFLARE
 import com.rbn.qtsettings.utils.Constants.ACTION_DNS_CUSTOM
+import com.rbn.qtsettings.utils.Constants.ACTION_DNS_DOH
 import com.rbn.qtsettings.utils.Constants.ACTION_DNS_OFF
 import com.rbn.qtsettings.utils.Constants.ACTION_DNS_QUAD9
 import com.rbn.qtsettings.utils.Constants.ACTION_USB_OFF
@@ -41,14 +49,36 @@ class ShortcutActionActivity : ComponentActivity() {
 
     private val container get() = (application as QuickTileSettingsApplication).container
 
+    private var waitingForVpnConsent = false
+    private val vpnPermission = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        waitingForVpnConsent = false
+        if (result.resultCode == RESULT_OK && VpnService.prepare(this) == null) dispatchRequest()
+        else finish()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean("waitingForVpnConsent", waitingForVpnConsent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // A recreated instance must not repeat an action the first one already started or prompted for.
-        if (savedInstanceState != null) return finish()
+        if (savedInstanceState != null) {
+            waitingForVpnConsent = savedInstanceState.getBoolean("waitingForVpnConsent")
+            if (!waitingForVpnConsent) finish()
+            return
+        }
+        dispatchRequest()
+    }
+
+    private fun dispatchRequest() {
         val request = ShortcutRequest.from(intent?.action) ?: return finish()
-        val customEntry = if (request.action == ACTION_DNS_CUSTOM) {
-            container.shortcutSettingsStore.resolveCustomDnsShortcutEntry(intent?.getStringExtra(EXTRA_DNS_ENTRY_ID))
-        } else null
+        val customEntry = when (request.action) {
+            ACTION_DNS_CUSTOM -> container.shortcutSettingsStore.resolveCustomDnsShortcutEntry(intent?.getStringExtra(EXTRA_DNS_ENTRY_ID))
+            ACTION_DNS_DOH -> container.shortcutSettingsStore.resolveDohShortcutEntry(intent?.getStringExtra(EXTRA_DNS_ENTRY_ID))
+            else -> null
+        }
 
         val keyguard = getSystemService(KeyguardManager::class.java)
         val gate = ShortcutExecutionPolicy.gate(
@@ -99,7 +129,8 @@ class ShortcutActionActivity : ComponentActivity() {
     private fun run(request: ShortcutRequest, customEntry: DnsHostnameEntry?) {
         // Report only after policy and unlock checks, including pinned custom DNS actions.
         val shortcutId = request.shortcutId ?: customEntry?.let {
-            com.rbn.qtsettings.feature.shortcuts.domain.ShortcutCatalog.getShortcutIdForDnsEntry(it)
+            if (request.action == ACTION_DNS_DOH) ShortcutCatalog.getDohShortcutIdForDnsEntry(it)
+            else ShortcutCatalog.getShortcutIdForDnsEntry(it)
         }
         if (shortcutId != null) runCatching {
             getSystemService(android.content.pm.ShortcutManager::class.java)?.reportShortcutUsed(shortcutId)
@@ -114,21 +145,67 @@ class ShortcutActionActivity : ComponentActivity() {
             }
             return
         }
+        // Keep legacy shortcut IDs, but make known DNS choices explicitly DoT.
+        val hostnameAndName = when (request.action) {
+            ACTION_DNS_ADGUARD -> "dns.adguard-dns.com" to getString(R.string.shortcut_dns_adguard_short)
+            ACTION_DNS_CLOUDFLARE -> "one.one.one.one" to getString(R.string.shortcut_dns_cloudflare_short)
+            ACTION_DNS_QUAD9 -> "dns.quad9.net" to getString(R.string.shortcut_dns_quad9_short)
+            ACTION_DNS_CUSTOM, ACTION_DNS_DOH -> customEntry?.let { it.hostname to it.name }
+            else -> null
+        }
+        if (hostnameAndName != null) {
+            val (hostname, name) = hostnameAndName
+            val transport = if (request.action == ACTION_DNS_DOH) DnsTransport.DOH
+                else if (ResolverCatalog.standard(hostname) != null) DnsTransport.DOT else null
+            if (transport != null) {
+                executeTransport(hostname, name, transport)
+                return
+            }
+        }
         try {
             when (request.action) {
                 ACTION_DNS_OFF -> toast(if (SystemQuickActions.setDnsMode(this, DNS_MODE_OFF) == SystemQuickActionResult.SUCCESS)
                     R.string.shortcut_toast_dns_off else R.string.shortcut_toast_action_failed)
                 ACTION_DNS_AUTO -> toast(if (SystemQuickActions.setDnsMode(this, DNS_MODE_AUTO) == SystemQuickActionResult.SUCCESS)
                     R.string.shortcut_toast_dns_auto else R.string.shortcut_toast_action_failed)
-                ACTION_DNS_ADGUARD -> setDnsHostname("dns.adguard-dns.com", getString(R.string.shortcut_dns_adguard_short))
-                ACTION_DNS_CLOUDFLARE -> setDnsHostname("one.one.one.one", getString(R.string.shortcut_dns_cloudflare_short))
-                ACTION_DNS_QUAD9 -> setDnsHostname("dns.quad9.net", getString(R.string.shortcut_dns_quad9_short))
                 ACTION_DNS_CUSTOM -> customEntry?.let { setDnsHostname(it.hostname, it.name) }
                 ACTION_USB_ON -> handleUsbDebuggingAction(enable = true)
                 ACTION_USB_OFF -> handleUsbDebuggingAction(enable = false)
             }
         } finally {
             finish()
+        }
+    }
+
+    private fun executeTransport(hostname: String, name: String, transport: DnsTransport) {
+        try {
+            val needsVpn = transport == DnsTransport.DOH || SparkleBridge.enabled(this)
+            val consent = if (needsVpn) VpnService.prepare(this) else null
+            if (consent != null) {
+                waitingForVpnConsent = true
+                vpnPermission.launch(consent)
+                return
+            }
+        } catch (_: Exception) {
+            toast(R.string.shortcut_toast_action_failed)
+            finish()
+            return
+        }
+        lifecycleScope.launch {
+            try {
+                val result = SystemQuickActions.setActiveDnsTransport(this@ShortcutActionActivity, hostname, transport)
+                if (result == SystemQuickActionResult.SUCCESS) {
+                    val protocol = if (transport == DnsTransport.DOH) "DoH" else "DoT"
+                    Toast.makeText(this@ShortcutActionActivity,
+                        getString(R.string.shortcut_toast_dns_hostname, "$name ($protocol)"), Toast.LENGTH_SHORT).show()
+                    android.service.quicksettings.TileService.requestListeningState(this@ShortcutActionActivity,
+                        android.content.ComponentName(this@ShortcutActionActivity, com.rbn.qtsettings.services.PrivateDnsTileService::class.java))
+                } else toast(R.string.shortcut_toast_action_failed)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                toast(R.string.shortcut_toast_action_failed)
+            } finally { finish() }
         }
     }
 

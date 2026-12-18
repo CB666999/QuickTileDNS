@@ -27,6 +27,26 @@ class ShortcutSettingsStoreTest {
         store = ShortcutSettingsStore(prefs, providers, publisher)
     }
 
+    @Test fun dohHasIndependentExposureAndRemovedProviderCannotExecute() {
+        val next = custom.copy(hostname = "abc123.dns.nextdns.io")
+        providers.value = listOf(next)
+        store.reconcileProviders()
+        val dot = ShortcutCatalog.getShortcutIdForDnsEntry(next)
+        val doh = requireNotNull(ShortcutCatalog.getDohShortcutIdForDnsEntry(next))
+        assertTrue(store.setShortcutExposureEnabled(doh, true))
+        assertFalse(store.canExecuteShortcutId(dot))
+        assertEquals(next.hostname, store.resolveDohShortcutEntry(next.id)?.hostname)
+        assertTrue(store.setShortcutFavorite(doh, true))
+        assertTrue(store.setShortcutExposureEnabled(doh, false))
+        assertNull(store.resolveDohShortcutEntry(next.id))
+        store.setAllowPinnedShortcutsWhenDisabled(true)
+        assertEquals(next.hostname, store.resolveDohShortcutEntry(next.id)?.hostname)
+        providers.value = emptyList()
+        store.reconcileProviders()
+        assertFalse(store.canExecuteShortcutId(doh))
+        assertNull(store.resolveDohShortcutEntry(next.id))
+    }
+
     @Test fun limitAndFavoriteRejection_doNotPublishOrPersistPartialChanges() {
         val first = ShortcutCatalog.SHORTCUT_ID_DNS_OFF
         val second = ShortcutCatalog.SHORTCUT_ID_DNS_AUTO
