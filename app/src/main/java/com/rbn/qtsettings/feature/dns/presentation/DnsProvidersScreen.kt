@@ -9,6 +9,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.collectAsState
+import cc.skysparkle.sparkledns.DohVpnService
+import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -102,6 +107,31 @@ fun DnsProvidersScreen(
                     Text(stringResource(R.string.toast_no_states_enabled_dns), color = MaterialTheme.colorScheme.error)
                 if (entries.any { it.isSelectedForCycle && it.hostname.isBlank() })
                     Text(stringResource(R.string.warning_hostname_blank), color = MaterialTheme.colorScheme.error)
+            }
+            SettingsSection(title = stringResource(R.string.doh_profiles_title)) {
+                val status by DohVpnService.status.collectAsState()
+                val active by DohVpnService.active.collectAsState()
+                val editable = active == null && !DohVpnService.startingOrActive && status.isNotEmpty()
+                Text(stringResource(R.string.doh_profile_hint), style = MaterialTheme.typography.bodySmall)
+                FilterChip(selected = state.selectedDohId == null, enabled = editable,
+                    onClick = { onAction(DnsSettingsAction.SelectDoh(null)) },
+                    label = { Text(stringResource(R.string.doh_profile_follow_native)) })
+                state.dohProfiles.forEach { profile ->
+                    FilterChip(selected = state.selectedDohId == profile.id, enabled = editable,
+                        onClick = { onAction(DnsSettingsAction.SelectDoh(profile.id)) },
+                        label = { Text(profile.name) })
+                    Text(profile.url, style = MaterialTheme.typography.bodySmall)
+                    Row {
+                        TextButton(enabled = editable, onClick = { onAction(DnsSettingsAction.EditDoh(profile.id)) }) {
+                            Text(stringResource(R.string.doh_profile_edit))
+                        }
+                        TextButton(enabled = editable, onClick = { onAction(DnsSettingsAction.DeleteDoh(profile.id)) }) {
+                            Text(stringResource(R.string.doh_profile_delete))
+                        }
+                    }
+                }
+                AppButton(stringResource(R.string.doh_profile_add), { onAction(DnsSettingsAction.EditDoh(null)) },
+                    Modifier.fillMaxWidth(), style = AppButtonStyle.Secondary, icon = Icons.Filled.Add)
             }
         }
         AppButton(stringResource(R.string.dns_add_custom_hostname_button), { onAction(DnsSettingsAction.Edit(null)) },

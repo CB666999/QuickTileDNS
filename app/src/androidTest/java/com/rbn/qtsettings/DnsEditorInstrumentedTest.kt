@@ -55,6 +55,39 @@ class DnsEditorInstrumentedTest {
         }
     }
 
+    @Test fun dohDialogSavesWithoutHostnameAndDoesNotCreateNativeEntry() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        compose.dismissInitialDialogsIfPresent(context)
+        val store = AppStores.getInstance(context).dns
+        val before = store.read().providers
+        val prefs = Prefs(context)
+        val previous = prefs.selectedDohId()
+        val existing = prefs.dohProfiles().map { it.id }.toSet()
+        try {
+            compose.runOnIdle {
+                ViewModelProvider(compose.activity)[DnsSettingsViewModel::class.java]
+                    .onAction(DnsSettingsAction.Edit(null))
+            }
+            compose.onNodeWithText("DNS-over-HTTPS (DoH)").performScrollTo().performClick()
+            compose.onAllNodes(hasSetTextAction())[0].performTextReplacement("Independent DoH")
+            compose.onAllNodes(hasSetTextAction())[1].performTextReplacement("https://resolver.example/dns-query")
+            compose.onAllNodes(hasSetTextAction())[2].performTextReplacement("192.0.2.1")
+            compose.onNodeWithText(context.getString(R.string.dialog_save)).performClick()
+            compose.runOnIdle {
+                assertEquals(before, store.read().providers)
+                val profile = prefs.dohProfiles().single { it.id !in existing }
+                assertEquals(profile.id, prefs.selectedDohId())
+                assertEquals("Independent DoH", prefs.selectedDohProvider()?.name)
+                assertEquals("https://resolver.example/dns-query", prefs.selectedDohProvider()?.url)
+            }
+        } finally {
+            compose.runOnIdle {
+                prefs.dohProfiles().filter { it.id !in existing }.forEach { prefs.deleteDohProfile(it.id) }
+                prefs.chooseDohProfile(previous)
+            }
+        }
+    }
+
     @Test fun draftSurvivesActivityRecreation_cancelLeavesStoredProvidersUntouched() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         compose.dismissInitialDialogsIfPresent(context)

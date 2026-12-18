@@ -46,6 +46,43 @@ class SparkleBridgeTest {
         assertFalse(SparkleBridge.owns(app))
     }
 
+    @Test fun standaloneDohDoesNotRestoreAStaleNativeHostname() {
+        shadowOf(app).grantPermissions(Manifest.permission.WRITE_SECURE_SETTINGS)
+        val config = Prefs(app)
+        val endpoint = "https://resolver.example/dns-query"
+        assertTrue(config.saveDohProfile(null, "Independent", endpoint, "192.0.2.1"))
+        SparkleBridge.setEnabled(app, true)
+        val resolver = app.contentResolver
+        Settings.Global.putString(resolver, PRIVATE_DNS_SPECIFIER, host)
+        val bridge = app.getSharedPreferences("sparkle_bridge", Context.MODE_PRIVATE)
+        for (nativeMode in listOf("off", "opportunistic")) {
+            Settings.Global.putString(resolver, PRIVATE_DNS_MODE, nativeMode)
+            bridge.edit().putString("standaloneMode", nativeMode).putString("requestId", "standalone").commit()
+            assertFalse(SparkleBridge.owns(app))
+            assertTrue(SparkleBridge.canReconnect(app))
+            assertFalse(SparkleBridge.connected(app, url, requireLease = true))
+            assertTrue(SparkleBridge.connected(app, endpoint, requireLease = true))
+            assertTrue(SparkleBridge.restore(app))
+            assertEquals(nativeMode, mode())
+            assertEquals(host, Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER))
+            assertNull(SparkleBridge.requestId(app))
+        }
+    }
+
+    @Test fun independentDohBorrowsAndRestoresOriginalNativeStrictHost() {
+        pending()
+        val config = Prefs(app)
+        val endpoint = "https://resolver.example/dns-query"
+        assertTrue(config.saveDohProfile(null, "Independent", endpoint, "192.0.2.1"))
+        assertFalse(SparkleBridge.connected(app, url))
+        assertTrue(SparkleBridge.connected(app, endpoint))
+        assertEquals("off", mode())
+        assertEquals(DnsTarget.Hostname(host), gateway.read())
+        assertTrue(SparkleBridge.restore(app))
+        assertEquals("hostname", mode())
+        assertEquals(host, Settings.Global.getString(app.contentResolver, PRIVATE_DNS_SPECIFIER))
+    }
+
     @Test fun exactProfileOnly() {
         assertEquals("abc123", SparkleBridge.profile(host))
         assertEquals("abc123", SparkleBridge.profile("Phone.ABC123.dns.nextdns.io."))

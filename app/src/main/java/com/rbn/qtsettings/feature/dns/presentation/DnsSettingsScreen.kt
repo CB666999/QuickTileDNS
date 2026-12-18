@@ -129,6 +129,7 @@ internal fun LocalFilterSettings(onGrantSettings: (() -> Unit)? = null) {
         enabled = true
         Blocklist.setEnabled(context, true)
         failure = when {
+            Prefs(context).selectedDohId() != null -> !SparkleBridge.startIndependent(context)
             current is DnsTarget.Hostname && Prefs(context).provider(current.value) != null -> !gateway.apply(current)
             else -> false
         }
@@ -138,7 +139,10 @@ internal fun LocalFilterSettings(onGrantSettings: (() -> Unit)? = null) {
     }
     var resumeAfterGrant by remember { mutableStateOf(false) }
     fun requestFilterStart() {
-        if (!AndroidDnsSystemGateway(context).hasPermission()) {
+        val gateway = AndroidDnsSystemGateway(context)
+        val independentWithoutNativeStrict = Prefs(context).selectedDohProvider() != null &&
+            gateway.read() !is DnsTarget.Hostname
+        if (!gateway.hasPermission() && !independentWithoutNativeStrict) {
             if (onGrantSettings != null) {
                 resumeAfterGrant = true
                 onGrantSettings()
@@ -188,8 +192,8 @@ internal fun LocalFilterSettings(onGrantSettings: (() -> Unit)? = null) {
                 !enabled && onGrantSettings != null -> "Erfordert einmalig Systemzugriff über Shizuku und die separate VPN-Freigabe."
                 failure -> "DNS-Wechsel fehlgeschlagen · Berechtigungen prüfen"
                 active != null -> status
-                enabled -> "VPN inaktiv · festen DNS-Host wählen und unter „System und Sicherung“ verbinden"
-                else -> "Für alle festen DNS-Server · mit lokaler VPN-Freigabe"
+                enabled -> "VPN inaktiv · DoT- oder DoH-Profil wählen und unter „System und Sicherung“ verbinden"
+                else -> "DoT oder eigenständiges DoH-Profil · mit lokaler VPN-Freigabe"
             }, icon = Icons.Outlined.Dns)
             1 -> SettingsNavigationRow("Filterlisten", Icons.Outlined.Dns, { page = "lists" },
                 summary = when {

@@ -36,7 +36,8 @@ class DnsSettingsViewModel(
         viewModelScope.launch { store.state.collect { settings -> mutableState.update { it.copy(settings = settings) } } }
     }
     fun refresh() {
-        mutableState.update { it.copy(settings = store.read(), active = actions.read(), hasPermission = actions.hasPermission()) }
+        mutableState.update { it.copy(settings = store.read(), active = actions.read(), hasPermission = actions.hasPermission(),
+            dohProfiles = resolverPrefs?.dohProfiles().orEmpty(), selectedDohId = resolverPrefs?.selectedDohId()) }
     }
     fun onAction(action: DnsSettingsAction) {
         when (action) {
@@ -73,6 +74,20 @@ class DnsSettingsViewModel(
                 val provider = store.read().providers.find { it.id == action.id && !it.predefined }
                 if (action.id != null && provider == null) return
                 setEditor(withResolver(DnsEditorState(true, provider?.id, provider?.name.orEmpty(), provider?.target?.value.orEmpty())))
+            }
+            is DnsSettingsAction.EditDoh -> {
+                if (DohVpnService.startingOrActive) return
+                val profile = resolverPrefs?.dohProfiles()?.find { it.id == action.id }
+                if (action.id != null && profile == null) return
+                setEditor(DnsEditorState(visible = true, name = profile?.name.orEmpty(),
+                    transport = DnsTransport.DOH, dohUrl = profile?.url.orEmpty(),
+                    bootstrap = profile?.bootstrap.orEmpty(), standaloneId = profile?.id))
+            }
+            is DnsSettingsAction.SelectDoh -> {
+                if (!DohVpnService.startingOrActive) resolverPrefs?.chooseDohProfile(action.id)
+            }
+            is DnsSettingsAction.DeleteDoh -> {
+                if (!DohVpnService.startingOrActive) resolverPrefs?.deleteDohProfile(action.id)
             }
             is DnsSettingsAction.Delete -> savedState["dns.delete"] = action.id
         }
@@ -127,13 +142,14 @@ class DnsSettingsViewModel(
     fun editHostname(value: String) {
         val old = editor.value
         val draft = old.copy(hostname = value, hostnameError = null)
-        setEditor(if (ResolverCatalog.key(old.hostname) == ResolverCatalog.key(value)) draft else withResolver(draft))
+        setEditor(if (old.id == null || ResolverCatalog.key(old.hostname) == ResolverCatalog.key(value)) draft else withResolver(draft))
     }
 
     fun editTransport(value: DnsTransport) {
         if (DohVpnService.startingOrActive) return
         val draft = editor.value
-        setEditor(draft.copy(transport = value, transportDirty = true, transportError = null,
+        if (draft.standaloneId != null) return
+        setEditor(draft.copy(transport = value, transportDirty = true, transportError = null, hostnameError = null,
             dohUrl = draft.dohUrl.ifBlank {
                 if (ResolverCatalog.valid(draft.hostname)) "https://${ResolverCatalog.key(draft.hostname)}/dns-query" else ""
             }))
@@ -146,12 +162,29 @@ class DnsSettingsViewModel(
         val draft = editor.value
         val name = draft.name.trim()
         val hostname = draft.hostname.trim()
+        if (draft.standalone) {
+            if (name.isBlank()) {
+                setEditor(draft.copy(nameError = DnsEditorError.NameEmpty, hostnameError = null))
+                return
+            }
+            if (DohVpnService.startingOrActive) {
+                setEditor(draft.copy(transportError = R.string.dns_transport_stop_vpn))
+                return
+            }
+            if (resolverPrefs?.saveDohProfile(draft.standaloneId, name, draft.dohUrl, draft.bootstrap) != true) {
+                setEditor(draft.copy(transportError = R.string.doh_profile_invalid))
+                return
+            }
+            dismissEditor()
+            refresh()
+            return
+        }
         val validation = validateDnsEditor(name, hostname)
         if (!validation.valid) {
             setEditor(draft.copy(name = name, hostname = hostname, nameError = validation.nameError, hostnameError = validation.hostnameError))
             return
         }
-        if (draft.transportDirty) {
+        if (draft.transportDirty || (draft.id == null && resolverPrefs != null)) {
             if (DohVpnService.startingOrActive) {
                 setEditor(draft.copy(transportError = R.string.dns_transport_stop_vpn))
                 return
@@ -187,6 +220,7 @@ class DnsSettingsViewModel(
         savedState["dns.edit.dohUrl"] = value.dohUrl
         savedState["dns.edit.bootstrap"] = value.bootstrap
         savedState["dns.edit.transportError"] = value.transportError
+        savedState["dns.edit.standaloneId"] = value.standaloneId
         mutableEditor.value = value
     }
     private fun readEditor() = DnsEditorState(
@@ -200,6 +234,7 @@ class DnsSettingsViewModel(
         savedState["dns.edit.transportDirty"] ?: false,
         savedState["dns.edit.dohUrl"] ?: "",
         savedState["dns.edit.bootstrap"] ?: "",
-        savedState["dns.edit.transportError"]
+        savedState["dns.edit.transportError"],
+        savedState["dns.edit.standaloneId"]
     ).let { if (savedState.get<String>("dns.edit.transport") == null) withResolver(it) else it }
 }

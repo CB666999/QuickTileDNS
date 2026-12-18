@@ -111,7 +111,48 @@ class Prefs(context: Context) {
             .commit()
     }
 
+    // Independent DoH profiles are never written to Android's Private DNS hostname.
+    fun dohProfiles(): List<CustomServer> = CustomServers.decode(sp.getString("doh_profiles", "").orEmpty())
+        .filter { ResolverCatalog.independent(it) != null }
+
+    fun selectedDohId(): String? = sp.getString("selected_doh_profile", null)
+
+    fun saveDohProfile(id: String?, name: String, endpoint: String, addresses: String): Boolean {
+        val entries = dohProfiles()
+        if (id != null && entries.none { it.id == id }) return false
+        val candidate = CustomServer(id ?: java.util.UUID.randomUUID().toString(),
+            endpoint.trim(), addresses.trim(), label = name.trim())
+        val validated = ResolverCatalog.independent(candidate) ?: return false
+        // Store normalized values, including the TLS URL, not a synthetic DoT host.
+        val normalized = candidate.copy(url = validated.url, bootstrap = validated.bootstrap.joinToString(","))
+        if (normalized.label.any { it == '\t' || it == '\n' || it == '\r' }) return false
+        val updated = if (id == null) entries + normalized else entries.map { if (it.id == id) normalized else it }
+        return sp.edit().putString("doh_profiles", CustomServers.encode(updated))
+            .putString("selected_doh_profile", normalized.id).commit()
+    }
+
+    fun chooseDohProfile(id: String?): Boolean {
+        if (id != null && dohProfiles().none { it.id == id }) return false
+        return sp.edit().apply {
+            if (id == null) remove("selected_doh_profile") else putString("selected_doh_profile", id)
+        }.commit()
+    }
+
+    fun deleteDohProfile(id: String): Boolean = sp.edit().apply {
+        putString("doh_profiles", CustomServers.encode(dohProfiles().filterNot { it.id == id }))
+        if (selectedDohId() == id) remove("selected_doh_profile")
+    }.commit()
+
+    fun selectedDohProvider(): DohProvider? = selectedDohId()?.let { id ->
+        dohProfiles().firstOrNull { it.id == id }?.let(ResolverCatalog::independent)
+    }
+
+    // A selected but invalid independent profile must not silently fall back.
+    fun filterProvider(host: String?): DohProvider? =
+        if (selectedDohId() != null) selectedDohProvider() else host?.let(::provider)
+
     fun resolve(): DohProvider {
+        if (selectedDohId() != null) return selectedDohProvider() ?: DohProvider("unset", "DNS", "")
         val host = sp.getString("selected_resolver", null)
         val server = if (host != null) provider(host) else quickTileNextDnsProfile
             .takeIf { it.matches(Regex("[a-fA-F0-9]{6}")) }

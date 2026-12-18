@@ -1,6 +1,7 @@
 package com.rbn.qtsettings.feature.dns.presentation
 
 import cc.skysparkle.sparkledns.DnsTransport
+import cc.skysparkle.sparkledns.CustomServer
 import com.rbn.qtsettings.data.DnsHostnameEntry
 import com.rbn.qtsettings.data.DnsHostnamePolicy
 import com.rbn.qtsettings.feature.dns.domain.*
@@ -8,7 +9,9 @@ import com.rbn.qtsettings.feature.dns.domain.*
 data class DnsSettingsState(
     val settings: DnsSettings = DnsSettings(),
     val active: DnsTarget? = null,
-    val hasPermission: Boolean = false
+    val hasPermission: Boolean = false,
+    val dohProfiles: List<CustomServer> = emptyList(),
+    val selectedDohId: String? = null
 )
 
 data class DnsEditorState(
@@ -22,8 +25,11 @@ data class DnsEditorState(
     val transportDirty: Boolean = false,
     val dohUrl: String = "",
     val bootstrap: String = "",
-    val transportError: Int? = null
-)
+    val transportError: Int? = null,
+    val standaloneId: String? = null
+) {
+    val standalone: Boolean get() = standaloneId != null || (id == null && transport == DnsTransport.DOH)
+}
 
 sealed interface DnsSettingsAction {
     data class ToggleOff(val value: Boolean) : DnsSettingsAction
@@ -36,6 +42,9 @@ sealed interface DnsSettingsAction {
     data class Activate(val target: DnsTarget, val name: String? = null) : DnsSettingsAction
     data object Cycle : DnsSettingsAction
     data class Edit(val id: String?) : DnsSettingsAction
+    data class EditDoh(val id: String?) : DnsSettingsAction
+    data class SelectDoh(val id: String?) : DnsSettingsAction
+    data class DeleteDoh(val id: String) : DnsSettingsAction
     data class Delete(val id: String?) : DnsSettingsAction
 }
 

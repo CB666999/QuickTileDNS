@@ -56,6 +56,52 @@ class SparkleDnsInstrumentedTest {
         }
     }
 
+    @Test fun independentDohStartsWithoutNativeHostname() {
+        assumeTrue(Build.HARDWARE in setOf("ranchu", "goldfish"))
+        // This scenario runs in the full instrumentation suite, not in the
+        // packet-capture matrix's strict handover test.
+        val cm = requireNotNull(app.getSystemService(ConnectivityManager::class.java))
+        val resolver = app.contentResolver
+        val oldMode = Settings.Global.getString(resolver, PRIVATE_DNS_MODE)
+        val oldHost = Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER)
+        val prefs = Prefs(app)
+        val oldSelection = prefs.selectedDohId()
+        val oldEnabled = SparkleBridge.enabled(app)
+        var profile: String? = null
+        shell("pm grant ${app.packageName} android.permission.WRITE_SECURE_SETTINGS")
+        try {
+            shell("appops set ${app.packageName} ACTIVATE_VPN allow")
+            assertNull(VpnService.prepare(app))
+            assertTrue(Settings.Global.putString(resolver, PRIVATE_DNS_MODE, "off"))
+            assertTrue(Settings.Global.putString(resolver, PRIVATE_DNS_SPECIFIER, null))
+            assertTrue(prefs.saveDohProfile(null, "Independent NextDNS",
+                "https://dns.nextdns.io/abc123", "45.90.28.0,45.90.30.0"))
+            profile = prefs.selectedDohId()
+            SparkleBridge.setEnabled(app, true)
+            assertTrue(SparkleBridge.startIndependent(app))
+            awaitState("Independent DoH VPN failed to start") {
+                DohVpnService.active.value?.url == "https://dns.nextdns.io/abc123" &&
+                    cm.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            }
+            assertFalse(requireNotNull(DohVpnService.active.value).isDot)
+            assertTrue(DohVpnService.checkSystemRoute())
+            assertEquals("off", Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
+            assertNull(Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER))
+            assertTrue(SparkleBridge.stop(app))
+            awaitState("Independent VPN did not stop") { !DohVpnService.startingOrActive }
+            assertEquals("off", Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
+            assertNull(Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER))
+        } finally {
+            SparkleBridge.stop(app)
+            awaitState("VPN cleanup failed") { !DohVpnService.startingOrActive }
+            SparkleBridge.setEnabled(app, oldEnabled)
+            profile?.let { prefs.deleteDohProfile(it) }
+            prefs.chooseDohProfile(oldSelection)
+            Settings.Global.putString(resolver, PRIVATE_DNS_SPECIFIER, oldHost)
+            Settings.Global.putString(resolver, PRIVATE_DNS_MODE, oldMode)
+        }
+    }
+
     @Test fun emulatorFullRoutingLocalDnsAndRestore() {
         // Only change app-ops on the disposable AOSP emulator.
         assumeTrue(Build.HARDWARE in setOf("ranchu", "goldfish"))

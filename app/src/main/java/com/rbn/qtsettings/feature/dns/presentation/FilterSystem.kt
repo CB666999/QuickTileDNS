@@ -91,8 +91,13 @@ internal fun FilterSystem(connect: () -> Unit, close: () -> Unit, onGrantSetting
             style = MaterialTheme.typography.titleMedium)
         Text(provider ?: "Kein fester Anbieter")
         val tunnelOpen = DohVpnService.startingOrActive
-        var saved by remember(provider) { mutableStateOf(provider?.let(prefs::provider)) }
-        if (provider != null && ResolverCatalog.valid(provider)) {
+        val independent = prefs.selectedDohProvider()
+        var saved by remember(provider, independent) { mutableStateOf(prefs.filterProvider(provider)) }
+        if (prefs.selectedDohId() != null) {
+            Text("Eigenständiges DoH-Profil · " + (independent?.name ?: "Ungültig"),
+                style = MaterialTheme.typography.titleMedium)
+            Text("Das Profil wird unter „Anbieter“ eingerichtet. Androids Private DNS bleibt separat.")
+        } else if (provider != null && ResolverCatalog.valid(provider)) {
             val editable = active == null && !tunnelOpen
             var https by remember(provider) { mutableStateOf(prefs.httpsProvider(provider)) }
             Text("DNS-Protokoll im VPN", style = MaterialTheme.typography.titleMedium)
@@ -174,7 +179,7 @@ internal fun FilterSystem(connect: () -> Unit, close: () -> Unit, onGrantSetting
         if (message.isNotEmpty()) Text(message)
         HorizontalDivider()
         SettingsSwitchRow("Nach Neustart verbinden", boot, { boot = it; prefs.boot = it },
-            summary = "Nur bei aktivierten Filtern, festem DNS-Host und gültiger VPN-Freigabe.")
+            summary = "Nur bei aktivierten Filtern, gültigem DoT- oder DoH-Profil und VPN-Freigabe.")
         HorizontalDivider()
         MemoryDetails()
         HorizontalDivider()

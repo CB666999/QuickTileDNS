@@ -42,10 +42,16 @@ object ResolverCatalog {
 
     fun custom(host: String, endpoint: String, addresses: String): DohProvider? {
         if (!valid(host) || standard(host) != null) return null
-        val url = endpoint.trim().toHttpUrlOrNull() ?: return null
+        return independent(CustomServer(key(host), endpoint, addresses, label = key(host)))
+    }
+
+    /** Validate a DoH-only profile without requiring or inventing a native DoT name. */
+    fun independent(server: CustomServer): DohProvider? {
+        if (server.id.isBlank() || server.label.isBlank()) return null
+        val url = server.url.trim().toHttpUrlOrNull() ?: return null
         if (!url.isHttps || !valid(url.host) || url.username.isNotEmpty() || url.password.isNotEmpty() ||
             url.fragment != null || url.query != null || url.encodedPath == "/") return null
-        val ips = parseIps(addresses).distinct()
+        val ips = parseIps(server.bootstrap).distinct()
         if (ips.size !in 1..8 || ips.any { ip ->
             val parts = ip.split('.')
             parts.size != 4 || parts.any { part ->
@@ -53,6 +59,6 @@ object ResolverCatalog {
                 octet == null || octet !in 0..255 || octet.toString() != part
             } || parts.first().toInt() !in 1..223 || parts.first() == "127"
         }) return null
-        return DohProvider(CustomServers.PREFIX + key(host), key(host), url.toString(), ips)
+        return DohProvider(server.providerId, server.name, url.toString(), ips)
     }
 }

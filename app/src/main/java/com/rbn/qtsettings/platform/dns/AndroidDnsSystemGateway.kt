@@ -29,7 +29,7 @@ class AndroidDnsSystemGateway(context: Context) : DnsSystemGateway {
         val previousMode = Settings.Global.getString(resolver, PRIVATE_DNS_MODE)
         val previousHost = Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER)
         val hostname = (target as? DnsTarget.Hostname)?.value
-        val provider = if (SparkleBridge.enabled(context)) hostname?.let(cc.skysparkle.sparkledns.Prefs(context)::provider) else null
+        val provider = if (SparkleBridge.enabled(context)) hostname?.let(cc.skysparkle.sparkledns.Prefs(context)::filterProvider) else null
         if (hostname != null && provider != null && previousHost == hostname && SparkleBridge.owns(context) && previousMode == "off" && !SparkleBridge.keepStrict(context)) {
             return SparkleBridge.start(context, hostname)
         }

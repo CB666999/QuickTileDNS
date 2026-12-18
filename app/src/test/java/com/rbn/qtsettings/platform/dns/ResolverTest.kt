@@ -75,6 +75,30 @@ class ResolverTest {
         assertFalse(prefs.setTransport("https://invalid.example", DnsTransport.DOT))
     }
 
+    @Test fun independentProfilesHaveSeparateIdentityAndNeverChangeNativeChoice() {
+        val prefs = Prefs(app)
+        prefs.select(host)
+        assertTrue(prefs.setTransport(host, DnsTransport.DOT))
+        assertTrue(prefs.saveDohProfile(null, "Profile A", "https://resolver.example/a", "192.0.2.1"))
+        val first = requireNotNull(prefs.selectedDohId())
+        assertTrue(prefs.saveDohProfile(null, "Profile B", "https://resolver.example/b", "192.0.2.2"))
+        val second = requireNotNull(prefs.selectedDohId())
+        assertNotEquals(first, second)
+        assertEquals("https://resolver.example/b", Prefs(app).resolve().url)
+        assertTrue(prefs.provider(host)!!.isDot)
+        assertTrue(prefs.chooseDohProfile(first))
+        assertEquals("https://resolver.example/a", Prefs(app).filterProvider(null)?.url)
+        assertFalse(prefs.saveDohProfile(first, "bad", "http://resolver.example/a", "192.0.2.1"))
+        assertEquals("https://resolver.example/a", prefs.resolve().url)
+        assertTrue(prefs.chooseDohProfile(null))
+        assertTrue(prefs.resolve().isDot)
+        assertEquals(2, prefs.dohProfiles().size)
+        assertTrue(prefs.chooseDohProfile(second))
+        assertTrue(prefs.deleteDohProfile(second))
+        assertNull(prefs.selectedDohId())
+        assertEquals(first, prefs.dohProfiles().single().id)
+    }
+
     @Test fun invalidResolversStayDisabled() {
         for (ip in listOf("", "dns.example", "1.2.3.400", "::1", "127.0.0.1", "1.1.1.1,wrong"))
             assertNull(ResolverCatalog.custom(host, endpoint, ip))
