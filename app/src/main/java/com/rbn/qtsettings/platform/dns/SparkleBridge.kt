@@ -100,16 +100,24 @@ internal object SparkleBridge {
         return mode(context) == DNS_MODE_ON && !host(context).isNullOrBlank()
     }
 
-    // Once the TUN has closed, request Android to re-check the physical
-    // network. Strict Private DNS remains configured throughout; this does
-    // not switch resolvers or allow a cleartext DNS fallback.
+    // After TUN closure, the default network may still briefly point to the
+    // removed VPN. Inspect underlying networks rather than assuming activeNetwork
+    // is already physical. Never alter the configured strict DNS mode.
     private fun revalidateNativeNetwork(context: Context) {
         val cm = context.getSystemService(android.net.ConnectivityManager::class.java) ?: return
-        val network = cm.activeNetwork ?: return
-        val capabilities = cm.getNetworkCapabilities(network) ?: return
-        if (capabilities.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) return
-        if (android.provider.Settings.Global.getString(context.contentResolver, PRIVATE_DNS_MODE) != DNS_MODE_ON) return
-        runCatching { cm.reportNetworkConnectivity(network, false) }
+        if (mode(context) != DNS_MODE_ON) return
+        val networks = runCatching { cm.allNetworks.toList() }.getOrDefault(emptyList())
+        for (network in networks) {
+            val caps = cm.getNetworkCapabilities(network) ?: continue
+            if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) ||
+                !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+            val lp = cm.getLinkProperties(network)
+            android.util.Log.i("SparkleBridge", "postTun physical network=$network validated=${caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)} dnsCount=${lp?.dnsServers?.size ?: 0} privateDnsActive=${lp?.isPrivateDnsActive}")
+            if (!caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                runCatching { cm.reportNetworkConnectivity(network, false) }
+                    .onFailure { android.util.Log.w("SparkleBridge", "physical network revalidation request failed", it) }
+            }
+        }
     }
 
     @Synchronized fun released(context: Context, id: String?) {
