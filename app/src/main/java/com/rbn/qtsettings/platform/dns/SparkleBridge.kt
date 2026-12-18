@@ -81,7 +81,10 @@ internal object SparkleBridge {
     /** Restore native DNS before releasing the TUN. Lease cleanup can follow its closure. */
     @Synchronized fun stopped(context: Context, id: String?, releaseLease: Boolean = true): Boolean {
         if (id == requestId(context)) {
-            val restored = restore(context)
+            // Restore strict DNS only after the TUN has been released. While
+            // the VPN still owns the default route, Android may permanently
+            // invalidate its physical network's strict DNS validation.
+            val restored = if (releaseLease) restore(context) else true
             if (releaseLease) {
                 RecoveryLease.release(context, keepLease = !restored)
                 stopRequested = false
@@ -113,7 +116,11 @@ internal object SparkleBridge {
         val pending = pendingStopLease
         if (pending != null && pending.first == id) {
             pendingStopLease = null
-            RecoveryLease.release(context, keepLease = !pending.second)
+            // The service calls released() only after closing the TUN.
+            // Reapply the user's existing strict DNS setting at that point,
+            // without any automatic/cleartext fallback.
+            val restored = restore(context)
+            RecoveryLease.release(context, keepLease = !restored)
             stopRequested = false
             revalidateNativeNetwork(context)
         } else if (pending == null && (requestId(context) == null || requestId(context) == id)) {
