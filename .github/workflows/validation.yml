@@ -39,6 +39,26 @@ jobs:
           name: QuickTileDNS-unsigned-release
           path: app/build/outputs/apk/release/*-unsigned.apk
           if-no-files-found: error
+      - name: Validate release metadata and stage Android SDK signing tool
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:?Android SDK missing}}"
+          signer="$(find "$sdk/build-tools" -type f -path '*/lib/apksigner.jar' | sort -V | tail -n 1)"
+          test -f "$signer"
+          tools_dir="$(dirname "$(dirname "$signer")")"
+          java -jar "$signer" version
+          "${tools_dir}/zipalign" -c -P 16 4 app/build/outputs/apk/release/app-release-unsigned.apk
+          "${tools_dir}/aapt" dump badging app/build/outputs/apk/release/app-release-unsigned.apk > release-badging.txt
+          sed -n '1p' release-badging.txt
+          mkdir -p release-tooling
+          cp "$signer" release-tooling/apksigner.jar
+          (cd release-tooling && sha256sum apksigner.jar > SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: android-sdk-release-signing-tool
+          path: release-tooling/
+          if-no-files-found: error
+          retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
