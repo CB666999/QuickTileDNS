@@ -94,6 +94,27 @@ class SparkleBridgeTest {
         }
     }
 
+    @Test fun postReleaseRefreshNeverOverridesCurrentDnsOrAnotherRequest() {
+        pending()
+        val bridge = app.getSharedPreferences("sparkle_bridge", Context.MODE_PRIVATE)
+        assertTrue(SparkleBridge.connected(app, url))
+        assertFalse(SparkleBridge.nativeRefreshAllowed(app, host))
+        assertTrue(SparkleBridge.restore(app))
+        assertTrue(SparkleBridge.nativeRefreshAllowed(app, host))
+        assertFalse(SparkleBridge.nativeRefreshAllowed(app, "different.example"))
+        bridge.edit().putString("requestId", "new").apply()
+        assertFalse(SparkleBridge.nativeRefreshAllowed(app, host))
+        bridge.edit().remove("requestId").apply()
+        Settings.Global.putString(app.contentResolver, PRIVATE_DNS_MODE, "opportunistic")
+        assertFalse(SparkleBridge.nativeRefreshAllowed(app, host))
+        Settings.Global.putString(app.contentResolver, PRIVATE_DNS_MODE, "off")
+        assertFalse(SparkleBridge.nativeRefreshAllowed(app, host))
+        Settings.Global.putString(app.contentResolver, PRIVATE_DNS_MODE, "hostname")
+        Settings.Global.putString(app.contentResolver, PRIVATE_DNS_SPECIFIER, "other.example")
+        assertFalse(SparkleBridge.nativeRefreshAllowed(app, host))
+        assertEquals("other.example", Settings.Global.getString(app.contentResolver, PRIVATE_DNS_SPECIFIER))
+    }
+
     @Test fun staleServiceStopCannotCancelANewerStart() {
         pending()
         app.getSharedPreferences("sparkle_bridge", Context.MODE_PRIVATE).edit().putString("requestId", "new").apply()
