@@ -91,6 +91,7 @@ jobs:
           path: |
             audit/probe.md
             audit/device.txt
+            audit/metrics.txt
           if-no-files-found: warn
   instrumentation-suite:
     needs: build

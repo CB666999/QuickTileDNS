@@ -16,6 +16,9 @@ import com.rbn.qtsettings.utils.Constants.PRIVATE_DNS_SPECIFIER
 
 internal object SparkleBridge {
     val restoreFailed = kotlinx.coroutines.flow.MutableStateFlow(false)
+    // Guard late VPN-ready/reconnect callbacks while an explicit stop is queued.
+    private var stopRequested = false
+    private var pendingStopLease: Pair<String?, Boolean>? = null
 
     fun resumeAfterBoot(context: Context) {
         if (!Prefs(context).boot || !enabled(context) || mode(context) != DNS_MODE_ON) return
@@ -65,7 +68,7 @@ internal object SparkleBridge {
     fun strictStillSelected(context: Context) = strictConfigured(context) && owns(context)
 
     @Synchronized fun setKeepStrict(context: Context, value: Boolean): Boolean {
-        if (DohVpnService.startingOrActive || requestId(context) != null) return false
+        if (stopRequested || DohVpnService.startingOrActive || requestId(context) != null) return false
         return prefs(context).commitChecked { putBoolean("keepStrict", value) }
     }
 
@@ -73,18 +76,43 @@ internal object SparkleBridge {
 
     fun requestId(context: Context) = prefs(context).getString("requestId", null)
 
-    /** Restore native DNS before release; Android validates it on the underlying network. */
-    @Synchronized fun stopped(context: Context, id: String?): Boolean {
+    @Synchronized fun activeRequestId(context: Context) = if (stopRequested) null else requestId(context)
+
+    /** Restore native DNS before releasing the TUN. Lease cleanup can follow its closure. */
+    @Synchronized fun stopped(context: Context, id: String?, releaseLease: Boolean = true): Boolean {
         if (id == requestId(context)) {
             val restored = restore(context)
-            RecoveryLease.release(context, keepLease = !restored)
+            if (releaseLease) {
+                RecoveryLease.release(context, keepLease = !restored)
+                stopRequested = false
+            } else {
+                // Keep the process-death recovery binding armed until the TUN has closed.
+                pendingStopLease = id to restored
+                stopRequested = true
+            }
+        } else if (requestId(context) == null && pendingStopLease == null && releaseLease) {
+            stopRequested = false
         }
         // A stop from the settings page may already have restored the native mode.
         return mode(context) == DNS_MODE_ON && !host(context).isNullOrBlank()
     }
 
+    @Synchronized fun released(context: Context, id: String?) {
+        val pending = pendingStopLease
+        if (pending != null && pending.first == id) {
+            pendingStopLease = null
+            RecoveryLease.release(context, keepLease = !pending.second)
+            stopRequested = false
+        } else if (pending == null && (requestId(context) == null || requestId(context) == id)) {
+            // A failed callback must not leave the app permanently unable to start.
+            // If ownership remains, the pre-existing recovery lease stays armed.
+            stopRequested = false
+        }
+    }
+
     // Keep strict native DNS until the reader is up. Only borrow the mode, never erase the host.
     @Synchronized fun connected(context: Context, url: String, requireLease: Boolean = false): Boolean {
+        if (stopRequested) return false
         val target = requested(context) ?: return false
         if (!enabled(context) || target != host(context) || url != Prefs(context).provider(target)?.url) return false
         if (keepStrict(context)) return mode(context) == DNS_MODE_ON
@@ -111,33 +139,47 @@ internal object SparkleBridge {
     }
 
     @Synchronized fun stop(context: Context, nativeApplied: Boolean = false): Boolean {
-        if (requested(context) == null && !DohVpnService.startingOrActive && DohVpnService.active.value == null) return true
+        val active = DohVpnService.startingOrActive
+        if (requested(context) == null && !active && DohVpnService.active.value == null) {
+            stopRequested = false
+            return true
+        }
         if (nativeApplied) {
             if (!prefs(context).commitChecked { remove("requested").remove("requestId") }) return false
             RecoveryLease.release(context)
             restoreFailed.value = false
-        }
-        else {
-            // The user explicitly requested stop. Even a failed Settings write must not
-            // prevent the VPN from closing. Retain the recovery lease and surface failure.
+        } else if (!active) {
+            // No TUN to release: restore immediately and retain a failed recovery lease.
             val restored = restore(context)
             RecoveryLease.release(context, keepLease = !restored)
         }
+        // While a TUN exists, the service restores strict native DNS immediately before
+        // closing it. Do not start Android's DoT validation while our full-tunnel policy
+        // still intercepts port 853 and a stop intent is waiting to be processed.
+        stopRequested = active
         val stopping = runCatching {
             val intent = Intent(context, DohVpnService::class.java)
-            // Android binds the VPN while the TUN descriptor is open. stopService alone
-            // cannot trigger onDestroy until the service explicitly closes that descriptor.
-            if (DohVpnService.startingOrActive) {
+            if (active) {
                 context.startService(intent.setAction(DohVpnService.ACTION_STOP)) != null
             } else {
                 context.stopService(intent)
                 true
             }
         }.getOrDefault(false)
+        if (!stopping) {
+            // Keep the recovery lease armed if restoring failed. Never introduce a
+            // different resolver or switch the user's Private DNS mode to automatic.
+            if (!nativeApplied && active) {
+                val restored = restore(context)
+                RecoveryLease.release(context, keepLease = !restored)
+            }
+            stopRequested = false
+        }
         return stopping && !restoreFailed.value
     }
 
     @Synchronized fun start(context: Context, hostname: String): Boolean {
+        if (stopRequested) return false
         val config = Prefs(context)
         val provider = config.provider(hostname) ?: return false
         val strict = keepStrict(context)

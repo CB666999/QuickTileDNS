@@ -22,7 +22,7 @@ class QuickTileSettingsApplication : Application() {
         DohVpnService.onStarting = { if (!SparkleBridge.keepStrict(this)) RecoveryLease.bind(this, it) }
         SparkleBridge.recoverAtLaunch(this)
         DohVpnService.strictStillSelected = { SparkleBridge.strictStillSelected(this) }
-        DohVpnService.requestId = { SparkleBridge.requestId(this) }
+        DohVpnService.requestId = { SparkleBridge.activeRequestId(this) }
         DohVpnService.onReady = { SparkleBridge.connected(this, it, requireLease = true) }
         DohVpnService.beforeReconnect = { id ->
             synchronized(SparkleBridge) {
@@ -31,7 +31,8 @@ class QuickTileSettingsApplication : Application() {
                     android.net.VpnService.prepare(this) == null
             }
         }
-        DohVpnService.onStopping = { SparkleBridge.stopped(this, it) }
+        DohVpnService.onStopping = { SparkleBridge.stopped(this, it, releaseLease = false) }
+        DohVpnService.onReleased = { SparkleBridge.released(this, it) }
         Thread({
             SparkleBridge.syncProfile(this)
             runCatching { ddns.resume() }

@@ -74,6 +74,7 @@ class DohVpnService : VpnService() {
         var requestId: () -> String? = { null }
         var beforeReconnect: (String?) -> Boolean = { false }
         var onStopping: (String?) -> Boolean = { false }
+        var onReleased: (String?) -> Unit = {}
         val startingOrActive get() = service != null
         const val ACTION_START = "cc.skysparkle.sparkledns.START"
         const val ACTION_STOP = "cc.skysparkle.sparkledns.STOP"
@@ -143,12 +144,13 @@ class DohVpnService : VpnService() {
             return START_NOT_STICKY
         }
         // A cancelled or stale Android restart must never open an unsolicited tunnel.
-        sessionId = requestId()
-        if (sessionId == null) {
+        val requestedId = requestId()
+        if (requestedId == null) {
             stopSession()
             stopSelf(startId)
             return START_NOT_STICKY
         }
+        sessionId = requestedId
         readerFailures = 0
         try {
             sessionId?.let(onStarting)
@@ -483,11 +485,15 @@ class DohVpnService : VpnService() {
     private fun stopSession() {
         clearMonitor()
         mainHandler.removeCallbacks(updateCheck)
-        restoreNativeDns()
-        runCatching { session?.stop() }
+        val closingId = sessionId
+        // Quiesce the packet reader first. Restore strict DNS at the last possible
+        // moment before closing the TUN, without allowing cleartext native DNS egress.
+        runCatching { session?.stop { restoreNativeDns() } }
+        restoreNativeDns() // also handles a pending start or an already stopped reader
         session = null
         _active.value = null
         service = null
+        runCatching { onReleased(closingId) }
         _routeConflict.value = false
         _status.value = "VPN inaktiv"
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
@@ -675,14 +681,21 @@ private class Session(
 
     fun start() = reader.start()
 
-    fun stop() {
-        if (!alive.getAndSet(false)) return
+    fun stop(beforeClose: () -> Unit = {}) {
+        if (!alive.getAndSet(false)) {
+            beforeClose()
+            return
+        }
         pool.shutdownNow()
         runCatching { wakeup[1].close() }
         // The pipe wakes the reader at once; let it leave before its descriptor is closed and
         // possibly reused by something else
         if (Thread.currentThread() !== reader) runCatching { reader.join(READER_JOIN_MS) }
-        runCatching { tun.close() }
+        try {
+            beforeClose()
+        } finally {
+            runCatching { tun.close() }
+        }
         // Release Android routing first; socket cleanup must not prolong an outage.
         closer.execute {
             udp.close()

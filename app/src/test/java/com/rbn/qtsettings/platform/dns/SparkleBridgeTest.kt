@@ -72,6 +72,28 @@ class SparkleBridgeTest {
         assertFalse(SparkleBridge.connected(app, url))
     }
 
+    @Test fun deferredStopRestoresStrictDnsBeforeDisarmingRecoveryLease() {
+        pending()
+        app.getSharedPreferences("sparkle_bridge", Context.MODE_PRIVATE).edit().putString("requestId", "closing").apply()
+        assertTrue(SparkleBridge.connected(app, url))
+        val lease = java.io.File(app.noBackupFilesDir, "dns.lease")
+        lease.writeText("closing\n$host")
+        try {
+            assertTrue(SparkleBridge.stopped(app, "closing", releaseLease = false))
+            assertEquals("hostname", mode())
+            assertTrue("Recovery lease must survive until the TUN closes", lease.isFile)
+            assertFalse(SparkleBridge.setKeepStrict(app, false))
+            SparkleBridge.released(app, "stale")
+            assertTrue(lease.isFile)
+            SparkleBridge.released(app, "closing")
+            assertFalse(lease.isFile)
+            assertTrue(SparkleBridge.setKeepStrict(app, false))
+        } finally {
+            SparkleBridge.released(app, "closing")
+            lease.delete()
+        }
+    }
+
     @Test fun staleServiceStopCannotCancelANewerStart() {
         pending()
         app.getSharedPreferences("sparkle_bridge", Context.MODE_PRIVATE).edit().putString("requestId", "new").apply()
