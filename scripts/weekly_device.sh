@@ -55,7 +55,7 @@ cleanup() {
   # Only synthetic recovery metrics, not raw resolver logs or packet captures.
   grep -E 'strictDns=(baseline|stop|client-loss) ' audit/metrics.txt || true
   # Only fixed handover event names, a boolean and elapsed milliseconds.
-  adb logcat -d -s QtHandover:I | grep -E 'nativeSettingStrict=(true|false) elapsedMs=[0-9]+|tunCloseReturned elapsedMs=[0-9]+' || true
+  adb logcat -d -s QtHandover:I | grep -E 'nativeSettingStrict=(true|false) elapsedMs=[0-9]+|tunCloseReturned elapsedMs=[0-9]+|nativeRevalidation=(refresh|ready|cancelled|expired) attempts=[0-9]+ elapsedMs=[0-9]+' || true
   adb shell dumpsys meminfo "$package" >audit/meminfo.txt
   adb shell dumpsys batterystats "$package" >audit/battery.txt
   adb shell dumpsys battery reset

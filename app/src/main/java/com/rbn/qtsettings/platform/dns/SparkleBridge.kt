@@ -5,6 +5,11 @@ import androidx.core.content.edit
 import cc.skysparkle.sparkledns.commitChecked
 import android.content.Intent
 import android.net.VpnService
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import cc.skysparkle.sparkledns.DohVpnService
 import cc.skysparkle.sparkledns.Prefs
@@ -19,6 +24,8 @@ internal object SparkleBridge {
     // Guard late VPN-ready/reconnect callbacks while an explicit stop is queued.
     private var stopRequested = false
     private var pendingStopLease: Pair<String?, Boolean>? = null
+    private val revalidationHandler by lazy { Handler(Looper.getMainLooper()) }
+    private var nativeRevalidation: Runnable? = null
 
     fun resumeAfterBoot(context: Context) {
         if (!Prefs(context).boot || !enabled(context) || mode(context) != DNS_MODE_ON) return
@@ -100,27 +107,65 @@ internal object SparkleBridge {
         return mode(context) == DNS_MODE_ON && !host(context).isNullOrBlank()
     }
 
-    // After TUN closure, the default network may still briefly point to the
-    // removed VPN. Inspect underlying networks rather than assuming activeNetwork
-    // is already physical. Never alter the configured strict DNS mode.
-    private fun revalidateNativeNetwork(context: Context) {
-        val cm = context.getSystemService(android.net.ConnectivityManager::class.java) ?: return
-        if (mode(context) != DNS_MODE_ON) return
-        val networks = runCatching { cm.allNetworks.toList() }.getOrDefault(emptyList())
-        for (network in networks) {
-            val caps = cm.getNetworkCapabilities(network) ?: continue
-            if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) ||
-                !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
-            val lp = cm.getLinkProperties(network)
-            android.util.Log.i("SparkleBridge", "postTun physical network=$network validated=${caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)} dnsCount=${lp?.dnsServers?.size ?: 0} privateDnsActive=${lp?.isPrivateDnsActive}")
-            if (!caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
-                // A false connectivity report marks the network as broken and can
-                // trigger Android's avoidance logic while strict DNS is recovering.
-                // Request a fresh probe without declaring the physical link unusable.
-                runCatching { cm.reportNetworkConnectivity(network, true) }
-                    .onFailure { android.util.Log.w("SparkleBridge", "physical network revalidation request failed", it) }
+    // Closing a TUN returns before Android switches its default network. A
+    // synchronous, one-shot connectivity report can therefore miss the handover.
+    // Wait for the actual physical default, and at most three times request a
+    // fresh strict-DNS evaluation. Do not write Settings or issue DNS probes here.
+    private fun cancelNativeRevalidation() {
+        nativeRevalidation?.let { revalidationHandler.removeCallbacks(it) }
+        nativeRevalidation = null
+    }
+
+    private fun revalidateNativeNetwork(context: Context, expectedHost: String) {
+        cancelNativeRevalidation()
+        val app = context.applicationContext
+        val cm = app.getSystemService(ConnectivityManager::class.java) ?: return
+        val started = SystemClock.elapsedRealtime()
+        val policy = NativeDnsRevalidation(started)
+        val task = object : Runnable {
+            override fun run() {
+                synchronized(SparkleBridge) {
+                    if (nativeRevalidation !== this) return
+                    val now = SystemClock.elapsedRealtime()
+                    val network = cm.activeNetwork
+                    val caps = network?.let { cm.getNetworkCapabilities(it) }
+                    val physical = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true &&
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                    val links = network?.let { cm.getLinkProperties(it) }
+                    val ready = physical && caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true &&
+                        links?.isPrivateDnsActive == true &&
+                        links.privateDnsServerName.equals(expectedHost, ignoreCase = true)
+                    val sameSelection = mode(app) == DNS_MODE_ON && host(app) == expectedHost
+                    val busy = stopRequested || requestId(app) != null || DohVpnService.startingOrActive
+                    when (val decision = policy.next(now, sameSelection, busy, physical, ready)) {
+                        NativeDnsRevalidation.Decision.REFRESH -> {
+                            // Android observes this URI to initiate strict Private DNS
+                            // evaluation, including resetting its retry backoff. Notify
+                            // without toggling mode, writing a hostname or bypassing DNS.
+                            // The second attempt instead asks NetworkMonitor to reevaluate.
+                            val notified = if (policy.attempts == 2) false else runCatching {
+                                app.contentResolver.notifyChange(Settings.Global.getUriFor(PRIVATE_DNS_MODE), null, 0)
+                            }.onFailure { android.util.Log.w("SparkleBridge", "strict DNS notification failed", it) }.isSuccess
+                            if (!notified && network != null) {
+                                runCatching { cm.reportNetworkConnectivity(network, true) }
+                                    .onFailure { android.util.Log.w("SparkleBridge", "physical network revalidation request failed", it) }
+                            }
+                            android.util.Log.i("QtHandover", "nativeRevalidation=refresh attempts=${policy.attempts} elapsedMs=${now - started}")
+                        }
+                        NativeDnsRevalidation.Decision.WAIT -> Unit
+                        else -> {
+                            android.util.Log.i("QtHandover", "nativeRevalidation=${decision.name.lowercase()} attempts=${policy.attempts} elapsedMs=${now - started}")
+                            nativeRevalidation = null
+                            return
+                        }
+                    }
+                    revalidationHandler.postDelayed(this, 500L)
+                }
             }
         }
+        nativeRevalidation = task
+        if (!revalidationHandler.postDelayed(task, 750L)) nativeRevalidation = null
     }
 
     @Synchronized fun released(context: Context, id: String?) {
@@ -130,10 +175,16 @@ internal object SparkleBridge {
             // The service calls released() only after closing the TUN.
             // Reapply the user's existing strict DNS setting at that point,
             // without any automatic/cleartext fallback.
+            // Only refresh the native resolver if this exact session borrowed
+            // the user's strict mode. An external DNS selection must win.
+            val borrowedHost = requested(context)?.takeIf {
+                !keepStrict(context) && owns(context) && mode(context) == DNS_MODE_OFF
+            }
             val restored = restore(context)
             RecoveryLease.release(context, keepLease = !restored)
             stopRequested = false
-            revalidateNativeNetwork(context)
+            if (restored && borrowedHost != null && mode(context) == DNS_MODE_ON && host(context) == borrowedHost)
+                revalidateNativeNetwork(context, borrowedHost)
         } else if (pending == null && (requestId(context) == null || requestId(context) == id)) {
             // A failed callback must not leave the app permanently unable to start.
             // If ownership remains, the pre-existing recovery lease stays armed.
@@ -213,6 +264,7 @@ internal object SparkleBridge {
         if (stopRequested) return false
         val config = Prefs(context)
         val provider = config.provider(hostname) ?: return false
+        cancelNativeRevalidation()
         val strict = keepStrict(context)
         if (strict && (!strictConfigured(context) || host(context) != hostname)) return false
         val requiredMode = if (strict) DNS_MODE_ON else DNS_MODE_OFF
