@@ -37,8 +37,30 @@ android {
         )
     }
 
+    // Release signing is opt-in and exclusively supplied by the CI secret store.
+    // Never commit a keystore or passwords to this public repository.
+    val releaseStore = System.getenv("QT_RELEASE_KEYSTORE")
+    val releaseStorePassword = System.getenv("QT_RELEASE_STORE_PASSWORD")
+    val releaseAlias = System.getenv("QT_RELEASE_KEY_ALIAS")
+    val releaseKeyPassword = System.getenv("QT_RELEASE_KEY_PASSWORD")
+    val releaseSigningValues = listOf(releaseStore, releaseStorePassword, releaseAlias, releaseKeyPassword)
+    require(releaseSigningValues.all { it.isNullOrBlank() } ||
+        releaseSigningValues.all { !it.isNullOrBlank() }) {
+        "Release signing requires all four QT_RELEASE_* environment variables"
+    }
+    if (releaseSigningValues.all { !it.isNullOrBlank() }) {
+        signingConfigs.create("privateRelease") {
+            storeFile = file(requireNotNull(releaseStore))
+            storePassword = releaseStorePassword
+            keyAlias = releaseAlias
+            keyPassword = releaseKeyPassword
+        }
+    }
     buildTypes {
         release {
+            if (signingConfigs.findByName("privateRelease") != null) {
+                signingConfig = signingConfigs.getByName("privateRelease")
+            }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
