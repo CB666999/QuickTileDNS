@@ -1,0 +1,197 @@
+package cc.skysparkle.sparkledns
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import okhttp3.ConnectionPool
+import okhttp3.Dns
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
+import java.net.InetAddress
+import java.net.Inet4Address
+import java.net.UnknownHostException
+import java.net.Socket
+import java.net.Proxy
+import javax.net.SocketFactory
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+private const val DNS_MESSAGE = "application/dns-message"
+private const val MAX_DNS_SIZE = 65535
+private const val TAG = "SkysparkleDNS"
+
+// Select the encrypted transport once. No system resolver or protocol downgrade.
+class DohClient(context: Context, provider: DohProvider, protectSocket: (Socket) -> Boolean = { DohVpnService.protectUpdate(it) }) {
+    private val appContext = context.applicationContext
+    private val transport = lazy<Transport> {
+        if (provider.isDot) DotTransport(provider.name, protectSocket, {
+            bootstrapDot(appContext, provider.name, protectSocket)
+        }) else OkHttpTransport(appContext, provider, protectSocket)
+    }
+    private val closed = AtomicBoolean(false)
+    private val released = AtomicBoolean(false)
+
+    val lastProtocol: String? get() = if (transport.isInitialized()) transport.value.lastProtocol else null
+
+    fun query(message: ByteArray): ByteArray {
+        if (closed.get()) throw IOException("Client closed")
+        val active = transport.value
+        // shutdown() may have run while the transport was being built
+        if (closed.get()) {
+            release()
+            throw IOException("Client closed")
+        }
+        val body = try {
+            active.query(message)
+        } catch (failure: IOException) {
+            if (closed.get() || failure is javax.net.ssl.SSLException || failure is java.net.UnknownHostException) throw failure
+            // Retry once through the same protected, bootstrapped client after network handover.
+            active.query(message)
+        }
+        if (!DnsMessage.isResponse(body) || message.size < 12 ||
+            DnsMessage.question(body) != DnsMessage.question(message)
+        ) throw IOException("Invalid DNS response")
+        return DnsMessage.withId(body, message)
+    }
+
+    fun shutdown() {
+        closed.set(true)
+        if (transport.isInitialized()) release()
+    }
+
+    private fun release() {
+        if (released.compareAndSet(false, true)) transport.value.shutdown()
+    }
+
+}
+
+internal interface Transport {
+    val lastProtocol: String?
+    fun query(message: ByteArray): ByteArray
+    fun shutdown()
+}
+
+private class OkHttpTransport(context: Context, private val provider: DohProvider, protectSocket: (Socket) -> Boolean) : Transport {
+
+    private val url by lazy { provider.url.toHttpUrl() }
+
+    // Its own connection pool, so stopping a session drops only DoH connections
+    private val pool = ConnectionPool()
+    private val dispatcher = okhttp3.Dispatcher()
+
+    private val client = Http.client.newBuilder()
+        .connectionPool(pool)
+        .dispatcher(dispatcher)
+        .dns(BootstrapDns(provider.bootstrap))
+        .socketFactory(ProtectedSocketFactory(protectSocket))
+        .proxy(Proxy.NO_PROXY)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .callTimeout(8, TimeUnit.SECONDS)
+        .build()
+
+    // Pooled connections still belong to the previous network after a switch between Wi-Fi and
+    // mobile data, and lookups over them can hang until the timeout. Drop them whenever the default
+    // network changes.
+    private val connectivity = context.getSystemService(ConnectivityManager::class.java)
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        private var current: Network? = null
+
+        override fun onAvailable(network: Network) {
+            if (current != null && current != network) pool.evictAll()
+            current = network
+        }
+
+        override fun onLost(network: Network) {
+            if (network != current) return
+            current = null
+            pool.evictAll()
+        }
+    }
+    private val watchingNetwork =
+        connectivity != null && runCatching { connectivity.registerDefaultNetworkCallback(networkCallback) }.isSuccess
+
+    private val physicalCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) { pool.evictAll() }
+        override fun onLost(network: Network) { pool.evictAll() }
+    }
+    private val watchingPhysical = connectivity != null && runCatching {
+        connectivity.registerNetworkCallback(android.net.NetworkRequest.Builder()
+            .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), physicalCallback)
+    }.isSuccess
+
+    @Volatile
+    override var lastProtocol: String? = null
+
+    override fun query(message: ByteArray): ByteArray {
+        val request = Request.Builder()
+            .url(url)
+            .header("Accept", DNS_MESSAGE)
+            .post(message.toRequestBody(MEDIA_TYPE))
+            .build()
+
+        client.newCall(request).execute().use { response ->
+            lastProtocol = response.protocol.toString()
+            if (response.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase() != DNS_MESSAGE) throw IOException("Expected DNS response")
+            if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
+            val body = response.body ?: throw IOException("Empty response")
+            if (body.contentLength() > MAX_DNS_SIZE) throw IOException("Response too large")
+            // Without Content-Length the size is only known while reading: stop one byte past the limit
+            val source = body.source()
+            source.request(MAX_DNS_SIZE + 1L)
+            if (source.buffer.size > MAX_DNS_SIZE) throw IOException("Response too large")
+            return source.buffer.readByteArray()
+        }
+    }
+
+    override fun shutdown() {
+        if (watchingNetwork) runCatching { connectivity?.unregisterNetworkCallback(networkCallback) }
+        if (watchingPhysical) runCatching { connectivity?.unregisterNetworkCallback(physicalCallback) }
+        dispatcher.cancelAll()
+        pool.evictAll()
+    }
+
+    private companion object {
+        val MEDIA_TYPE = DNS_MESSAGE.toMediaType()
+    }
+}
+
+// Uses fixed IPs for the DoH host when given, so the server is reachable even if system DNS blocks it
+internal class BootstrapDns(private val ips: List<String>) : Dns {
+    private val addresses by lazy {
+        ips.mapNotNull { ip ->
+            val parts = ip.split('.')
+            if (parts.size != 4 || parts.any { it.isEmpty() || it.any { c -> c !in '0'..'9' } || (it.toIntOrNull() ?: -1) !in 0..255 }) null
+            else InetAddress.getByAddress(parts.map { it.toInt().toByte() }.toByteArray()) as? Inet4Address
+        }
+    }
+
+    override fun lookup(hostname: String): List<InetAddress> =
+        if (addresses.isNotEmpty()) addresses
+        else throw UnknownHostException("No valid IPv4 bootstrap address")
+}
+
+// Protect before connect; never allow a failed protection attempt to escape the tunnel.
+internal class ProtectedSocketFactory(private val protect: (Socket) -> Boolean) : SocketFactory() {
+    override fun createSocket(): Socket = Socket(Proxy.NO_PROXY).also { socket ->
+        try {
+            // Android may allocate the OS descriptor lazily. Bind an ephemeral local port
+            // before protect(), while the socket is still disconnected and has sent no data.
+            socket.bind(java.net.InetSocketAddress(0))
+            if (!protect(socket)) throw IOException("VPN socket protection failed")
+        } catch (e: Exception) {
+            runCatching { socket.close() }
+            throw e
+        }
+    }
+    override fun createSocket(host: String, port: Int): Socket = throw IOException("Hostname socket forbidden")
+    override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket = throw IOException("Hostname socket forbidden")
+    override fun createSocket(host: InetAddress, port: Int): Socket = throw IOException("Use unconnected protected socket")
+    override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket = throw IOException("Use unconnected protected socket")
+}

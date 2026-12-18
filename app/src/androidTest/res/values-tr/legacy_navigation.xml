@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_menu_desc">Uygulama menüsünü aç</string>
+    <string name="shortcut_settings_open_desc">Kısayol ayarlarını aç</string>
+</resources>

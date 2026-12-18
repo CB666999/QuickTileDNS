@@ -1,0 +1,271 @@
+<resources>
+    <!--  Tile Labels  -->
+    <string name="tile_label_private_dns">DNS privé</string>
+    <string name="tile_label_usb_debugging">Débogage USB</string>
+    <string name="dns_state_reverted_to">DNS rétabli sur %1$s</string>
+    <string name="usb_state_reverted_to">Débogage USB rétabli sur %1$s</string>
+    <string name="toast_developer_options_disabled_revert_cancelled">Options développeur désactivées. Restauration USB annulée.</string>
+    <string name="tile_subtitle_reverting_in_seconds">Retour à %1$s dans %2$d s…</string>
+
+    <!--  DNS States  -->
+    <string name="dns_state_off">DNS privé désactivé</string>
+    <string name="dns_state_auto">DNS privé automatique</string>
+    <string name="dns_state_on_with_host">DNS privé activé (Nom d\'hôte)</string>
+    <string name="dns_state_unknown">Statut DNS inconnu</string>
+
+    <!--  USB Debugging States  -->
+    <string name="usb_state_on">Débogage USB activé</string>
+    <string name="usb_state_off">Débogage USB désactivé</string>
+    <string name="usb_dev_options_off">Options développeur désactivées</string>
+
+    <!--  UI Settings Screen  -->
+    <string name="setting_title_private_dns">Bouton DNS privé</string>
+    <string name="setting_title_usb_debugging">Bouton de débogage USB</string>
+    <string name="setting_desc_tile_cycles">Choisissez les modes à parcourir en appuyant sur le bouton des réglages rapides :</string>
+    <string name="app_settings_title">Paramètres</string>
+    <string name="tab_title_dns">DNS privé</string>
+    <string name="tab_title_usb">Débogage USB</string>
+
+    <!--  Toasts & Warnings  -->
+    <string name="toast_permission_not_granted_adb">Permission manquante. Veuillez l\'accorder via ADB.</string>
+    <string name="toast_developer_options_disabled">Les options développeur sont désactivées.</string>
+    <string name="toast_error_saving_settings">Erreur lors de la sauvegarde des paramètres.</string>
+    <string name="toast_no_states_enabled_dns">Aucun DNS activé pour le cycle.</string>
+    <string name="toast_no_states_enabled_usb">Aucun mode USB activé pour le cycle.</string>
+    <string name="toast_hostname_required">Nom d\'hôte requis.</string>
+    <string name="warning_hostname_blank">Le nom d\'hôte ne peut pas être vide si "DNS privé" est activé.</string>
+    <string name="warning_at_least_one_usb_option">Au moins un statut USB doit être activé.</string>
+    <string name="toast_command_copied">Commande copiée !</string>
+
+    <!--  Permission Grant Dialog  -->
+    <string name="navigate_back_desc">Retour</string>
+    <string name="menu_settings">Paramètres</string>
+    <string name="menu_permission_help">Configuration des permissions</string>
+    <string name="menu_about">À propos</string>
+    <string name="button_open_developer_options">Ouvrir les options développeur</string>
+    <string name="dialog_close">Fermer</string>
+
+    <!--  ADB Method  -->
+    <string name="permission_method_adb_desc">La méthode standard nécessite un ordinateur avec ADB configuré.</string>
+    <string name="button_show_adb_instructions">Afficher les instructions</string>
+    <string name="adb_instructions_title">Instructions ADB</string>
+    <string name="help_dialog_how_to_grant_via_adb">Exécutez la commande suivante dans votre terminal :</string>
+    <string name="button_copy_grant_command">Copier la commande</string>
+    <string name="button_copy_install_command">Copier la commande d\'installation</string>
+    <string name="help_dialog_apk_path_note">(Note : Vous avez besoin du fichier APK pour la commande d\'installation. Si vous avez compilé l\'application vous-même, il se trouve généralement dans app/build/outputs/apk/debug/ ou app/build/outputs/apk/release/. Vous pouvez également télécharger la dernière version depuis GitHub.)</string>
+    <string name="github_releases_link_text">Télécharger la dernière version depuis GitHub</string>
+    <string name="adb_command_install_g">adb install -g -r chemin/vers/votre/app.apk</string>
+
+    <!--  Shizuku Method  -->
+    <string name="shizuku_ready_to_grant_desc">Shizuku est disponible et cette application peut l’utiliser. Vous pouvez maintenant demander WRITE_SECURE_SETTINGS via Shizuku.</string>
+    <string name="button_open_shizuku_play_store_short">Shizuku (Play Store)</string>
+    <string name="button_open_shizuku_github_short">Shizuku (GitHub)</string>
+
+    <string name="shizuku_not_available_detailed">Shizuku n\'est pas disponible ou ne fonctionne pas. Veuillez d\'abord installer et démarrer Shizuku.</string>
+    <string name="shizuku_permission_not_granted_to_app_detailed">Après votre accord dans Shizuku, QuickTile obtient automatiquement WRITE_SECURE_SETTINGS.</string>
+    <string name="button_request_shizuku_permission">Autoriser via Shizuku</string>
+    <string name="button_grant_with_shizuku">Accorder via Shizuku</string>
+    <string name="shizuku_not_available">Shizuku n\'est pas disponible ou ne fonctionne pas.</string>
+    <string name="shizuku_permission_not_granted_to_app_prompt">Autorisez cette application à utiliser Shizuku, dans l’application Shizuku ou dans la boîte de dialogue de demande d’autorisation.</string>
+    <string name="shizuku_permission_granted_to_app">Permission Shizuku accordée à cette application.</string>
+    <string name="shizuku_permission_denied_to_app">Permission Shizuku refusée à cette application.</string>
+    <string name="shizuku_not_available_or_not_ready">Shizuku n\'est pas disponible ou n\'est pas prêt.</string>
+
+
+    <!--  Root Method  -->
+    <string name="device_not_rooted_detailed">Votre appareil ne semble pas être rooté ou l\'accès root n\'a pas été accordé. Cette méthode n\'est pas disponible.</string>
+    <string name="button_grant_with_root">Accorder via Root</string>
+    <string name="device_not_rooted">L\'appareil n\'est pas rooté.</string>
+
+    <!--  Generic Permission Grant Results  -->
+    <string name="permission_granted_shizuku_success">Permission accordée via Shizuku.</string>
+    <string name="permission_granted_shizuku_check_failed">Commande Shizuku exécutée, mais la vérification de la permission a échoué. Veuillez redémarrer l\'application.</string>
+    <string name="permission_granted_shizuku_fail">Échec de l\'octroi de la permission via Shizuku. Code de sortie : %1$d</string>
+    <string name="permission_granted_shizuku_error">Erreur lors de l\'octroi de la permission via Shizuku : %1$s</string>
+    <string name="permission_granted_root_success">Permission accordée via root.</string>
+    <string name="permission_granted_root_check_failed">Commande Root exécutée, mais la vérification de la permission a échoué. Veuillez redémarrer l\'application.</string>
+    <string name="permission_granted_root_fail">Échec de l\'octroi de la permission via Root. Code de sortie : %1$d</string>
+    <string name="permission_granted_root_error">Erreur lors de l\'octroi de la permission via Root : %1$s</string>
+
+    <!--  Permission Warning Card  -->
+    <string name="warning_permission_missing_title">Permission manquante</string>
+    <string name="warning_permission_missing_desc">Cette application nécessite la permission WRITE_SECURE_SETTINGS pour fonctionner. Veuillez l\'accorder en utilisant l\'une des méthodes disponibles.</string>
+    <string name="button_show_permission_help">Afficher les options d\'autorisation</string>
+    <string name="warning_developer_options_disabled_config">Les options développeur sont désactivées. Le débogage USB ne peut pas être configuré.</string>
+    <string name="setting_require_unlock">Nécessite le déverrouillage de l\'appareil pour basculer</string>
+    <string name="setting_require_unlock_desc">Demande de déverrouiller l’appareil avant que le bouton des réglages rapides ne modifie un réglage.</string>
+    <string name="setting_also_hide_dev_options">Basculer également les options développeur</string>
+    <string name="setting_also_hide_dev_options_desc">Active ou désactive les options développeur en même temps que le débogage USB. Le bouton des réglages rapides fonctionne ainsi même si les options développeur sont désactivées.</string>
+    <string name="setting_also_disable_wireless_debugging">Basculer également le débogage sans fil</string>
+    <string name="setting_also_disable_wireless_debugging_desc">Active ou désactive le débogage sans fil en même temps que le débogage USB.</string>
+    <string name="setting_enable_auto_revert">Activer la restauration automatique après un délai</string>
+    <string name="setting_auto_revert_delay">Délai de restauration (secondes)</string>
+    <string name="toast_reverting_dns_to">Rétablissement du DNS sur \n« %1$s » dans %2$d s…</string>
+    <string name="toast_reverting_usb_to">Rétablissement du débogage USB sur %1$s dans %2$d s…</string>
+    <string name="toast_revert_cancelled">Restauration automatique annulée.</string>
+    <string name="on_state">Activé</string>
+    <string name="off_state">Désactivé</string>
+    <string name="auto_state">Auto</string>
+    <string name="dns_select_hostnames_for_cycle">Fournisseurs DNS</string>
+    <string name="dns_custom_entry_badge">DNS perso</string>
+    <string name="dns_add_custom_hostname_button">Ajouter un nom d\'hôte personnalisé</string>
+    <string name="dns_edit_hostname_title">Modifier le nom d\'hôte</string>
+    <string name="dns_add_hostname_title">Ajouter un nom d\'hôte</string>
+    <string name="dns_hostname_name_label">Nom d\'affichage</string>
+    <string name="dns_hostname_value_label">Nom d\'hôte (ex. : dns.exemple.com)</string>
+    <string name="dialog_save">Enregistrer</string>
+    <string name="dialog_cancel">Annuler</string>
+    <string name="button_edit">Modifier</string>
+    <string name="button_delete">Supprimer</string>
+    <string name="error_hostname_name_empty">Le nom d\'affichage ne peut pas être vide.</string>
+    <string name="error_hostname_value_empty">Le nom d\'hôte ne peut pas être vide.</string>
+    <string name="confirm_delete_hostname_title">Supprimer le nom d\'hôte ?</string>
+    <string name="confirm_delete_hostname_message">Êtes-vous sûr de vouloir supprimer « %1$s » ?</string>
+
+    <!--  DNS Info Dialogs  -->
+    <string name="dns_info_dialog_title">À propos de %1$s</string>
+    <string name="button_info_dns">Infos sur %1$s</string>
+    <string name="dns_info_cloudflare">Cloudflare DNS (one.one.one.one ou 1.1.1.1) est connu pour sa haute vitesse et son accent sur la confidentialité. Il ne filtre pas le contenu et promet de ne pas enregistrer les données utilisateur. Idéal pour les utilisateurs privilégiant la confidentialité et les performances.</string>
+    <string name="dns_info_adguard">AdGuard DNS (dns.adguard-dns.com) bloque les publicités, les traqueurs et les domaines malveillants connus directement au niveau DNS. Cela offre une expérience de navigation plus propre et plus sûre. Bon pour les utilisateurs qui souhaitent réduire les publicités et protéger leur vie privée.</string>
+    <string name="dns_info_quad9">Quad9 (dns.quad9.net) se concentre sur la sécurité en bloquant les domaines associés aux logiciels malveillants, au phishing et aux botnets. Cela renforce la protection contre les menaces en ligne. Convient aux utilisateurs pour qui la sécurité Internet est une priorité absolue.</string>
+
+    <!--  About Dialog  -->
+    <string name="about_version">Version %1$s</string>
+    <string name="about_description">QuickTile ajoute des boutons aux réglages rapides pour modifier vos paramètres.</string>
+    <string name="about_features_title">Fonctionnalités</string>
+    <string name="about_developer_info">Développé par RBN-Apps\nProjet open source disponible sur GitHub</string>
+
+    <!-- App Settings -->
+    <string name="settings_backup_title">Sauvegarde et restauration</string>
+    <string name="settings_backup_description">Exportez les paramètres des boutons, les entrées DNS, les préférences d’automatisation et les raccourcis dans un fichier JSON. La restauration remplace les paramètres actuels de l’application par la sauvegarde sélectionnée.</string>
+    <string name="backup_export_button">Exporter la sauvegarde</string>
+    <string name="backup_restore_button">Restaurer une sauvegarde</string>
+    <string name="backup_restore_confirm_title">Restaurer la sauvegarde ?</string>
+    <string name="backup_restore_confirm_message">Les paramètres actuels de l’application seront remplacés par le fichier de sauvegarde sélectionné.</string>
+    <string name="backup_restore_confirm_button">Restaurer</string>
+    <string name="backup_export_success">Sauvegarde exportée.</string>
+    <string name="backup_export_error">Échec de l’export de la sauvegarde : %1$s</string>
+    <string name="backup_restore_success">Sauvegarde restaurée.</string>
+    <string name="backup_restore_error">Échec de la restauration de la sauvegarde : %1$s</string>
+
+    <!--  VPN Detection Settings  -->
+    <string name="setting_vpn_detection_enabled">Désactiver automatiquement le DNS sur les connexions VPN</string>
+    <string name="setting_vpn_detection_mode">Mode de détection VPN :</string>
+
+    <!--  VPN Monitoring Service  -->
+    <string name="vpn_monitoring_channel_name">Surveillance VPN</string>
+    <string name="vpn_monitoring_channel_description">Surveille les connexions VPN pour ajuster automatiquement les paramètres DNS privés</string>
+    <string name="vpn_monitoring_notification_title">Surveillance VPN active</string>
+    <string name="vpn_monitoring_status_connected">VPN connecté - DNS privé défini sur Désactivé</string>
+    <string name="vpn_monitoring_status_disconnected">VPN déconnecté - DNS privé restauré</string>
+
+    <!--  Notification Permission Dialog  -->
+    <string name="notification_permission_background_title">Autoriser les notifications pour la détection en arrière-plan ?</string>
+    <string name="notification_permission_background_message">Autorisez les notifications pour voir l’état de la détection en arrière-plan dans le volet des notifications. La détection fonctionne aussi sans cette autorisation. Android affiche alors le service uniquement parmi les applications actives.</string>
+    <string name="notification_permission_import_title">Autoriser les notifications pour la détection en arrière-plan ?</string>
+    <string name="notification_permission_import_message">La sauvegarde importée active la détection en arrière-plan des changements de VPN ou de réseau. Autorisez les notifications pour voir son état dans le volet des notifications. La détection fonctionne aussi sans cette autorisation.</string>
+    <string name="notification_permission_fallback_title">Notifications non autorisées</string>
+    <string name="notification_permission_fallback_message">La détection en arrière-plan continue. Son état ne s’affiche pas dans le volet des notifications, mais Android indique toujours le service parmi les applications actives.</string>
+    <string name="notification_permission_grant_button">Accorder la permission</string>
+    <string name="notification_permission_continue_button">Continuer sans notifications</string>
+    <string name="notification_permission_settings_title">Notifications désactivées</string>
+    <string name="notification_permission_settings_message">La détection en arrière-plan continue, mais son état est masqué dans le volet des notifications. Pour l’afficher, autorisez les notifications dans les paramètres de l’application.</string>
+    <string name="notification_permission_settings_button">Ouvrir les paramètres</string>
+
+    <!--  Network Type Detection Settings  -->
+    <string name="setting_network_type_detection_enabled">Basculer automatiquement le DNS selon le type de réseau</string>
+    <string name="setting_network_type_detection_description">Modifie automatiquement le DNS privé lors du passage entre le Wi-Fi et les données mobiles. Activez cette option pour configurer aussi des règles par réseau Wi-Fi ou point d’accès.</string>
+    <string name="setting_network_type_detection_mode">Mode de détection réseau :</string>
+    <string name="dns_mode_off_label">Désactivé</string>
+    <string name="dns_mode_auto_label">Auto</string>
+    <string name="network_type_info_title">Détection du type de réseau</string>
+    <string name="network_type_info_message">L’application change le réglage DNS privé lorsque vous passez du Wi-Fi aux données mobiles ou inversement. Elle détecte aussi la connexion Wi-Fi ou mobile utilisée par un VPN actif.\n\nSi vous activez séparément la détection VPN, elle a la priorité et désactive le DNS privé pendant la connexion VPN.\n\nPar exemple, si votre routeur Wi-Fi utilise NextDNS, réglez « DNS sur WiFi » sur Désactivé. Pour les données mobiles, choisissez Auto ou un nom d’hôte précis.</string>
+
+    <!--  Network Monitoring Service  -->
+    <string name="network_monitoring_channel_name">Surveillance du type de réseau</string>
+    <string name="network_monitoring_channel_description">Surveille les changements de type de réseau pour ajuster automatiquement les paramètres DNS privés</string>
+    <string name="network_monitoring_notification_title">Surveillance réseau active</string>
+    <string name="network_type_wifi">Connecté au WiFi</string>
+    <string name="network_type_mobile">Connecté aux données mobiles</string>
+    <string name="network_type_none">Aucune connexion réseau</string>
+    <string name="network_type_unknown">Type de réseau inconnu</string>
+
+    <!--  App Shortcuts  -->
+    <string name="shortcut_dns_off_short">DNS désactivé</string>
+    <string name="shortcut_dns_off_long">Désactiver le DNS privé</string>
+    <string name="shortcut_dns_auto_short">DNS auto</string>
+    <string name="shortcut_dns_auto_long">Activer le DNS privé (Auto)</string>
+    <string name="shortcut_dns_adguard_short">DNS AdGuard</string>
+    <string name="shortcut_dns_adguard_long">Activer AdGuard DNS</string>
+    <string name="shortcut_dns_cloudflare_short">DNS Cloudflare</string>
+    <string name="shortcut_dns_cloudflare_long">Activer Cloudflare DNS</string>
+    <string name="shortcut_dns_quad9_short">DNS Quad9</string>
+    <string name="shortcut_dns_quad9_long">Activer Quad9 DNS</string>
+    <string name="shortcut_usb_on_short">Débogage USB activé</string>
+    <string name="shortcut_usb_on_long">Activer le débogage USB</string>
+    <string name="shortcut_usb_off_short">Débogage USB désactivé</string>
+    <string name="shortcut_usb_off_long">Désactiver le débogage USB</string>
+    <string name="shortcut_dns_custom_long">Activer DNS : %1$s</string>
+    <string name="shortcut_toast_dns_off">DNS privé désactivé</string>
+    <string name="shortcut_toast_dns_auto">DNS privé défini sur Auto</string>
+    <string name="shortcut_toast_dns_hostname">DNS privé défini sur %1$s</string>
+    <string name="shortcut_toast_usb_on">Débogage USB activé</string>
+    <string name="shortcut_toast_usb_off">Débogage USB désactivé</string>
+    <string name="shortcut_toast_permission_missing">Permission manquante. Ouvrez l\'application pour l\'accorder.</string>
+    <string name="shortcut_toast_action_disabled">Action de raccourci désactivée. Activez-la d\'abord dans l\'application.</string>
+    <string name="shortcut_toast_action_unavailable">L\'action de raccourci n\'est plus disponible. Vérifiez la configuration de l\'application.</string>
+    <string name="shortcut_toast_action_failed">Impossible d’exécuter l’action du raccourci.</string>
+
+    <!--  Shortcut Settings  -->
+    <string name="shortcut_settings_title">Actions de raccourci</string>
+    <string name="shortcut_settings_description">Choisissez les actions à utiliser comme raccourcis Android. Vous pouvez les lancer depuis un lanceur, Samsung Routines ou Tasker, ou les épingler à l’écran d’accueil.\n\nAndroid autorise jusqu’à %1$d raccourcis dynamiques de cette application dans le lanceur à la fois. Vous pouvez donc activer au maximum %1$d actions dans la liste des raccourcis.\n\nAppuyez sur l’étoile pour ajouter jusqu’à %2$d actions actives aux favoris. Les favoris ont la priorité la plus élevée et ont donc plus de chances d’apparaître en premier dans le menu de raccourcis du lanceur. Les actions désactivées ne peuvent pas être ajoutées aux favoris.\n\nLes actions désactivées sont bloquées par défaut. Activez « Autoriser les raccourcis épinglés désactivés » dans la liste des raccourcis pour que les raccourcis déjà épinglés continuent de fonctionner après leur désactivation dans cette liste.</string>
+    <string name="shortcut_settings_limit">Raccourcis actifs : %1$d / %2$d</string>
+    <string name="shortcut_settings_limit_reached_title">Limite de raccourcis atteinte</string>
+    <string name="shortcut_settings_limit_reached">Limite de raccourcis atteinte. Désactivez d\'abord une autre action.</string>
+    <string name="shortcut_settings_favorite_limit_reached_title">Limite de favoris atteinte</string>
+    <string name="shortcut_settings_favorite_limit_reached">Vous pouvez marquer jusqu\'à 4 favoris.</string>
+    <string name="shortcut_settings_allow_pinned_when_disabled">Autoriser les raccourcis épinglés désactivés</string>
+    <string name="shortcut_settings_allow_pinned_when_disabled_desc">Permet aux raccourcis déjà épinglés ou lancés depuis d’autres applications de fonctionner même après leur désactivation ici.</string>
+    <string name="shortcut_settings_allow_pinned_info_desc">Afficher les détails sur les raccourcis épinglés désactivés</string>
+    <string name="shortcut_settings_allow_pinned_warning_title">Autoriser les raccourcis désactivés ?</string>
+    <string name="shortcut_settings_allow_pinned_warning_message">Les actions désactivées sont normalement bloquées. Avec cette option, d’autres applications et les raccourcis déjà épinglés peuvent encore les exécuter.\n\nVous pouvez ainsi utiliser plus d’actions qu’Android n’autorise de raccourcis actifs à la fois.</string>
+    <string name="shortcut_settings_allow_pinned_warning_confirm">Activer quand même</string>
+    <string name="shortcut_settings_mark_favorite_desc">Marquer %1$s comme favori</string>
+    <string name="shortcut_settings_remove_favorite_desc">Retirer %1$s des favoris</string>
+    <!-- Règles DNS par réseau Wi-Fi -->
+    <string name="setting_wifi_network_rules_title">Règles des réseaux Wi-Fi</string>
+    <string name="wifi_rules_enabled">Utiliser des règles par réseau</string>
+    <string name="wifi_ssid_permission_title">Localisation précise requise</string>
+    <string name="wifi_ssid_permission_description">Android considère les noms Wi-Fi (SSID), les identifiants de points d’accès (BSSID) et les résultats Wi-Fi à proximité comme des informations liées à la localisation. L’autorisation de localisation précise est nécessaire pour les lire. Cette fonction ne lit aucune coordonnée.</string>
+    <string name="wifi_ssid_permission_docs_link">Documentation Android sur les autorisations SSID</string>
+    <string name="wifi_ssid_permission_grant">Autoriser l’accès</string>
+    <string name="wifi_location_services_title">Activer les services de localisation</string>
+    <string name="wifi_location_services_description">L’autorisation est accordée, mais Android ne révèle le SSID/BSSID connecté et les derniers résultats Wi-Fi que si les services de localisation sont activés.</string>
+    <string name="wifi_location_services_open">Ouvrir les paramètres de localisation</string>
+    <string name="wifi_ssid_manual_entry_notice">Vous pouvez saisir une règle manuellement, mais la correspondance automatique nécessite toujours cet accès. Le DNS privé reste inchangé tant que le réseau actuel est inconnu.</string>
+    <string name="wifi_ssid_permission_denied">L’autorisation de localisation précise est nécessaire pour identifier les réseaux Wi-Fi. Le DNS privé reste inchangé tant que l’accès n’est pas accordé.</string>
+    <string name="wifi_location_services_disabled">Activez les services de localisation Android pour identifier le réseau Wi-Fi connecté. Le DNS privé reste inchangé tant que l’identité du réseau est indisponible.</string>
+    <string name="wifi_rules_require_background_detection">Les règles Wi-Fi nécessitent la détection en arrière-plan. Désactivez-les avant de limiter la détection aux moments où le bouton des réglages rapides est visible.</string>
+    <string name="wifi_rules_enabled_background_detection">La détection en arrière-plan est activée, car les règles Wi-Fi en ont besoin.</string>
+    <string name="wifi_ssid_label">Nom du réseau (SSID)</string>
+    <string name="wifi_network_current_title">Actuellement connecté</string>
+    <string name="wifi_network_nearby_title">Réseaux à proximité</string>
+    <string name="wifi_network_history_title">Réseaux vus récemment</string>
+    <string name="wifi_network_scanning">Chargement des derniers résultats de recherche Wi-Fi fournis par Android…</string>
+    <string name="wifi_network_none_found">Aucun résultat Wi-Fi récent n’est disponible. L’application ne lance pas de nouvelle analyse ; Android peut fournir des résultats en cache.</string>
+    <string name="wifi_network_refresh">Recharger les résultats</string>
+    <string name="wifi_hidden_network">Réseau masqué</string>
+    <string name="wifi_bssid_label">Adresse MAC du point d’accès (BSSID, facultatif)</string>
+    <string name="wifi_bssid_hint">Laissez vide pour faire correspondre tous les points d’accès portant ce SSID.</string>
+    <string name="wifi_rule_action_label">Action pour ce réseau</string>
+    <string name="wifi_rule_action_default">Utiliser le réglage DNS Wi-Fi par défaut</string>
+    <string name="wifi_rule_invalid_or_duplicate">Saisissez un SSID ou BSSID valide et vérifiez que la même règle n’existe pas déjà.</string>
+    <string name="wifi_rule_delete_title">Supprimer la règle réseau ?</string>
+    <string name="wifi_rule_delete_message">Supprimer la règle pour « %1$s » ?</string>
+    <string name="wifi_permission_open_settings">Ouvrir les paramètres de l’application</string>
+    <string name="wifi_permission_blocked_description">Android n’affiche plus la demande d’autorisation de localisation. Ouvrez les paramètres de l’application, puis Autorisations → Position, et autorisez la position précise.</string>
+    <string name="wifi_boot_title">Reprendre automatiquement après un redémarrage</string>
+    <string name="wifi_boot_description">Pour appliquer les règles Wi-Fi après le redémarrage et le déverrouillage du téléphone, ouvrez les paramètres de l’application → Autorisations → Position et choisissez « Toujours autoriser », avec la position précise activée. Cela permet d’identifier les réseaux Wi-Fi en arrière-plan ; aucune coordonnée n’est lue. C’est facultatif : sinon, ouvrez l’application après chaque redémarrage.</string>
+    <string name="wifi_boot_ready">Les règles Wi-Fi reprennent automatiquement après le redémarrage et le déverrouillage du téléphone.</string>
+    <string name="wifi_rule_use_detected_bssid">Utiliser le BSSID détecté : %1$s</string>
+</resources>

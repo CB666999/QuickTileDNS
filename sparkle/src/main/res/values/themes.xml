@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="sparkle_Theme.SkysparkleDNS" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#FF0A0A0B</item>
+    </style>
+</resources>

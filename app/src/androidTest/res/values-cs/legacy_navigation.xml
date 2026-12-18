@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_menu_desc">Otevřít nabídku aplikace</string>
+    <string name="shortcut_settings_open_desc">Otevřít nastavení zkratek</string>
+</resources>

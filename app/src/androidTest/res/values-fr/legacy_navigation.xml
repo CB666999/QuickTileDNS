@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_menu_desc">Ouvrir le menu de l\'application</string>
+    <string name="shortcut_settings_open_desc">Ouvrir les paramètres de raccourcis</string>
+</resources>

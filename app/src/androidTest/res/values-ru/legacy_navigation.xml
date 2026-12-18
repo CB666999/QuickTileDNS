@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_menu_desc">Открыть меню приложения</string>
+    <string name="shortcut_settings_open_desc">Открыть настройки ярлыков</string>
+</resources>

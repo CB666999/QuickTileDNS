@@ -1,0 +1,66 @@
+"""Offline regression checks for security invariants of the shipping source tree."""
+from pathlib import Path
+import re
+import xml.etree.ElementTree as ET
+
+app = Path('app/src/main')
+sparkle = Path('sparkle/src/main')
+dns = sparkle / 'java/cc/skysparkle/sparkledns'
+platform = app / 'java/com/rbn/qtsettings/platform'
+android = '{http://schemas.android.com/apk/res/android}'
+errors = []
+
+def check(condition, message):
+    if not condition:
+        errors.append(message)
+
+for root in (app, sparkle):
+    manifest = ET.parse(root / 'AndroidManifest.xml').find('application')
+    if root == app:
+        check(manifest.get(android+'usesCleartextTraffic') == 'false', 'Cleartext opt-out missing')
+    for item in manifest:
+        name = item.get(android+'name', '')
+        if item.get(android+'exported') == 'true' and name != '.MainActivity':
+            check(item.get(android+'permission') in ('android.permission.INTERACT_ACROSS_USERS_FULL',
+                'android.permission.BIND_QUICK_SETTINGS_TILE'), 'Check exported component ' + name)
+        if name.endswith(('UpdateJob', 'DohVpnService', 'FileProvider')):
+            check(item.get(android+'exported') == 'false', 'Private component exposed ' + name)
+    for path in (root/'java').rglob('*.kt'):
+        code = path.read_text()
+        for pattern in (r'github_pat_[A-Za-z0-9_]{20}', r'ghp_[A-Za-z0-9]{30}', r'BEGIN .*PRIVATE KEY',
+                        r'\.hostnameVerifier\s*[{(]', r'\.setDefaultSSLSocketFactory\('):
+            check(not re.search(pattern, code), 'Review credential or TLS policy in ' + str(path))
+
+check(ET.parse(app/'AndroidManifest.xml').find('application').get(android+'allowBackup') == 'false',
+      'Android backup re-enabled')
+for name in ('backup_rules', 'data_extraction_rules'):
+    root = ET.parse(app / ('res/xml/'+name+'.xml')).getroot()
+    targets = [root] if name == 'backup_rules' else [root.find('cloud-backup'), root.find('device-transfer')]
+    for target in targets:
+        excluded = {item.get('domain') for item in target.findall('exclude') if item.get('path') == '.'}
+        check({'sharedpref', 'file', 'database', 'root', 'external', 'device_sharedpref',
+               'device_file', 'device_database', 'device_root'} <= excluded and not target.findall('include'),
+              'Unexpected backup scope ' + name)
+for path in Path('.github/workflows').glob('*.yml'):
+    for action in re.findall(r'uses:\s+([^\s]+)', path.read_text()):
+        check(bool(re.fullmatch(r'[^@]+@[0-9a-f]{40}', action)), 'Unpinned action in ' + str(path))
+paths = list(ET.parse(app/'res/xml/update_paths.xml').getroot())
+check(len(paths) == 1 and paths[0].tag == 'cache-path' and paths[0].get('path') == 'verified-update/',
+      'Installer can read outside verified-update')
+
+for path, terms in {
+    dns/'DohClient.kt': ['.dns(BootstrapDns(', '.socketFactory(ProtectedSocketFactory(', '.followRedirects(false)'],
+    dns/'Ddns.kt': ['ListDns(context)', '.followRedirects(false)', '.followSslRedirects(false)', '.proxy(Proxy.NO_PROXY)', 'url.isHttps', 'https://www.duckdns.org/update'],
+    dns/'ReleaseSource.kt': ['.dns(ListDns(', '.followRedirects(false)', 'https://api.github.com/repos/$repository/contents/'],
+    dns/'Blocklist.kt': ['.dns(ListDns(', '.followSslRedirects(false)', '!address.isHttps'],
+    platform/'update/AppUpdates.kt': ['verifiedPayload(text, key)', 'latest.verify(part, identity(installed), identity(apk))'],
+    platform/'update/UpdatePolicy.kt': ['candidate.signer == installed.signer', 'code > installed.code', '== digest'],
+    platform/'backup/BackupCipher.kt': ['AES/GCM/NoPadding', 'PBKDF2WithHmacSHA256']
+}.items():
+    source = path.read_text()
+    for term in terms:
+        check(term in source, 'Review required control in ' + str(path) + ' (' + term + ')')
+    check('Dns.SYSTEM' not in source and 'InetAddress.getByName(' not in source, 'System fallback in ' + str(path))
+if errors:
+    raise SystemExit('\n'.join(errors))
+print('Checked manifest, backup boundaries, update trust, TLS, DNS and credential rules')

@@ -1,1 +1,32 @@
 # QuickTileDNS
+
+Experimental Android app combining the QuickTile Private DNS tile with local DNS filtering and the SparkleDNS VPN service. Android 10 or later.
+
+This is a clean source snapshot of the experimental IPv4 full-tunnel implementation based on 2.5.8. It does not contain the previous repository's history, APKs, signing keys or private update channel. The existing Android application ID is retained for compatibility; installing a test APK over an existing app still requires a matching signing certificate.
+
+## Functions
+
+- Private DNS quick settings tile and existing QuickTile settings.
+- NextDNS (enter your own profile hostname), Quad9 and other supported resolvers.
+- Local filter lists and allowlist, without a separate filtering server.
+- Experimental IPv4 full tunnel with local UDP/TCP DNS interception and protected forwarding; IPv6 is blocked while the VPN is active.
+- Known external encrypted DNS endpoints and DNS-over-TLS are blocked while active. Arbitrary app-owned DoH over ordinary HTTPS cannot be completely distinguished.
+- No kill switch. The VPN releases its routes on manual stop or permanent failure and attempts to restore the prior native DNS selection. Android/user settings may independently affect connectivity.
+- DDNS is optional; no domain or token is preconfigured.
+- The private updater is inactive by default. A distributor can opt in with `-PupdateRepository=owner/repository`; use only a trusted build/release channel. Tokens are bound to that repository and stored using Android Keystore.
+
+## Build and verification
+
+Use JDK 25 and the Android SDK requested in `app/build.gradle.kts`. Run:
+
+```sh
+python3 scripts/check_security.py
+python3 -m unittest discover -s scripts -p 'test_weekly.py'
+./gradlew :sparkle:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
+```
+
+Debug APKs are for testing, not production releases. The full-tunnel transport is experimental; emulator tests and actual Samsung/Android network-change, DNS, IPv6 and recovery tests are required before claiming leak protection or release readiness.
+
+## Upstream and licensing
+
+This modified project incorporates [Quick-Tile Settings](https://github.com/RBN-Apps/Quick-Tile-Settings) and [SparkleDNS](https://github.com/kalarina-bit/Sparkledns). It is not an official release of either upstream. See the included GPL-3.0 license, `sparkle/LICENSE`, and upstream attribution. Original third-party copyright and license notices are preserved.

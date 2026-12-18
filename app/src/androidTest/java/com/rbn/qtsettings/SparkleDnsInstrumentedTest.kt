@@ -1,0 +1,319 @@
+package com.rbn.qtsettings
+
+import android.net.ConnectivityManager
+import android.net.DnsResolver
+import android.net.NetworkCapabilities
+import android.net.VpnService
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import android.provider.Settings
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import cc.skysparkle.sparkledns.Blocklist
+import cc.skysparkle.sparkledns.DnsMessage
+import cc.skysparkle.sparkledns.DohVpnService
+import cc.skysparkle.sparkledns.QueryLog
+import cc.skysparkle.sparkledns.QueryStatus
+import com.rbn.qtsettings.feature.dns.domain.DnsTarget
+import com.rbn.qtsettings.platform.shortcuts.SystemQuickActions
+import com.rbn.qtsettings.platform.shortcuts.SystemQuickActionResult
+import com.rbn.qtsettings.platform.dns.AndroidDnsSystemGateway
+import com.rbn.qtsettings.platform.dns.SparkleBridge
+import com.rbn.qtsettings.platform.dns.RecoveryLease
+import com.rbn.qtsettings.utils.Constants.PRIVATE_DNS_MODE
+import com.rbn.qtsettings.utils.Constants.PRIVATE_DNS_SPECIFIER
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
+import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class SparkleDnsInstrumentedTest {
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val app = instrumentation.targetContext
+    private fun shell(command: String) {
+        ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand(command))
+            .bufferedReader().use { it.readText() }
+    }
+
+    private fun awaitState(message: String, condition: () -> Boolean) {
+        val deadline = SystemClock.elapsedRealtime() + 15000
+        while (!condition()) {
+            assertTrue(message, SystemClock.elapsedRealtime() < deadline)
+            SystemClock.sleep(100)
+        }
+    }
+
+    @Test fun emulatorFullRoutingLocalDnsAndRestore() {
+        // Only change app-ops on the disposable AOSP emulator.
+        assumeTrue(Build.HARDWARE in setOf("ranchu", "goldfish"))
+        val cm = requireNotNull(app.getSystemService(ConnectivityManager::class.java))
+        val resolver = app.contentResolver
+        val oldMode = Settings.Global.getString(resolver, PRIVATE_DNS_MODE)
+        val oldHost = Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER)
+        val gateway = AndroidDnsSystemGateway(app)
+        val oldStrict = SparkleBridge.keepStrict(app)
+        val target = DnsTarget.Hostname("abc123.dns.nextdns.io")
+        val domain = "local-block.example.org"
+        val dns = InetAddress.getByName("10.111.222.2")
+        shell("pm grant ${app.packageName} android.permission.WRITE_SECURE_SETTINGS")
+        try {
+            shell("appops set ${app.packageName} ACTIVATE_VPN allow")
+            assertNull(VpnService.prepare(app))
+            // This scenario specifically tests borrowing Android DNS and the recovery lease.
+            assertTrue(SparkleBridge.setKeepStrict(app, false))
+            Blocklist.ensureLoaded(app)
+            assertTrue(Blocklist.addCustom(app, domain))
+            SparkleBridge.setEnabled(app, true)
+            assertEquals(SystemQuickActionResult.SUCCESS, SystemQuickActions.setActiveDns(app, target.value))
+            awaitState("VPN failed to become the DNS network") {
+                DohVpnService.active.value != null &&
+                    cm.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            }
+            assertEquals(target, gateway.read())
+            assertTrue("Fresh resolver probe", DohVpnService.checkSystemRoute())
+            assertTrue("Second probe must not reuse a cached response", DohVpnService.checkSystemRoute())
+            assertEquals("off", Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
+            val vpnNetwork = requireNotNull(cm.activeNetwork)
+            val links = requireNotNull(cm.getLinkProperties(vpnNetwork))
+            assertEquals(listOf(dns), links.dnsServers)
+            assertTrue(links.routes.any { it.destination.address == dns && it.destination.prefixLength == 32 })
+            assertTrue(links.routes.any { it.isDefaultRoute && it.destination.address is Inet4Address })
+            assertFalse(links.linkAddresses.any { it.address is Inet6Address })
+            assertFalse(links.routes.any { it.isDefaultRoute && it.destination.address is Inet6Address &&
+                it.type == android.net.RouteInfo.RTN_UNICAST })
+            // UDP connect checks source selection without sending a datagram off the emulator.
+            DatagramSocket().use {
+                it.connect(InetAddress.getByName("192.0.2.1"), 443)
+                assertFalse(it.localAddress.isAnyLocalAddress)
+                assertEquals("10.111.222.1", it.localAddress.hostAddress)
+            }
+            QueryLog.enableRecording(true)
+            val query = DnsMessage.buildQuery(domain)
+            DatagramSocket().use {
+                it.connect(dns, 53)
+                assertEquals("10.111.222.1", it.localAddress.hostAddress)
+                it.soTimeout = 5000
+                it.send(DatagramPacket(query, query.size, dns, 53))
+                val reply = DatagramPacket(ByteArray(512), 512)
+                it.receive(reply)
+                assertEquals(dns, reply.address)
+                assertEquals(DnsMessage.RCODE_NXDOMAIN, DnsMessage.rcode(reply.data))
+                assertEquals(domain, DnsMessage.question(reply.data)?.name)
+            }
+            // An arbitrary external resolver address must be intercepted, not contacted.
+            val external = InetAddress.getByAddress(byteArrayOf(8, 8, 8, 8))
+            DatagramSocket().use {
+                it.soTimeout = 5000
+                it.connect(external, 53)
+                it.send(DatagramPacket(query, query.size, external, 53))
+                val reply = DatagramPacket(ByteArray(512), 512)
+                it.receive(reply)
+                assertEquals(external, reply.address)
+                assertEquals(DnsMessage.RCODE_NXDOMAIN, DnsMessage.rcode(reply.data))
+            }
+            java.net.Socket().use { socket ->
+                socket.soTimeout = 8000
+                socket.connect(java.net.InetSocketAddress(external, 53), 5000)
+                val frame = java.io.DataOutputStream(socket.getOutputStream())
+                frame.writeShort(query.size)
+                frame.write(query)
+                frame.flush()
+                val input = java.io.DataInputStream(socket.getInputStream())
+                val answer = ByteArray(input.readUnsignedShort())
+                input.readFully(answer)
+                assertEquals(DnsMessage.RCODE_NXDOMAIN, DnsMessage.rcode(answer))
+                assertEquals(domain, DnsMessage.question(answer)?.name)
+            }
+            for (port in listOf(853, 443)) {
+                val connected = runCatching {
+                    java.net.Socket().use { it.connect(java.net.InetSocketAddress(external, port), 2000) }
+                }.isSuccess
+                assertFalse("External encrypted DNS destination unexpectedly connected", connected)
+            }
+            awaitState("Local block missing from history") {
+                QueryLog.snapshot().any { it.domain == domain && it.status == QueryStatus.BLOCKED }
+            }
+            val weekly = InstrumentationRegistry.getArguments().getString("weekly") == "true"
+            if (weekly) weeklyProbe(dns, domain)
+            SparkleBridge.setEnabled(app, false)
+            assertTrue(SparkleBridge.stop(app))
+            awaitState("VPN still active") { DohVpnService.active.value == null }
+            awaitState("Android retained the VPN DNS route after stop") {
+                cm.getLinkProperties(vpnNetwork)?.dnsServers?.contains(dns) != true
+            }
+            awaitState("Normal network did not return after explicit stop") {
+                val network = cm.activeNetwork ?: return@awaitState false
+                val caps = cm.getNetworkCapabilities(network) ?: return@awaitState false
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                    cm.getLinkProperties(network)?.routes?.any {
+                        it.isDefaultRoute && it.destination.address is Inet4Address
+                    } == true && !DohVpnService.startingOrActive
+            }
+            assertEquals("hostname", Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
+            assertEquals(target.value, Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER))
+            if (weekly) verifyRestoredDns(cm, target.value, "stop", "my.nextdns.io")
+            // Simulate the client disappearing without its stop callback. The other
+            // process must restore strict mode on unbind, without the periodic job.
+            val token = java.util.UUID.randomUUID().toString()
+            RecoveryLease.bind(app, token)
+            awaitState("Recovery service did not bind") { RecoveryLease.arm(app, token, target.value) }
+            assertTrue(Settings.Global.putString(resolver, PRIVATE_DNS_MODE, "off"))
+            assertFalse(RecoveryLease.recover(app, "stale"))
+            assertEquals("off", Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
+            if (weekly) awaitState("Private DNS never disengaged before simulated client loss") {
+                cm.getLinkProperties(cm.activeNetwork)?.isPrivateDnsActive == false
+            }
+            RecoveryLease.release(app, keepLease = true)
+            awaitState("Lost VPN client did not restore strict DNS") {
+                Settings.Global.getString(resolver, PRIVATE_DNS_MODE) == "hostname"
+            }
+            assertEquals(target.value, Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER))
+            if (weekly) verifyRestoredDns(cm, target.value, "client-loss", "test.nextdns.io")
+        } finally {
+            SparkleBridge.setEnabled(app, false)
+            SparkleBridge.stop(app)
+            RecoveryLease.release(app)
+            SparkleBridge.setKeepStrict(app, oldStrict)
+            QueryLog.enableRecording(false)
+            Blocklist.removeCustom(app, domain)
+            Settings.Global.putString(resolver, PRIVATE_DNS_SPECIFIER, oldHost)
+            Settings.Global.putString(resolver, PRIVATE_DNS_MODE, oldMode)
+            shell("appops set ${app.packageName} ACTIVATE_VPN default")
+        }
+    }
+
+    // The Settings write returns before Android finishes revalidating strict Private DNS.
+    // Require a fresh answer before the next test phase changes the network again.
+    private fun verifyRestoredDns(cm: ConnectivityManager, host: String, phase: String, name: String) {
+        val start = SystemClock.elapsedRealtime()
+        awaitState("Strict DNS route missing after $phase") {
+            val active = cm.activeNetwork ?: return@awaitState false
+            val links = cm.getLinkProperties(active) ?: return@awaitState false
+            cm.getNetworkCapabilities(active)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == false &&
+                links.isPrivateDnsActive && links.privateDnsServerName == host
+        }
+        val network = requireNotNull(cm.activeNetwork)
+        val result = CompletableFuture<Boolean>()
+        DnsResolver.getInstance().query(
+            network, name, DnsResolver.TYPE_A,
+            DnsResolver.FLAG_NO_CACHE_LOOKUP or DnsResolver.FLAG_NO_CACHE_STORE,
+            Executor { it.run() }, null, object : DnsResolver.Callback<List<InetAddress>> {
+                override fun onAnswer(answer: List<InetAddress>, rcode: Int) {
+                    result.complete(rcode == 0 && answer.any {
+                        it is Inet4Address && !it.isAnyLocalAddress && !it.isLoopbackAddress
+                    })
+                }
+                override fun onError(error: DnsResolver.DnsException) {
+                    result.completeExceptionally(error)
+                }
+            }
+        )
+        assertTrue("No fresh IPv4 answer after $phase", result.get(20, TimeUnit.SECONDS))
+        assertEquals(network, cm.activeNetwork)
+        assertEquals(host, cm.getLinkProperties(network)?.privateDnsServerName)
+        android.util.Log.i("QtWeekly", "strictDns=$phase uncachedA=ok elapsedMs=${SystemClock.elapsedRealtime() - start}")
+    }
+
+    private fun weeklyProbe(dns: InetAddress, domain: String) {
+        // Real emulator-to-host traffic proves that IPv4 works and the capture is live.
+        java.net.Socket().use { socket ->
+            socket.soTimeout = 5000
+            socket.connect(java.net.InetSocketAddress("10.0.2.2", 18987), 5000)
+            socket.getOutputStream().write("qt-control-start".toByteArray())
+            assertEquals(42, socket.getInputStream().read())
+        }
+        val ipv6 = InetAddress.getByName("2001:db8::17")
+        val sent = try {
+            DatagramSocket().use {
+                val marker = "qt-ipv6-egress".toByteArray()
+                it.send(DatagramPacket(marker, marker.size, ipv6, 18987))
+            }
+            true
+        } catch (_: java.io.IOException) { false }
+        assertFalse("Unexpected IPv6 send on full VPN", sent)
+        QueryLog.clear()
+        val label = "qt-local-" + java.util.UUID.randomUUID()
+        try {
+            InetAddress.getAllByName("$label.$domain")
+            fail("Blocked system lookup unexpectedly resolved")
+        } catch (_: java.net.UnknownHostException) { }
+        awaitState("System resolver did not reach local filter") { QueryLog.snapshot().any { it.domain == "$label.$domain" && it.status == QueryStatus.BLOCKED } }
+        // Exercise the non-blocked path too. DoH failure must not trigger cleartext resolution.
+        val upstream = "qt-upstream-${java.util.UUID.randomUUID()}.example.org"
+        try {
+            InetAddress.getAllByName(upstream)
+        } catch (_: java.net.UnknownHostException) { }
+        awaitState("No upstream attempt recorded") { QueryLog.snapshot().any { it.domain == upstream && it.status == QueryStatus.OK } }
+        val provider = requireNotNull(DohVpnService.active.value)
+        val client = cc.skysparkle.sparkledns.DohClient(app, provider)
+        try {
+            val answer = client.query(DnsMessage.buildQuery("my.nextdns.io"))
+            assertEquals("NextDNS returned a DNS error", 0, DnsMessage.rcode(answer))
+            assertTrue("No IPv4 answer from NextDNS", answer[6].toInt() != 0 || answer[7].toInt() != 0)
+        } finally { client.shutdown() }
+        shell("dumpsys connectivity > /data/local/tmp/qt-resolver.txt")
+        cc.skysparkle.sparkledns.QueryLog.enableRecording(true)
+        val system = runCatching { InetAddress.getAllByName("my.nextdns.io").any { it is Inet4Address } }
+        shell("dumpsys connectivity >> /data/local/tmp/qt-resolver.txt")
+        val events = cc.skysparkle.sparkledns.QueryLog.snapshot().filter { it.domain == "my.nextdns.io" }
+            .map { "${it.type}=${it.status} (${it.latencyMs}ms)" }
+        cc.skysparkle.sparkledns.QueryLog.enableRecording(false)
+        val wire = DatagramSocket().use { socket ->
+            socket.soTimeout = 15000
+            socket.connect(dns, 53)
+            val payload = DnsMessage.buildQuery("my.nextdns.io")
+            socket.send(DatagramPacket(payload, payload.size, dns, 53))
+            val reply = DatagramPacket(ByteArray(4096), 4096)
+            socket.receive(reply)
+            "rcode=${DnsMessage.rcode(reply.data)} answers=${reply.data[7]} bytes=${reply.length}"
+        }
+        android.util.Log.i("QtWeekly", "Resolver=$system events=$events UDP=$wire status=${DohVpnService.status.value}")
+        val list = cc.skysparkle.sparkledns.FilterFiles.presets.getValue("HaGeZi DynDNS")
+        try {
+            assertEquals(1, Blocklist.addLists(app, listOf(list)))
+            assertTrue(Blocklist.download(app, list))
+            val deadline = SystemClock.elapsedRealtime() + 90000
+            while (Blocklist.busy.value != null && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(100)
+            assertTrue(Blocklist.error.value.orEmpty(), Blocklist.lists.value.any { it.url == list && it.refreshable })
+        } finally { Blocklist.removeList(app, list) }
+        assertTrue("Android resolver: ${system.exceptionOrNull()} events=$events UDP=$wire status=${DohVpnService.status.value}",
+            system.getOrDefault(false))
+        val start = SystemClock.elapsedRealtime()
+        val cpu = android.os.Process.getElapsedCpuTime()
+        val base = android.os.Debug.getPss()
+        var peak = base
+        DatagramSocket().use { socket ->
+            socket.soTimeout = 5000
+            socket.connect(dns, 53)
+            repeat(200) { n ->
+                val query = DnsMessage.buildQuery("qt-load-$n.$domain", if (n % 2 == 0) 1 else 28)
+                socket.send(DatagramPacket(query, query.size, dns, 53))
+                val reply = DatagramPacket(ByteArray(512), 512)
+                socket.receive(reply)
+                assertEquals(DnsMessage.RCODE_NXDOMAIN, DnsMessage.rcode(reply.data))
+                if (n % 20 == 19) peak = maxOf(peak, android.os.Debug.getPss())
+            }
+        }
+        val used = android.os.Process.getElapsedCpuTime() - cpu
+        val elapsed = SystemClock.elapsedRealtime() - start
+        android.util.Log.i("QtWeekly", "queries=200 cpuMs=$used elapsedMs=$elapsed baseKiB=$base peakKiB=$peak")
+        assertTrue("PSS unavailable or exceeded memory guard", base > 0 && peak < 384 * 1024 && peak - base < 96 * 1024)
+        assertTrue("CPU budget exceeded", used < 10000)
+        java.net.Socket().use { socket ->
+            socket.soTimeout = 5000
+            socket.connect(java.net.InetSocketAddress("10.0.2.2", 18987), 5000)
+            socket.getOutputStream().write("qt-control-end".toByteArray())
+            assertEquals(42, socket.getInputStream().read())
+        }
+    }
+}

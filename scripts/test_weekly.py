@@ -1,0 +1,54 @@
+import unittest
+from audit_dependencies import scan, inventory
+
+
+class DependencyTests(unittest.TestCase):
+    def test_scopes_and_transitive_modules(self):
+        graph = {":/buildscript": {"modules": ["g:plugin:1"]}}
+        for project in (":app", ":sparkle"):
+            for variant in ("debug", "release", "debugUnitTest", "debugAndroidTest"):
+                for kind in ("Compile", "Runtime"):
+                    graph[project + "/" + variant + kind + "Classpath"] = {"modules": ["g:lib:1"]}
+        raw = {"graph": graph, "unresolved": []}
+        self.assertEqual(len(inventory(raw)["g:lib:1"]), 16)
+        raw["unresolved"].append("missing")
+        with self.assertRaises(ValueError):
+            inventory(raw)
+        raw["unresolved"].clear()
+        del graph[":sparkle/debugRuntimeClasspath"]
+        with self.assertRaises(ValueError):
+            inventory(raw)
+
+    def test_empty_response_is_not_clean(self):
+        with self.assertRaises(ValueError):
+            scan(["g:lib:1"], lambda *_: {"results": []})
+
+    def test_cve_mapping(self):
+        def api(path, data=None):
+            if path == "querybatch":
+                self.assertEqual(data["queries"][0]["package"]["name"], "g:lib")
+                return {"results": [{"vulns": [{"id": "GHSA-test"}]}]}
+            return {"id": "GHSA-test", "aliases": ["CVE-test"], "affected": []}
+        self.assertEqual(scan(["g:lib:1"], api)["GHSA-test"]["affected"], ["g:lib:1"])
+
+
+class ProbeTests(unittest.TestCase):
+    def test_strict_dns_must_answer_after_both_recovery_paths(self):
+        from check_probe import restored_dns
+        stop = "strictDns=stop uncachedA=ok elapsedMs=102"
+        lost = "strictDns=client-loss uncachedA=ok elapsedMs=120"
+        self.assertEqual(len(restored_dns(stop + "\n" + lost)), 2)
+        for metrics in ("", stop, lost, stop + "\n" + stop, stop + "\n" + lost.replace("ok", "failed")):
+            with self.assertRaises(ValueError):
+                restored_dns(metrics)
+
+    def test_capture_requires_both_controls_and_rejects_leaks(self):
+        from check_probe import check_capture
+        start, end = b"qt-control-start", b"qt-control-end"
+        check_capture(start + end)
+        for payload in (b"", end, start, end + start, start + b"QT-UPSTREAM-test" + end,
+                        start + b"qt-ipv6-egress" + end, start + b"qt-local-x" + end,
+                        start + end + b"\x02my\x07nextdns\x02io\x00",
+                        start + end + b"\x04TEST\x07nextdns\x02io\x00"):
+            with self.assertRaises(ValueError):
+                check_capture(payload)

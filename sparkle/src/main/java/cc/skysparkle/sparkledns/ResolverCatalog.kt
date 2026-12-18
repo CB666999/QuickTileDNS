@@ -1,0 +1,57 @@
+package cc.skysparkle.sparkledns
+
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+
+/** Map Android's strict DoT name to the encrypted transport used inside the VPN. */
+object ResolverCatalog {
+    private val next = Regex("""(?:[a-z0-9_-]{1,63}\.)?([a-f0-9]{6})\.dns\.nextdns\.io""")
+    private val label = Regex("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+    fun key(host: String) = host.trim().lowercase().removeSuffix(".")
+    fun profile(host: String) = next.matchEntire(key(host))?.groupValues?.get(1)
+    fun valid(host: String): Boolean {
+        val name = key(host)
+        return profile(host) != null || (name.length <= 253 && '.' in name &&
+            name.split('.').all { label.matches(it) } && name.substringAfterLast('.').any { it in 'a'..'z' })
+    }
+
+    fun standard(host: String): DohProvider? {
+        val name = key(host)
+        profile(host)?.let {
+            return DohProvider("nextdns", "NextDNS", "https://dns.nextdns.io/$it", listOf("45.90.28.0", "45.90.30.0"))
+        }
+        fun server(title: String, domain: String, primary: String, secondary: String) =
+            DohProvider(name, title, "https://$domain/dns-query", listOf(primary, secondary))
+        return when (name) {
+            "dns.quad9.net" -> server("Quad9", name, "9.9.9.9", "149.112.112.112")
+            "one.one.one.one", "cloudflare-dns.com", "1dot1dot1dot1.cloudflare-dns.com" ->
+                server("Cloudflare", "cloudflare-dns.com", "1.1.1.1", "1.0.0.1")
+            "dns.adguard-dns.com", "dns.adguard.com" ->
+                server("AdGuard", "dns.adguard-dns.com", "94.140.14.14", "94.140.15.15")
+            "dns.google" -> server("Google", name, "8.8.8.8", "8.8.4.4")
+            else -> null
+        }
+    }
+
+    fun automatic(host: String): DohProvider? {
+        standard(host)?.let { return it }
+        if (!valid(host)) return null
+        val name = key(host)
+        return DohProvider("dot:$name", name, "tls://$name:853")
+    }
+
+    fun custom(host: String, endpoint: String, addresses: String): DohProvider? {
+        if (!valid(host) || standard(host) != null) return null
+        val url = endpoint.trim().toHttpUrlOrNull() ?: return null
+        if (!url.isHttps || !valid(url.host) || url.username.isNotEmpty() || url.password.isNotEmpty() ||
+            url.fragment != null || url.query != null || url.encodedPath == "/") return null
+        val ips = parseIps(addresses).distinct()
+        if (ips.size !in 1..8 || ips.any { ip ->
+            val parts = ip.split('.')
+            parts.size != 4 || parts.any { part ->
+                val octet = part.toIntOrNull()
+                octet == null || octet !in 0..255 || octet.toString() != part
+            } || parts.first().toInt() !in 1..223 || parts.first() == "127"
+        }) return null
+        return DohProvider(CustomServers.PREFIX + key(host), key(host), url.toString(), ips)
+    }
+}

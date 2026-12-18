@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p audit
+package=com.rbn.qtsettings.sparkledns
+adb install -r -t app/build/outputs/apk/debug/*.apk
+adb install -r -t app/build/outputs/apk/androidTest/debug/*.apk
+runner=$(adb shell pm list instrumentation | tr -d '\r' | awk -v t="(target=$package)" '$2==t {sub(/^instrumentation:/,"",$1);print $1}')
+test -n "$runner"
+# Netsim Wi-Fi bypasses the emulator's virtual modem capture. Use the emulated mobile link.
+adb shell cmd connectivity airplane-mode disable
+adb emu gsm voice home
+adb emu gsm data home
+adb shell svc data enable
+adb shell svc wifi disable
+# Android uses policy routing per UID. The adb shell's unmarked route can be
+# unreachable even when the app has a working mobile default network.
+for attempt in {1..30}; do
+  if adb shell ip -4 route show table all | grep -Eq '^default .*dev (rmnet|radio|eth)'; then break; fi
+  if [[ "$attempt" == 15 ]]; then
+    adb shell cmd connectivity airplane-mode enable
+    sleep 3
+    adb shell cmd connectivity airplane-mode disable
+    adb emu gsm voice home
+    adb emu gsm data home
+    adb shell svc data enable
+    adb shell svc wifi disable
+  fi
+  sleep 2
+done
+adb shell ip -4 route show table all | grep '^default' || true
+if ! adb shell ip -4 route show table all | grep -Eq "^default .*dev (rmnet|radio|eth)"; then
+  echo "No mobile route, trying emulator Wi-Fi. Both capture controls remain mandatory."
+  adb shell svc wifi enable
+  sleep 12
+fi
+adb shell dumpsys battery unplug
+adb shell dumpsys batterystats --reset
+adb logcat -c
+python3 -u - <<'PY' &
+import socket
+with socket.create_server(("127.0.0.1",18987)) as server:
+    for marker in (b"qt-control-start",b"qt-control-end"):
+        conn, _ = server.accept()
+        with conn:
+            conn.settimeout(10)
+            assert conn.recv(len(marker), socket.MSG_WAITALL) == marker
+            conn.sendall(bytes([42]))
+PY
+server=$!
+cleanup() {
+  kill "$server" 2>/dev/null || true
+  adb shell cat /data/local/tmp/qt-resolver.txt >audit/resolver.txt 2>/dev/null || true
+  adb logcat -d -s DnsResolver:I resolv:I SkysparkleDNS:I >audit/transport.txt
+  adb logcat -d -s QtWeekly:I >audit/metrics.txt
+  adb shell dumpsys meminfo "$package" >audit/meminfo.txt
+  adb shell dumpsys batterystats "$package" >audit/battery.txt
+  adb shell dumpsys battery reset
+}
+trap cleanup EXIT
+timeout 300 adb shell am instrument -w -e weekly true -e class com.rbn.qtsettings.SparkleDnsInstrumentedTest "$runner" | tee audit/device.txt
+grep -Fq 'OK (1 test)' audit/device.txt
+wait "$server"

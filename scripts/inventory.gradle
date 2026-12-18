@@ -1,0 +1,44 @@
+// Resolve selected versions (including transitive libraries), not just TOML declarations.
+import groovy.json.JsonOutput
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+import org.gradle.api.artifacts.result.UnresolvedDependencyResult
+
+gradle.projectsEvaluated {
+    def root = gradle.rootProject
+    root.tasks.register("securityInventory") {
+        doLast {
+            def graph = new TreeMap()
+            def gaps = []
+            root.allprojects.each { p ->
+                def scopes = p.configurations.findAll { c ->
+                    c.canBeResolved && c.name ==~ /.*(Runtime|Compile)Classpath/
+                }.collectEntries { c -> [(c.name): c] }
+                scopes['buildscript'] = p.buildscript.configurations.getByName('classpath')
+                scopes.each { name, config ->
+                    def scope = p.path + '/' + name
+                    def result = config.incoming.resolutionResult
+                    def modules = new TreeSet()
+                    def edges = new TreeSet()
+                    result.allComponents.each { node ->
+                        if (node.id instanceof ModuleComponentIdentifier) {
+                            modules.add(node.id.group + ':' + node.id.module + ':' + node.id.version)
+                        }
+                    }
+                    result.allDependencies.each { dep ->
+                        if (dep instanceof UnresolvedDependencyResult) {
+                            gaps.add(scope + ' ' + dep.attempted.displayName)
+                        } else {
+                            edges.add(dep.from.id.displayName + ' -> ' + dep.selected.id.displayName)
+                        }
+                    }
+                    graph[scope] = [modules:modules, edges:edges]
+                }
+            }
+            def dir = new File(root.rootDir, 'audit')
+            dir.mkdirs()
+            new File(dir, 'graph.json').text = JsonOutput.toJson([graph:graph, unresolved:gaps.unique()])
+            println("Inventory: " + graph.keySet())
+            if (gaps) throw new GradleException("Incomplete graph: " + gaps.unique().take(12))
+        }
+    }
+}

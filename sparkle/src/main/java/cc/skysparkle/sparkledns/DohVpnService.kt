@@ -1,0 +1,843 @@
+package cc.skysparkle.sparkledns
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
+import android.net.VpnService
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructPollfd
+import android.util.Log
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.IOException
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
+
+private const val TUN_ADDRESS = "10.111.222.1"
+private const val DNS_ADDRESS = "10.111.222.2"
+private const val MTU = 4096
+private fun fullDnsRoute(links: android.net.LinkProperties?) =
+    links != null && links.dnsServers.singleOrNull()?.hostAddress == DNS_ADDRESS &&
+        links.routes.any { it.isDefaultRoute && it.destination.address is java.net.Inet4Address }
+private const val WORKERS = 16
+private const val TAG = "SkysparkleDNS"
+private const val CHANNEL_ID = "vpn_status"
+private const val NOTIFICATION_ID = 1
+// Separate channel with normal importance: losing protection must not go unnoticed
+private const val ALERT_CHANNEL_ID = "vpn_alerts"
+private const val ALERT_NOTIFICATION_ID = 2
+private const val MAX_BAD_PACKETS = 100
+private const val READER_JOIN_MS = 1000L
+private const val PRIVATE_DNS_SETTLE_MS = 1800L
+private const val ROUTE_CONFIRMATION_TIMEOUT_MS = 30_000L
+
+// Android's resolver retries after 5 s, so an older lookup no longer has anyone waiting for it
+private const val QUEUE_TIMEOUT_MS = 5000L
+// Overdue blocklists: first look shortly after connecting, then every few hours
+private const val FIRST_UPDATE_CHECK_MS = 60_000L
+private const val UPDATE_CHECK_MS = 3 * 60 * 60 * 1000L
+
+// Closing TLS connections writes to the network, so sessions release their DoH client here
+// rather than on the main thread, where the service stops them
+private val closer = Executors.newSingleThreadExecutor { r -> Thread(r, "doh-close").apply { isDaemon = true } }
+
+// Local IPv4 full tunnel. Ordinary TCP/UDP uses protected sockets; all port 53 stays local.
+class DohVpnService : VpnService() {
+
+    companion object {
+        @Volatile private var service: DohVpnService? = null
+        // Without our VPN, HTTPS update traffic uses normal IPv4 routing.
+        internal fun protectUpdate(socket: java.net.Socket): Boolean = service?.protect(socket) ?: true
+        var onStarting: (String) -> Unit = {}
+        var keepStrict: () -> Boolean = { false }
+        var strictStillSelected: () -> Boolean = { false }
+        private val _routeConflict = MutableStateFlow(false)
+        val routeConflict: StateFlow<Boolean> = _routeConflict
+        var onReady: (String) -> Boolean = { false }
+        var requestId: () -> String? = { null }
+        var beforeReconnect: (String?) -> Boolean = { false }
+        var onStopping: (String?) -> Boolean = { false }
+        val startingOrActive get() = service != null
+        const val ACTION_START = "cc.skysparkle.sparkledns.START"
+        const val ACTION_STOP = "cc.skysparkle.sparkledns.STOP"
+
+        // Provider the tunnel is actually using, null when disconnected
+        private val _active = MutableStateFlow<DohProvider?>(null)
+        val active: StateFlow<DohProvider?> = _active
+        private val _status = MutableStateFlow("VPN inaktiv")
+        val status: StateFlow<String> = _status
+
+        fun checkSystemRoute(): Boolean {
+            val vpn = service ?: return false
+            val reader = vpn.session ?: return false
+            val cm = vpn.getSystemService(android.net.ConnectivityManager::class.java) ?: return false
+            val network = cm.activeNetwork ?: return false
+            if (!fullDnsRoute(cm.getLinkProperties(network))) return false
+            return reader.checkResolver(network) && network == cm.activeNetwork && reader === vpn.session
+        }
+
+        /** Explicit confirmation in QuickTile. Keep the existing interface and DNS reader. */
+        fun switchToCompatibility(id: String, confirm: () -> Boolean): Boolean {
+            val vpn = service ?: return false
+            val next = vpn.session ?: return false
+            val provider = vpn.routeProvider ?: return false
+            if (Looper.myLooper() != Looper.getMainLooper() ||
+                vpn.sessionId != id || requestId() != id || !keepStrict() ||
+                !routeConflict.value || !strictStillSelected() || !confirm()) return false
+            vpn.clearMonitor()
+            _routeConflict.value = false
+            onStarting(id)
+            vpn.updateStatus("Kompatibilitätsmodus wird verbunden …")
+            vpn.beginRoute(next, provider, false)
+            return true
+        }
+
+        fun cacheUsage(): CacheUsage? = service?.session?.cache?.usage()
+
+        fun checkConnection(): Boolean = service?.session?.probe() == true
+
+    }
+
+    private var readerFailures = 0
+    private var readerRetry: Runnable? = null
+    private var recovery: RouteRecovery? = null
+    private var routeDeadline: Runnable? = null
+    private var routeProvider: DohProvider? = null
+    private var sessionId: String? = null
+    @Volatile private var session: Session? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    // While protection is on the process lives for days: overdue blocklists are caught here even
+    // when the system keeps holding back the update job
+    private val updateCheck = object : Runnable {
+        override fun run() {
+            val app = applicationContext
+            Thread({ runCatching { AutoUpdate.runIfDue(app) } }, "blocklist-due").start()
+            mainHandler.postDelayed(this, UPDATE_CHECK_MS)
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            // No kill switch. Restore the selected native DNS and immediately release
+            // the full-tunnel route. Waiting with port 853 blocked prevents validation.
+            stopSession()
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        // A cancelled or stale Android restart must never open an unsolicited tunnel.
+        sessionId = requestId()
+        if (sessionId == null) {
+            stopSession()
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        readerFailures = 0
+        try {
+            sessionId?.let(onStarting)
+            startSession()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start VPN", e)
+            stopSession()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        return if (service === this) START_STICKY else START_NOT_STICKY
+    }
+
+    override fun onRevoke() {
+        mainHandler.post { stopSession(); stopSelf() }
+    }
+
+    override fun onDestroy() {
+        stopSession()
+        super.onDestroy()
+    }
+
+    private var routeRevision = 0L
+    private var strictMonitor: android.net.ConnectivityManager.NetworkCallback? = null
+
+    private var nativeMonitor: android.database.ContentObserver? = null
+    private var physicalMonitor: android.net.ConnectivityManager.NetworkCallback? = null
+
+    private fun clearMonitor() {
+        routeRevision++
+        readerRetry?.let { mainHandler.removeCallbacks(it) }
+        readerRetry = null
+        routeDeadline?.let { mainHandler.removeCallbacks(it) }
+        routeDeadline = null
+        recovery?.stop()
+        recovery = null
+        routeProvider = null
+        nativeMonitor?.let {
+            try {
+                contentResolver.unregisterContentObserver(it)
+            } catch (_: IllegalArgumentException) { /* Already removed. */ }
+        }
+        nativeMonitor = null
+        strictMonitor?.let {
+            try {
+                getSystemService(android.net.ConnectivityManager::class.java)?.unregisterNetworkCallback(it)
+            } catch (_: IllegalArgumentException) { /* Already removed. */ }
+        }
+        strictMonitor = null
+        physicalMonitor?.let { runCatching { getSystemService(android.net.ConnectivityManager::class.java)?.unregisterNetworkCallback(it) } }
+        physicalMonitor = null
+    }
+
+    private fun rejectRoute(strict: Boolean) {
+        stopSession()
+        _routeConflict.value = strict
+        _status.value = if (strict) "DNS-Route prüfen · lokale Filter inaktiv"
+            else "Android-DNS nicht erreichbar · privates DNS prüfen"
+        showAlert(R.string.sparkle_alert_stopped_title, R.string.sparkle_alert_stopped_text)
+        stopSelf()
+    }
+
+    // Private DNS validation may finish after the initial resolver test. If Android
+    // switches to its own resolver on the VPN, do not keep advertising local protection.
+    private fun verifyRoute(next: Session, manager: android.net.ConnectivityManager, expected: String?): Boolean =
+        runCatching {
+            verifyResolverRoute(
+                current = { session === next && requestId() == expected },
+                localNetwork = {
+                    manager.activeNetwork?.takeIf { network ->
+                        fullDnsRoute(manager.getLinkProperties(network))
+                    }
+                },
+                observed = next::checkResolver,
+                settle = { SystemClock.sleep(350) },
+            )
+        }.getOrDefault(false)
+
+    private fun beginRoute(next: Session, provider: DohProvider, strict: Boolean) {
+        routeProvider = provider
+        val expected = sessionId ?: return
+        val revision = routeRevision
+        val cm = getSystemService(android.net.ConnectivityManager::class.java)
+        fun current() = session === next && sessionId == expected &&
+            requestId() == expected && routeRevision == revision
+        fun hasLocalRoute() = runCatching {
+            val network = cm?.activeNetwork ?: return@runCatching false
+            fullDnsRoute(cm.getLinkProperties(network))
+        }.getOrDefault(false)
+
+        // A nonfunctional full tunnel must not become an accidental permanent kill switch.
+        // Leave enough time for Android validation and for the explicit compatibility choice.
+        fun armRouteDeadline() {
+            if (routeDeadline != null) return
+            val timeout = Runnable {
+                routeDeadline = null
+                if (current() && _active.value == null) rejectRoute(strict)
+            }
+            routeDeadline = timeout
+            mainHandler.postDelayed(timeout, ROUTE_CONFIRMATION_TIMEOUT_MS)
+        }
+        fun disarmRouteDeadline() {
+            routeDeadline?.let { mainHandler.removeCallbacks(it) }
+            routeDeadline = null
+        }
+        armRouteDeadline()
+        var prepared = false
+        var waitingForLease = 0
+        fun challenge(done: (Boolean) -> Unit) {
+            Thread({
+                // UDP connect selects the source address without transmitting a packet.
+                val routed = hasLocalRoute() && runCatching {
+                    DatagramSocket().use { socket ->
+                        socket.connect(InetAddress.getByName(DNS_ADDRESS), 53)
+                        socket.localAddress.hostAddress == TUN_ADDRESS
+                    }
+                }.getOrDefault(false)
+                mainHandler.post {
+                    if (!current()) return@post
+                    if (!routed || !hasLocalRoute()) {
+                        done(false)
+                        return@post
+                    }
+                    val first = !prepared
+                    if (first) {
+                        if (!runCatching { onReady(provider.url) }.getOrDefault(false)) {
+                            // Never disable native DNS without the recovery service.
+                            if (!strict && ++waitingForLease >= 2 && strictStillSelected()) {
+                                waitingForLease = 0
+                                onStarting(expected)
+                            }
+                            done(false)
+                            return@post
+                        }
+                        prepared = true
+                        updateStatus("Android-DNS wird geprüft …")
+                    }
+                    Thread({
+                        if (first) SystemClock.sleep(900)
+                        val ok = cm != null && verifyRoute(next, cm, expected)
+                        mainHandler.post {
+                            if (current()) done(ok && hasLocalRoute())
+                        }
+                    }, "sparkle-system-dns").start()
+                }
+            }, "sparkle-route").start()
+        }
+
+        val watch = RouteRecovery(
+            current = ::current,
+            schedule = { task, delay -> mainHandler.postDelayed(task, delay) },
+            remove = { mainHandler.removeCallbacks(it) },
+            check = ::challenge,
+        ) { ok ->
+            if (!ok) {
+                _active.value = null
+                _routeConflict.value = strict
+                armRouteDeadline()
+                updateStatus(if (strict) "VPN aktiv · Filterweg unbestätigt · Kompatibilitätsmodus prüfen"
+                    else "VPN aktiv · DNS wird erneut geprüft")
+            } else {
+                val recovered = _active.value == null
+                disarmRouteDeadline()
+                _routeConflict.value = false
+                _active.value = provider
+                if (recovered) {
+                    updateStatus("DNS-Tunnel aktiv · ${provider.protocolName} wird geprüft")
+                    Thread({ next.probe(forceReport = true) }, "sparkle-check").start()
+                }
+            }
+        }
+        recovery = watch
+        // Do not advance the initial settle period on Android's immediate callback.
+        val settleUntil = SystemClock.elapsedRealtime() + PRIVATE_DNS_SETTLE_MS
+        val callback = object : android.net.ConnectivityManager.NetworkCallback() {
+            private fun changed() {
+                if (current()) watch.request(maxOf(400L, settleUntil - SystemClock.elapsedRealtime()))
+            }
+            override fun onLinkPropertiesChanged(network: android.net.Network, links: android.net.LinkProperties) = changed()
+            override fun onLost(network: android.net.Network) = changed()
+        }
+        try {
+            cm?.registerDefaultNetworkCallback(callback, mainHandler)
+            strictMonitor = callback
+            val physical = object : android.net.ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: android.net.Network) { if (current()) next.resetForwarding() }
+                override fun onLost(network: android.net.Network) { if (current()) next.resetForwarding() }
+            }
+            cm?.registerNetworkCallback(android.net.NetworkRequest.Builder()
+                .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), physical, mainHandler)
+            physicalMonitor = physical
+            if (strict) {
+                val observer = object : android.database.ContentObserver(mainHandler) {
+                    override fun onChange(selfChange: Boolean) {
+                        // An explicit change outside QuickTile supersedes this session.
+                        if (current() && !strictStillSelected()) rejectRoute(true)
+                    }
+                }
+                nativeMonitor = observer
+                for (key in listOf("private_dns_mode", "private_dns_specifier")) {
+                    contentResolver.registerContentObserver(android.provider.Settings.Global.getUriFor(key), false, observer)
+                }
+            }
+        } catch (_: RuntimeException) {
+            Log.w(TAG, "Cannot watch the DNS route")
+            rejectRoute(strict)
+            return
+        }
+        watch.request(PRIVATE_DNS_SETTLE_MS)
+    }
+
+    private fun startSession() {
+        clearMonitor()
+        _routeConflict.value = false
+        val strict = keepStrict()
+        if (strict && !strictStillSelected()) {
+            rejectRoute(true)
+            return
+        }
+        // The resolver challenge must not race a cold 1M+ entry index. Keep
+        // native DNS intact until the reader can answer real queries as well.
+        if (!Blocklist.ready.value || Blocklist.damaged.value) {
+            val expected = sessionId
+            val revision = routeRevision
+            service = this
+            updateStatus("Filterlisten werden geladen …")
+            Thread({
+                val ok = awaitFilterIndex(
+                    { service === this && requestId() == expected },
+                    { Blocklist.ready.value }, { Blocklist.damaged.value },
+                    { SystemClock.sleep(100) },
+                )
+                mainHandler.post {
+                    if (service !== this || revision != routeRevision ||
+                        sessionId != expected || requestId() != expected) return@post
+                    if (!ok) {
+                        stopSession()
+                        showAlert(R.string.sparkle_alert_stopped_title, R.string.sparkle_alert_stopped_text)
+                        stopSelf()
+                    } else {
+                        try {
+                            startSession()
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Cannot start after filter load", e)
+                            stopSession()
+                            stopSelf()
+                        }
+                    }
+                }
+            }, "sparkle-await-index").start()
+            return
+        }
+        val prefs = Prefs(this)
+        val provider = prefs.resolve()
+
+        // The app checks the address before connecting, but always-on VPN and a restart by the
+        // system start the service directly. A tunnel with a broken URL would fail every lookup.
+        if (!provider.isDot && provider.url.toHttpUrlOrNull()?.isHttps != true) {
+            Log.e(TAG, "Server address is not a valid HTTPS URL, not starting")
+            stopSession()
+            showAlert(
+                R.string.sparkle_alert_bad_url_title,
+                R.string.sparkle_alert_bad_url_text,
+            )
+            stopSelf()
+            return
+        }
+
+        service = this
+        updateStatus("DNS wird verbunden …")
+        val builder = Builder()
+            .setSession(provider.displayName(this))
+            .addAddress(TUN_ADDRESS, 32)
+            .addRoute("0.0.0.0", 0)
+            .addRoute(DNS_ADDRESS, 32)
+            .addDnsServer(DNS_ADDRESS)
+            .setMtu(MTU)
+            .setBlocking(true)
+            // IPv4 full tunnel: Android blocks IPv6 for VPN-covered apps when no IPv6
+            // address, route, DNS server or allowFamily(AF_INET6) is configured.
+            .allowFamily(OsConstants.AF_INET)
+        builder.setMetered(false)
+
+        // The new interface replaces the old one in place, so DNS never leaks during a server switch
+        val tun = runCatching { builder.establish() }.onFailure { Log.e(TAG, "Cannot establish the VPN", it) }.getOrNull()
+        val previous = session
+        if (tun == null) {
+            if (previous != null) { onSessionFailed(previous); return }
+            stopSession()
+            stopSelf()
+            return
+        }
+
+        val next = try {
+            Session(tun, provider.name, provider.protocolName, DohClient(this, provider) { socket -> protect(socket) },
+                { socket -> protect(socket) }, { socket -> protect(socket) }, ::onSessionFailed) { source, ok ->
+                mainHandler.post {
+                    if (source === session && active.value != null) {
+                        updateStatus(if (ok) "${provider.name} · ${provider.protocolName} verbunden" else "${provider.name} nicht erreichbar · kein DNS-Ersatz")
+                    }
+                }
+            }
+        } catch (e: IOException) {
+            // A tunnel nobody reads would swallow every DNS lookup on the device
+            runCatching { tun.close() }
+            throw e
+        }
+        session = next.also { it.start() }
+        runCatching { previous?.stop() }
+
+        _active.value = null
+        beginRoute(next, provider, strict)
+        mainHandler.removeCallbacks(updateCheck)
+        mainHandler.postDelayed(updateCheck, FIRST_UPDATE_CHECK_MS)
+        getSystemService(NotificationManager::class.java)?.cancel(ALERT_NOTIFICATION_ID)
+
+
+    }
+
+    private fun restoreNativeDns(): Boolean {
+        val stoppingId = sessionId ?: return false
+        sessionId = null
+        return try {
+            onStopping(stoppingId)
+        } catch (e: Exception) {
+            Log.e(TAG, "Native DNS restoration callback failed; releasing VPN anyway", e)
+            false
+        }
+    }
+
+    private fun stopSession() {
+        clearMonitor()
+        mainHandler.removeCallbacks(updateCheck)
+        restoreNativeDns()
+        runCatching { session?.stop() }
+        session = null
+        _active.value = null
+        service = null
+        _routeConflict.value = false
+        _status.value = "VPN inaktiv"
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
+    }
+
+    // On reader failure, restore native DNS and release the dead interface before retrying.
+    // The backoff never intentionally blocks normal Internet access. There is no kill switch.
+    private fun onSessionFailed(failed: Session) {
+        mainHandler.post {
+            if (session !== failed) return@post
+            clearMonitor()
+            _active.value = null
+            _routeConflict.value = false
+            val id = sessionId
+            val canRetry = id != null && id == requestId() &&
+                runCatching { beforeReconnect(id) }.getOrDefault(false)
+            if (!canRetry) {
+                stopSession()
+                showAlert(R.string.sparkle_alert_stopped_title, R.string.sparkle_alert_stopped_text)
+                stopSelf()
+                return@post
+            }
+            session = null
+            runCatching { failed.stop() }
+            updateStatus("VPN unterbrochen · nativer DNS aktiv · erneuter Verbindungsversuch")
+            val retry = Runnable {
+                if (service !== this || session != null || id != sessionId) return@Runnable
+                if (id != requestId() || !runCatching { beforeReconnect(id) }.getOrDefault(false)) {
+                    stopSession()
+                    stopSelf()
+                    return@Runnable
+                }
+                try {
+                    startSession()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Cannot re-establish DNS tunnel", e)
+                    stopSession()
+                    stopSelf()
+                }
+            }
+            readerRetry = retry
+            mainHandler.postDelayed(retry, if (readerFailures == 0) 0 else retryDelay(readerFailures - 1))
+            readerFailures = (readerFailures + 1).coerceAtMost(6)
+        }
+    }
+
+    private fun showAlert(titleRes: Int, textRes: Int) {
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        manager.createNotificationChannel(
+            NotificationChannel(ALERT_CHANNEL_ID, getString(R.string.sparkle_alert_channel), NotificationManager.IMPORTANCE_DEFAULT)
+        )
+        val openApp = PendingIntent.getActivity(
+            this, 2,
+            requireNotNull(packageManager.getLaunchIntentForPackage(packageName)).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        val text = getString(textRes)
+        val notification = Notification.Builder(this, ALERT_CHANNEL_ID)
+            .setSmallIcon(R.drawable.sparkle_ic_notification)
+            .setContentTitle(getString(titleRes))
+            .setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text))
+            .setContentIntent(openApp)
+            .setAutoCancel(true)
+            .build()
+        runCatching { manager.notify(ALERT_NOTIFICATION_ID, notification) }
+    }
+
+    private fun updateStatus(label: String) {
+        if (_status.value == label && active.value != null) return
+        _status.value = label
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        manager.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, getString(R.string.sparkle_notif_channel), NotificationManager.IMPORTANCE_LOW)
+        )
+
+        val openApp = PendingIntent.getActivity(
+            this, 0,
+            requireNotNull(packageManager.getLaunchIntentForPackage(packageName)).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stop = PendingIntent.getService(
+            this, 1,
+            Intent(this, DohVpnService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notification = Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.sparkle_ic_notification)
+            // One line: the server is all there is to know, Disconnect is under the expand arrow
+            .setContentTitle(label)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(openApp)
+            .setOngoing(true)
+            .setShowWhen(false)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .addAction(
+                Notification.Action.Builder(
+                    Icon.createWithResource(this, R.drawable.sparkle_ic_notification),
+                    getString(R.string.sparkle_disconnect),
+                    stop,
+                ).build()
+            )
+            .build()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+}
+
+private class Session(
+    private val tun: ParcelFileDescriptor,
+    private val resolverName: String,
+    private val protocol: String,
+    private val doh: DohClient,
+    protectUdp: (java.net.DatagramSocket) -> Boolean,
+    protectTcp: (java.net.Socket) -> Boolean,
+    private val onFailure: (Session) -> Unit,
+    private val report: (Session, Boolean) -> Unit,
+) {
+    private val alive = AtomicBoolean(true)
+    private val pool = java.util.concurrent.ThreadPoolExecutor(
+        WORKERS, WORKERS, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
+        java.util.concurrent.ArrayBlockingQueue<Runnable>(256)
+    )
+    val cache = DnsCache()
+    private val output = FileOutputStream(tun.fileDescriptor)
+    private val udp = Ipv4UdpForwarder(protectUdp, ::emit)
+    private val tcp = Ipv4TcpForwarder(protectTcp, ::emit) { _, _ -> null }
+    private val dnsTcp = Ipv4TcpForwarder(protectTcp, ::emit, maxFlows = 16) { _, query -> resolveDns(query, SystemClock.elapsedRealtime()) }
+    fun resetForwarding() { tcp.reset(); dnsTcp.reset(); udp.reset() }
+
+    // stop() closes the write end, which wakes the reader at once. Otherwise the reader would have
+    // to wake up on a timer to notice that the session ended, also while the device sleeps.
+    private val wakeup = ParcelFileDescriptor.createPipe()
+    private val reader = Thread(::readLoop, "tun-reader")
+
+    private val healthy = java.util.concurrent.atomic.AtomicReference<Boolean?>(null)
+    private fun health(ok: Boolean) {
+        if (alive.get() && healthy.getAndSet(ok) != ok) report(this, ok)
+    }
+
+    private val probes = java.util.concurrent.ConcurrentHashMap<String, AtomicBoolean>()
+
+    // Unique for every run. A prior success or a cached negative answer cannot pass a new check.
+    fun checkResolver(network: android.net.Network): Boolean {
+        val name = "qt-check-" + java.util.UUID.randomUUID() + ".example.org"
+        val received = AtomicBoolean()
+        probes[name] = received
+        try {
+            // getAllByName can block for the full system resolver timeout on
+            // unreachable DoT. Bound each attempt and cancel the outstanding query.
+            val done = java.util.concurrent.CountDownLatch(1)
+            val signal = android.os.CancellationSignal()
+            try {
+                android.net.DnsResolver.getInstance().query(
+                    network, name, android.net.DnsResolver.TYPE_A,
+                    android.net.DnsResolver.FLAG_NO_CACHE_STORE, // Every challenge has a new UUID.
+                    java.util.concurrent.Executor { it.run() }, signal,
+                    object : android.net.DnsResolver.Callback<List<InetAddress>> {
+                        override fun onAnswer(answer: List<InetAddress>, rcode: Int) = done.countDown()
+                        override fun onError(error: android.net.DnsResolver.DnsException) = done.countDown()
+                    },
+                )
+                done.await(1200, java.util.concurrent.TimeUnit.MILLISECONDS)
+                return alive.get() && received.get()
+            } finally { signal.cancel() }
+        } catch (_: Exception) {
+            return false
+        } finally { probes.remove(name) }
+    }
+
+    fun probe(forceReport: Boolean = false): Boolean {
+        if (!alive.get()) return false
+        val ok = runCatching {
+            val reply = doh.query(DnsMessage.buildQuery("example.org"))
+            DnsMessage.rcode(reply) == 0
+        }.getOrDefault(false)
+        if (forceReport && alive.get() && healthy.get() == ok) report(this, ok) else health(ok)
+        return ok
+    }
+
+    fun start() = reader.start()
+
+    fun stop() {
+        if (!alive.getAndSet(false)) return
+        pool.shutdownNow()
+        runCatching { wakeup[1].close() }
+        // The pipe wakes the reader at once; let it leave before its descriptor is closed and
+        // possibly reused by something else
+        if (Thread.currentThread() !== reader) runCatching { reader.join(READER_JOIN_MS) }
+        runCatching { tun.close() }
+        // Release Android routing first; socket cleanup must not prolong an outage.
+        closer.execute {
+            udp.close()
+            tcp.close()
+            dnsTcp.close()
+            try {
+                doh.shutdown()
+            } catch (e: Exception) {
+                Log.w(TAG, "DoH client shutdown failed", e)
+            }
+        }
+    }
+
+    private fun readLoop() {
+        val input = FileInputStream(tun.fileDescriptor)
+        val buf = ByteArray(MTU)
+        val tunFd = StructPollfd().apply {
+            fd = tun.fileDescriptor
+            events = OsConstants.POLLIN.toShort()
+        }
+        val wakeupFd = StructPollfd().apply {
+            fd = wakeup[0].fileDescriptor
+            events = OsConstants.POLLIN.toShort()
+        }
+        val fds = arrayOf(tunFd, wakeupFd)
+
+        var badPackets = 0
+
+        try {
+            while (alive.get()) {
+                val n = try {
+                    // Sleeps until a packet arrives or stop() closes the pipe
+                    if (Os.poll(fds, -1) <= 0) continue
+                    if (wakeupFd.revents.toInt() != 0) {
+                        // Only stop() touches the pipe, so this ends the loop
+                        readerFailed(null)
+                        return
+                    }
+                    input.read(buf)
+                } catch (e: ErrnoException) {
+                    if (e.errno == OsConstants.EINTR) continue
+                    readerFailed(e)
+                    return
+                } catch (e: IOException) {
+                    readerFailed(e)
+                    return
+                }
+                if (n < 0) {
+                    readerFailed(null)
+                    return
+                }
+                try {
+                    val datagram = Packet.parseUdp(buf, n)
+                    if (datagram != null) {
+                        if (datagram.dstPort == 53) dispatch(datagram) else udp.forward(datagram)
+                    } else Ipv4TcpPacket.parse(buf, n)?.let { segment ->
+                        if (segment.dport == 53) dnsTcp.forward(segment) else tcp.forward(segment)
+                    }
+                    badPackets = 0
+                } catch (e: RejectedExecutionException) {
+                    readerFailed(e)
+                    return
+                } catch (e: RuntimeException) {
+                    // One packet the code cannot handle must not stop DNS for the whole device
+                    Log.w(TAG, "Dropped a packet", e)
+                    if (++badPackets >= MAX_BAD_PACKETS) {
+                        readerFailed(e)
+                        return
+                    }
+                }
+            }
+        } finally {
+            runCatching { wakeup[0].close() }
+        }
+    }
+
+    // stop() closes the tunnel, which also ends the loop; only an unexpected end is a failure
+    private fun readerFailed(cause: Throwable?) {
+        if (!alive.get()) return
+        Log.e(TAG, "Tunnel reader stopped", cause)
+        onFailure(this)
+    }
+
+    // UDP and TCP use the same local policy, cache, fail-closed encrypted resolver and log.
+    private fun dispatch(query: UdpPacket) {
+        val question = DnsMessage.question(query.payload)
+        if (question != null && !DnsMessage.isResponse(query.payload) && u16(query.payload, 4) == 1) {
+            probes[question.name]?.let {
+                it.set(true)
+                DnsMessage.errorReply(query.payload, DnsMessage.RCODE_NXDOMAIN)?.let { reply -> write(query, reply) }
+                return
+            }
+        }
+        val queued = SystemClock.elapsedRealtime()
+        try {
+            pool.execute {
+                resolveDns(query.payload, queued)?.let { write(query, it) }
+            }
+        } catch (_: RejectedExecutionException) {
+            QueryLog.record(question, QueryStatus.FAILED, 0, -1, resolver = resolverName, protocol = protocol)
+            DnsMessage.servfail(query.payload)?.let { write(query, it) }
+        }
+    }
+
+    private fun resolveDns(message: ByteArray, queued: Long): ByteArray? {
+        if (!alive.get()) return null
+        val question = DnsMessage.question(message)
+        val uid = -1
+        val start = SystemClock.elapsedRealtime()
+        if (question == null || DnsMessage.isResponse(message) || u16(message, 4) != 1 ||
+            !Blocklist.ready.value || Blocklist.damaged.value || start - queued > QUEUE_TIMEOUT_MS) {
+            QueryLog.record(question, QueryStatus.FAILED, 0, uid, resolver = resolverName, protocol = protocol)
+            return DnsMessage.servfail(message)
+        }
+        probes[question.name]?.let {
+            it.set(true)
+            return DnsMessage.errorReply(message, DnsMessage.RCODE_NXDOMAIN)
+        }
+        Blocklist.localResponseCode(question, uid)?.let { return DnsMessage.errorReply(message, it) }
+        cache.get(message)?.let {
+            QueryLog.record(question, QueryStatus.CACHED, 0, uid, DnsMessage.rcode(it), resolverName, protocol)
+            return it
+        }
+        var status = QueryStatus.OK
+        val answer = try {
+            doh.query(message).also {
+                if (DnsMessage.rcode(it) == DnsMessage.RCODE_SERVFAIL) status = QueryStatus.FAILED
+                health(status == QueryStatus.OK)
+                cache.put(message, it)
+            }
+        } catch (_: Exception) {
+            health(false)
+            status = QueryStatus.FAILED
+            DnsMessage.servfail(message)
+        }
+        if (!alive.get()) return null
+        QueryLog.record(question, status, (SystemClock.elapsedRealtime() - start).toInt(), uid, answer?.let(DnsMessage::rcode), resolverName, protocol)
+        return answer?.let { DnsMessage.withId(it, message) }
+    }
+
+    private fun write(query: UdpPacket, answer: ByteArray) {
+        if (!alive.get()) return
+        // A truncated response makes a compliant resolver retry through local TCP-DNS.
+        val payload = if (answer.size <= minOf(MTU - 28, DnsMessage.udpLimit(query.payload))) answer else
+            DnsMessage.errorReply(query.payload, 0)?.apply { this[2] = (this[2].toInt() or 2).toByte() } ?: return
+        emit(Packet.buildReply(query, DnsMessage.withId(payload, query.payload)))
+    }
+
+    private fun emit(packet: ByteArray) {
+        if (!alive.get()) return
+        try {
+            synchronized(output) { output.write(packet) }
+        } catch (e: IOException) {
+            // Expected while the session is being stopped
+            if (alive.get()) Log.w(TAG, "Cannot write an answer to the tunnel", e)
+        }
+    }
+}
