@@ -114,7 +114,10 @@ internal object SparkleBridge {
             val lp = cm.getLinkProperties(network)
             android.util.Log.i("SparkleBridge", "postTun physical network=$network validated=${caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)} dnsCount=${lp?.dnsServers?.size ?: 0} privateDnsActive=${lp?.isPrivateDnsActive}")
             if (!caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
-                runCatching { cm.reportNetworkConnectivity(network, false) }
+                // A false connectivity report marks the network as broken and can
+                // trigger Android's avoidance logic while strict DNS is recovering.
+                // Request a fresh probe without declaring the physical link unusable.
+                runCatching { cm.reportNetworkConnectivity(network, true) }
                     .onFailure { android.util.Log.w("SparkleBridge", "physical network revalidation request failed", it) }
             }
         }
