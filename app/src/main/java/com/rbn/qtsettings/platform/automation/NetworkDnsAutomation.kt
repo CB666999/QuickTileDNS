@@ -55,7 +55,14 @@ object NetworkDnsAutomation {
             Log.w(TAG, "Requested DoH profile or VPN permission unavailable; DNS unchanged")
             return false
         }
-        if (isDoh && VpnDetectionUtils.isVpnActive(context)) return false
+        if (isDoh && VpnDetectionUtils.isVpnActive(context)) {
+            // During a deferred switch Android may still report our just-closed
+            // interface as active. Do not lose the requested provider on that race.
+            // A fresh automation request must never replace a foreign VPN.
+            if (attempt == 0) return false
+            handler.postDelayed({ applyTarget(context, settings, networkState, target, token, attempt + 1) }, 250)
+            return true
+        }
         if (profile != null && SparkleBridge.independentRequestMatches(context, profile.id, profile.url)) return true
         // Changing a running resolver requires closing its session before selecting another.
         // Never start a second VPN or write a DoH identifier into Android's hostname setting.

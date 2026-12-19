@@ -152,6 +152,12 @@ class DohVpnService : VpnService() {
             stopSelf(startId)
             return START_NOT_STICKY
         }
+        // Android may redeliver START while the same request is loading filters,
+        // validating its route or recovering a reader. Do not replace a live TUN
+        // (and briefly lose DNS) merely because the same command was delivered twice.
+        if (service === this && sessionId == requestedId && stopHandover == null) {
+            return START_STICKY
+        }
         sessionId = requestedId
         readerFailures = 0
         try {

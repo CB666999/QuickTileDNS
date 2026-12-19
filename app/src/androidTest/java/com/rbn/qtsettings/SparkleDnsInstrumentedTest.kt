@@ -151,6 +151,17 @@ class SparkleDnsInstrumentedTest {
             })
             assertEquals(named, AndroidDnsSystemGateway(app).read())
             assertTrue(DohVpnService.checkSystemRoute())
+            val originalNetwork = requireNotNull(cm.activeNetwork)
+            // Exercise actual duplicate service deliveries, not only the gateway's
+            // deduplication. Re-establishing the TUN changes its Android Network ID.
+            repeat(3) {
+                app.startForegroundService(android.content.Intent(app, DohVpnService::class.java)
+                    .setAction(DohVpnService.ACTION_START))
+            }
+            SystemClock.sleep(3500)
+            assertEquals("Duplicate START replaced VPN interface", originalNetwork, cm.activeNetwork)
+            assertEquals("Duplicate START replaced request", request, SparkleBridge.activeRequestId(app))
+            assertTrue(DohVpnService.checkSystemRoute())
             assertAuditLocalBlock("first.$domain")
             assertEquals(SystemQuickActionResult.SUCCESS, kotlinx.coroutines.runBlocking {
                 SystemQuickActions.setActiveProvider(app, native, predefined = true)
@@ -394,13 +405,14 @@ class SparkleDnsInstrumentedTest {
             if (remaining > 0) SystemClock.sleep(remaining)
             assertRoute()
             val name = "qt-upstream-${java.util.UUID.randomUUID()}.example.org"
-            fun queryOn(network: android.net.Network?, domain: String): Int {
+            fun queryOn(network: android.net.Network?, domain: String,
+                flags: Int = DnsResolver.FLAG_NO_CACHE_LOOKUP or DnsResolver.FLAG_NO_CACHE_STORE): Int {
                 val result = CompletableFuture<Int>()
                 val cancel = android.os.CancellationSignal()
                 try {
                     DnsResolver.getInstance().query(
                         network, domain, DnsResolver.TYPE_A,
-                        DnsResolver.FLAG_NO_CACHE_LOOKUP or DnsResolver.FLAG_NO_CACHE_STORE,
+                        flags,
                         Executor { it.run() }, cancel, object : DnsResolver.Callback<List<InetAddress>> {
                             override fun onAnswer(answer: List<InetAddress>, rcode: Int) { result.complete(rcode) }
                             override fun onError(error: DnsResolver.DnsException) { result.completeExceptionally(error) }
@@ -431,7 +443,12 @@ class SparkleDnsInstrumentedTest {
                 val boundRcode = runCatching { queryOn(network, boundName) }.getOrNull()
                 val nativeName = "qt-upstream-${java.util.UUID.randomUUID()}.example.org"
                 val nativeResult = runCatching { InetAddress.getAllByName(nativeName) }.isSuccess
+                val emptyFlagName = "qt-upstream-${java.util.UUID.randomUUID()}.example.org"
+                val emptyFlagRcode = runCatching { queryOn(null, emptyFlagName, 0) }.getOrNull()
+                val processBound = cm.boundNetworkForProcess
                 val diagnostic = "defaultRcode=$rcode defaultLog=$original; " +
+                    "defaultNoFlagsRcode=$emptyFlagRcode defaultNoFlagsLog=${summary(emptyFlagName)}; " +
+                    "processBound=${processBound != null}, processBoundVpn=${processBound == network}; " +
                     "boundRcode=$boundRcode boundLog=${summary(boundName)}; " +
                     "inetLookup=$nativeResult inetLog=${summary(nativeName)}; " +
                     "activeVpn=${cm.activeNetwork == network}, " +

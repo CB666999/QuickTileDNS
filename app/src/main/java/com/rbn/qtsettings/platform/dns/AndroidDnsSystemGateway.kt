@@ -65,7 +65,12 @@ class AndroidDnsSystemGateway(context: Context) : DnsSystemGateway {
     private fun finishSwitch(target: DnsTarget, token: Long, attempt: Int): Unit = synchronized(SparkleBridge) {
         if (token != switchGeneration || attempt >= 300 || SparkleBridge.restoreFailed.value || !hasPermission()) return@synchronized
         if ((target as? DnsTarget.Hostname)?.dohProfileId != null && !SparkleBridge.enabled(context)) return@synchronized
-        if (cc.skysparkle.sparkledns.DohVpnService.startingOrActive || SparkleBridge.requestId(context) != null) {
+        // TUN closure is asynchronous in ConnectivityService. Do not commit the
+        // next selection while Android still reports the old VPN as its default.
+        // The same bounded generation-checked wait also prevents starting over
+        // an unrelated VPN; the user's newer selection always cancels this wait.
+        if (cc.skysparkle.sparkledns.DohVpnService.startingOrActive || SparkleBridge.requestId(context) != null ||
+            com.rbn.qtsettings.platform.automation.VpnDetectionUtils.isVpnActive(context)) {
             handler.postDelayed({ finishSwitch(target, token, attempt + 1) }, 100)
         } else applyResolved(target)
         Unit
