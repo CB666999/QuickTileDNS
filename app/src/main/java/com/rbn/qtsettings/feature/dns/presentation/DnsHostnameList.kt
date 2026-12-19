@@ -52,7 +52,8 @@ internal fun DnsHostnameList(
     onEdit: (DnsHostnameEntry) -> Unit,
     onDelete: (DnsHostnameEntry?) -> Unit,
     onInfo: (DnsHostnameEntry) -> Unit,
-    canActivate: Boolean = true
+    canActivate: Boolean = true,
+    activeProfileId: String? = null
 ) {
     val visualEntries = remember {
         androidx.compose.runtime.mutableStateListOf<DnsHostnameEntry>().apply {
@@ -185,7 +186,8 @@ internal fun DnsHostnameList(
                 DnsHostnameRow(
                     entry = entry,
                     canActivate = canActivate,
-                    isActive = activeDnsHostname?.trim()
+                    isActive = if (entry.dohProfileId != null) activeProfileId == entry.dohProfileId
+                    else activeProfileId == null && activeDnsHostname?.trim()
                         ?.equals(entry.hostname.trim(), ignoreCase = true) == true,
                     isDragged = isLifted,
                     reorderEnabled = sortMode == DnsListSortMode.MANUAL && visualEntries.size > 1,

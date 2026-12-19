@@ -126,22 +126,16 @@ class QuickActionResolverTest {
     }
 
     @Test
-    fun eachConfiguredProviderOffersBothEncryptedTransports() {
-        val next = DnsProvider("next", "NextDNS", DnsTarget.Hostname("abc123.dns.nextdns.io"), false, true)
+    fun eachConfiguredProviderOffersOneAction() {
+        val next = DnsProvider("next", "NextDNS", DnsTarget.Hostname("https://dns.nextdns.io/abc123", "profile"), false, true)
         val configured = prefsManager.dns.read().let { it.copy(providers = it.providers + next) }
         val actions = QuickActionResolver.buildQuickActions(context, configured, prefsManager.usb.read(), TileType.DNS)
-        val expected = mapOf(
-            "dns.adguard-dns.com" to "https://dns.adguard-dns.com/dns-query",
-            "one.one.one.one" to "https://cloudflare-dns.com/dns-query",
-            "dns.quad9.net" to "https://dns.quad9.net/dns-query",
-            "abc123.dns.nextdns.io" to "https://dns.nextdns.io/abc123"
-        )
-        expected.forEach { (host, url) ->
-            val rows = actions.filter { (it.kind as? QuickActionKind.DnsHostname)?.entry?.target?.value == host }
-            assertEquals(listOf(DnsTransport.DOT, DnsTransport.DOH), rows.map { (it.kind as QuickActionKind.DnsHostname).transport })
-            assertTrue(rows.first().description.startsWith("DoT"))
-            assertTrue(rows.last().label.contains("DoH"))
-            assertEquals(url, rows.last().description)
+        configured.providers.filter { it.selectedForCycle }.forEach { provider ->
+            val rows = actions.filter { (it.kind as? QuickActionKind.DnsHostname)?.entry?.id == provider.id }
+            assertEquals(1, rows.size)
+            assertEquals(provider.name, rows.single().label)
+            assertEquals(provider.target.value, rows.single().description)
+            if (provider.id == "next") assertEquals(DnsTransport.DOH, (rows.single().kind as QuickActionKind.DnsHostname).transport)
         }
     }
 

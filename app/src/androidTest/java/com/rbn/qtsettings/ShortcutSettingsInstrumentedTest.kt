@@ -114,30 +114,42 @@ class ShortcutSettingsInstrumentedTest {
     }
 
     @Test
-    fun shortcutSettings_dohRowsPublishActualLauncherActionsForAllFourProviders() {
+    fun shortcutSettings_namedDohProfilePublishesOneActualLauncherAction() {
         val prefsManager = AppStores.getInstance(context)
         val shortcutManager = context.getSystemService(ShortcutManager::class.java)
-        InstrumentationRegistry.getInstrumentation().runOnMainSync {
-            prefsManager.dns.addCustomDnsHostname("NextDNS", "abc123.dns.nextdns.io")
-        }
-        val providers = prefsManager.dns.dnsHostnames.value
-        composeTestRule.navigateToShortcutSettings(context)
-        providers.forEach { entry ->
-            val doh = requireNotNull(ShortcutCatalog.getDohShortcutIdForDnsEntry(entry))
-            val title = "${entry.name} (DoH)"
-            scrollToShortcut(title)
-            composeTestRule.onNodeWithText(title).performClick()
+        val prefs = cc.skysparkle.sparkledns.Prefs(context)
+        val previous = prefs.selectedDohId()
+        val before = prefs.dohProfiles().map { it.id }.toSet()
+        try {
+            InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                prefsManager.dns.addCustomDnsHostname("NextDNS", "abc123.dns.nextdns.io")
+                assertTrue(prefs.saveDohProfile(null, "NextDNS", "https://dns.nextdns.io/abc123"))
+                prefsManager.dns.refreshDohProfiles()
+            }
+            val profile = prefs.dohProfiles().single { it.id !in before }
+            val entry = prefsManager.dns.dnsHostnames.value.single { it.name == "NextDNS" }
+            assertEquals(profile.id, entry.dohProfileId)
+            val id = ShortcutCatalog.getShortcutIdForDnsEntry(entry)
+            composeTestRule.navigateToShortcutSettings(context)
+            scrollToShortcut(entry.name)
+            composeTestRule.onNodeWithText(entry.name).performClick()
             composeTestRule.waitForIdle()
-            val shortcut = shortcutManager.dynamicShortcuts.single { it.id == doh }
-            assertEquals(title, shortcut.shortLabel.toString())
-            assertEquals(Constants.ACTION_DNS_DOH, shortcut.intent?.action)
+            val shortcut = shortcutManager.dynamicShortcuts.single { it.id == id }
+            assertEquals(entry.name, shortcut.shortLabel.toString())
+            assertEquals(Constants.ACTION_DNS_CUSTOM, shortcut.intent?.action)
             assertEquals(entry.id, shortcut.intent?.getStringExtra(Constants.EXTRA_DNS_ENTRY_ID))
-            assertTrue(doh in prefsManager.shortcuts.enabledShortcutIds.value)
-            val dot = ShortcutCatalog.getShortcutIdForDnsEntry(entry)
-            assertFalse(dot in prefsManager.shortcuts.enabledShortcutIds.value)
-            composeTestRule.onNodeWithText(title).performClick()
+            assertTrue(id in prefsManager.shortcuts.enabledShortcutIds.value)
+            composeTestRule.onNodeWithText(entry.name).performClick()
             composeTestRule.waitForIdle()
-            assertFalse(shortcutManager.dynamicShortcuts.any { it.id == doh })
+            assertFalse(shortcutManager.dynamicShortcuts.any { it.id == id })
+        } finally {
+            InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                prefs.dohProfiles().filter { it.id !in before }.forEach { prefs.deleteDohProfile(it.id) }
+                prefs.chooseDohProfile(previous)
+                prefsManager.dns.refreshDohProfiles()
+                prefsManager.dns.dnsHostnames.value.filter { it.name == "NextDNS" && !it.isPredefined }
+                    .forEach { prefsManager.dns.deleteCustomDnsHostname(it.id) }
+            }
         }
     }
 

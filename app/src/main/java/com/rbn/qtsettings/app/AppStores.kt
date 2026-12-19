@@ -13,12 +13,19 @@ import com.rbn.qtsettings.platform.shortcuts.AndroidShortcutPublisher
 class AppStores private constructor(context: Context) {
     private val preferences = context.getSharedPreferences("qt_settings_prefs", Context.MODE_PRIVATE)
     val app = AppSettingsStore(preferences)
-    val dns = DnsSettingsStore(preferences)
+    val dns = DnsSettingsStore(preferences, cc.skysparkle.sparkledns.Prefs(context))
     val usb = UsbSettingsStore(preferences)
     val automation = AutomationSettingsStore(preferences)
     val shortcuts = ShortcutSettingsStore(preferences, dns.dnsHostnames, AndroidShortcutPublisher(context))
     val backup = SettingsBackupStore(preferences, dns, usb, automation, shortcuts)
-    init { dns.onProvidersChanged = shortcuts::reconcileProviders }
+    private val profilePreferences = context.getSharedPreferences("doh", Context.MODE_PRIVATE)
+    private val profileListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == "doh_profiles") dns.refreshDohProfiles()
+    }
+    init {
+        dns.onProvidersChanged = shortcuts::reconcileProviders
+        profilePreferences.registerOnSharedPreferenceChangeListener(profileListener)
+    }
 
     companion object {
         @Volatile private var INSTANCE: AppStores? = null

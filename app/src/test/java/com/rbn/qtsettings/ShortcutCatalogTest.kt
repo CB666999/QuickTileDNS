@@ -78,7 +78,7 @@ class ShortcutCatalogTest {
     }
 
     @Test
-    fun onlyConfiguredKnownProvidersHaveDistinctDohIds() {
+    fun eachProviderHasOneStableIdAndLegacyDohIdsMigrate() {
         val entries = listOf(
             DnsHostnameEntry("adguard_default", "AdGuard", "dns.adguard-dns.com", true),
             DnsHostnameEntry("cloudflare_default", "Cloudflare", "one.one.one.one", true),
@@ -89,9 +89,10 @@ class ShortcutCatalogTest {
         val ordered = ShortcutCatalog.getOrderedShortcutIds(entries)
         entries.forEach {
             val dot = ShortcutCatalog.getShortcutIdForDnsEntry(it)
-            val doh = requireNotNull(ShortcutCatalog.getDohShortcutIdForDnsEntry(it))
-            assertTrue(dot != doh && dot in available && doh in available)
-            assertEquals(1, ordered.count { id -> id == doh })
+            assertTrue(dot in available)
+            assertEquals(null, ShortcutCatalog.getDohShortcutIdForDnsEntry(it))
+            assertEquals(1, ordered.count { id -> id == dot })
+            assertEquals(setOf(dot), ShortcutCatalog.migrateLegacyShortcutIds(setOf("dns_doh_${it.id}")))
         }
         assertEquals(null, ShortcutCatalog.getDohShortcutIdForDnsEntry(
             DnsHostnameEntry("invalid", "Unknown", "resolver.example", false)))
@@ -176,8 +177,8 @@ class ShortcutCatalogTest {
     }
 
     @Test
-    fun getAvailableShortcutIds_predefinedHostnames_addSeparateDohIds() {
-        // Legacy DoT IDs stay stable; each known HTTPS endpoint adds one new ID.
+    fun getAvailableShortcutIds_predefinedHostnames_remainSingleActions() {
+        // Original IDs stay stable; protocol selection belongs to each custom provider.
         val predefined = listOf(
             DnsHostnameEntry(
                 id = "adguard_default",
@@ -193,8 +194,8 @@ class ShortcutCatalogTest {
             )
         )
         val result = ShortcutCatalog.getAvailableShortcutIds(predefined)
-        assertEquals(11, result.size)
-        assertTrue(predefined.all { requireNotNull(ShortcutCatalog.getDohShortcutIdForDnsEntry(it)) in result })
+        assertEquals(9, result.size)
+        assertTrue(predefined.all { ShortcutCatalog.getShortcutIdForDnsEntry(it) in result })
     }
 
     @Test
@@ -374,7 +375,7 @@ class ShortcutCatalogTest {
             1,
             result.count { it == ShortcutCatalog.SHORTCUT_ID_DNS_ADGUARD }
         )
-        assertEquals("One separate DoH action", 10, result.size)
+        assertEquals("One action per predefined provider", 9, result.size)
     }
 
     @Test

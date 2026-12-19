@@ -45,7 +45,7 @@ internal object SparkleBridge {
     fun profile(host: String) = cc.skysparkle.sparkledns.ResolverCatalog.profile(host)
 
     @Synchronized fun syncProfile(context: Context) {
-        val target = AndroidDnsSystemGateway(context).read() as? com.rbn.qtsettings.feature.dns.domain.DnsTarget.Hostname
+        val target = (AndroidDnsSystemGateway(context).read() as? com.rbn.qtsettings.feature.dns.domain.DnsTarget.Hostname)?.takeIf { it.dohProfileId == null }
         target?.let { Prefs(context).select(it.value) }
     }
 

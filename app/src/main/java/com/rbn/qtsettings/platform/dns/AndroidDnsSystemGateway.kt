@@ -17,6 +17,11 @@ class AndroidDnsSystemGateway(context: Context) : DnsSystemGateway {
     private val resolver = this.context.contentResolver
     override fun hasPermission() = PermissionUtils.hasWriteSecureSettingsPermission(context)
     override fun read(): DnsTarget? {
+        val prefs = cc.skysparkle.sparkledns.Prefs(context)
+        val active = cc.skysparkle.sparkledns.DohVpnService.active.value
+        prefs.dohProfiles().firstOrNull { it.id == prefs.selectedDohId() && it.url == active?.url }?.let {
+            return DnsTarget.Hostname(it.url, it.id)
+        }
         if (!SparkleBridge.keepStrict(context) && SparkleBridge.owns(context) && Settings.Global.getString(resolver, PRIVATE_DNS_MODE) == "off") {
             Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER)
                 ?.takeIf { it.isNotBlank() }?.let { return DnsTarget.Hostname(it) }
@@ -26,9 +31,59 @@ class AndroidDnsSystemGateway(context: Context) : DnsSystemGateway {
             ?.takeUnless { it is DnsTarget.Hostname && it.value.isBlank() }
     }
     override fun apply(target: DnsTarget): Boolean = synchronized(SparkleBridge) {
+        val prefs = cc.skysparkle.sparkledns.Prefs(context)
+        val profileId = (target as? DnsTarget.Hostname)?.dohProfileId
+        if (profileId != null) {
+            val profile = prefs.dohProfiles().firstOrNull { it.id == profileId } ?: return false
+            if (android.net.VpnService.prepare(context) != null ||
+                com.rbn.qtsettings.platform.automation.VpnDetectionUtils.isVpnActive(context)) return false
+            if (prefs.selectedDohId() == profileId &&
+                cc.skysparkle.sparkledns.DohVpnService.active.value?.url == profile.url) return true
+        }
+        val hostTarget = (target as? DnsTarget.Hostname)?.takeIf { it.dohProfileId == null }
+        val customDoh = hostTarget != null && prefs.transportChoice(hostTarget.value) == cc.skysparkle.sparkledns.DnsTransport.DOH &&
+            com.rbn.qtsettings.data.DnsHostnamePolicy.defaultHostnames().none { it.hostname == hostTarget.value }
+        if (customDoh && (android.net.VpnService.prepare(context) != null ||
+            com.rbn.qtsettings.platform.automation.VpnDetectionUtils.isVpnActive(context))) return false
+        val token = ++switchGeneration
+        // End the previous owned resolver before changing the profile selection.
+        if ((profileId != null || prefs.selectedDohId() != null) &&
+            (cc.skysparkle.sparkledns.DohVpnService.startingOrActive || SparkleBridge.requestId(context) != null)) {
+            if (!SparkleBridge.stop(context)) return false
+            handler.postDelayed({ finishSwitch(target, token, 0) }, 100)
+            return true
+        }
+        applyResolved(target)
+    }
+
+    private fun finishSwitch(target: DnsTarget, token: Long, attempt: Int): Unit = synchronized(SparkleBridge) {
+        if (token != switchGeneration || attempt >= 300 || SparkleBridge.restoreFailed.value || !hasPermission()) return@synchronized
+        if ((target as? DnsTarget.Hostname)?.dohProfileId != null && !SparkleBridge.enabled(context)) return@synchronized
+        if (cc.skysparkle.sparkledns.DohVpnService.startingOrActive || SparkleBridge.requestId(context) != null) {
+            handler.postDelayed({ finishSwitch(target, token, attempt + 1) }, 100)
+        } else applyResolved(target)
+        Unit
+    }
+
+    private fun applyResolved(target: DnsTarget): Boolean {
+        val prefs = cc.skysparkle.sparkledns.Prefs(context)
+        val profileId = (target as? DnsTarget.Hostname)?.dohProfileId
+        if (profileId != null) {
+            if (android.net.VpnService.prepare(context) != null || !prefs.chooseDohProfile(profileId)) return false
+            SparkleBridge.setEnabled(context, true)
+            cc.skysparkle.sparkledns.Blocklist.setEnabled(context, true)
+            return SparkleBridge.startIndependent(context)
+        }
+        if (prefs.selectedDohId() != null && !prefs.chooseDohProfile(null)) return false
         val previousMode = Settings.Global.getString(resolver, PRIVATE_DNS_MODE)
         val previousHost = Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER)
         val hostname = (target as? DnsTarget.Hostname)?.value
+        if (hostname != null && prefs.transportChoice(hostname) == cc.skysparkle.sparkledns.DnsTransport.DOH &&
+            com.rbn.qtsettings.data.DnsHostnamePolicy.defaultHostnames().none { it.hostname == hostname }) {
+            if (android.net.VpnService.prepare(context) != null || prefs.httpsProvider(hostname) == null) return false
+            SparkleBridge.setEnabled(context, true)
+            cc.skysparkle.sparkledns.Blocklist.setEnabled(context, true)
+        }
         val provider = if (SparkleBridge.enabled(context)) hostname?.let(cc.skysparkle.sparkledns.Prefs(context)::filterProvider) else null
         if (hostname != null && provider != null && previousHost == hostname && SparkleBridge.owns(context) && previousMode == "off" && !SparkleBridge.keepStrict(context)) {
             return SparkleBridge.start(context, hostname)
@@ -47,7 +102,11 @@ class AndroidDnsSystemGateway(context: Context) : DnsSystemGateway {
         hostname?.let { cc.skysparkle.sparkledns.Prefs(context).select(it) }
         if (hostname != null && provider != null) return SparkleBridge.start(context, hostname)
         // The user explicitly chose the new native target. A late stop must not override it.
-        SparkleBridge.stop(context, nativeApplied = true)
+        return SparkleBridge.stop(context, nativeApplied = true)
+    }
+    private companion object {
+        val handler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
+        var switchGeneration = 0L
     }
     override fun generation() = AutoRevertCoordinator.dnsGeneration(context)
     override fun invalidateRevert() = AutoRevertCoordinator.invalidateDnsAutoRevert(context)

@@ -60,12 +60,12 @@ class ShortcutDesignInstrumentedTest {
         assertEquals(1, executions)
     }
 
-    @Test fun shortcutDialogExposesDistinctDotAndDohChoicesForAllFourProviders() {
+    @Test fun shortcutDialogExposesOneChoicePerProviderIncludingIndependentDoh() {
         val providers = listOf(
             "AdGuard" to "dns.adguard-dns.com", "Cloudflare" to "one.one.one.one",
             "NextDNS" to "abc123.dns.nextdns.io", "Quad9" to "dns.quad9.net"
         ).mapIndexed { index, (name, host) ->
-            DnsProvider("$index", name, DnsTarget.Hostname(host), false, true)
+            DnsProvider("$index", name, if (name == "NextDNS") DnsTarget.Hostname("https://dns.nextdns.io/abc123", "profile") else DnsTarget.Hostname(host), name != "NextDNS", true)
         }
         val actions = QuickActionResolver.buildQuickActions(instrumentation.targetContext,
             DnsSettings(toggleOff = false, toggleAuto = false, providers = providers),
@@ -76,10 +76,10 @@ class ShortcutDesignInstrumentedTest {
         } }
         providers.forEach { provider ->
             compose.onNodeWithText(provider.name).performScrollTo().assertIsDisplayed().performClick()
-            compose.onNodeWithText("${provider.name} (DoH)").performScrollTo().assertIsDisplayed().performClick()
+            compose.onNodeWithText("${provider.name} (DoH)").assertDoesNotExist()
         }
-        assertEquals(providers.flatMap {
-            listOf(QuickActionKind.DnsHostname(it, DnsTransport.DOT), QuickActionKind.DnsHostname(it, DnsTransport.DOH))
+        assertEquals(providers.map {
+            QuickActionKind.DnsHostname(it, if (it.target.dohProfileId != null) DnsTransport.DOH else DnsTransport.DOT)
         }, chosen)
     }
 

@@ -16,6 +16,7 @@ data class DnsHostnameEntry(
     var isSelectedForCycle: Boolean = true,
     @field:SerializedName("descriptionResId")
     val descriptionResId: Int? = null,
-    // Only populated for transient automation choice rows; not a native DNS provider.
-    val dohProfileId: String? = null
+    // Populated only on unified projected rows, never stored as a native hostname.
+    val dohProfileId: String? = null,
+    val nativeAlias: String? = null
 )

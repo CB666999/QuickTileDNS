@@ -25,5 +25,6 @@ interface DnsSettingsSource {
     fun reorder(ids: List<String>): Boolean
     fun add(name: String, hostname: String)
     fun edit(id: String, name: String, hostname: String)
+    fun refreshDohProfiles() {}
     fun delete(id: String)
 }

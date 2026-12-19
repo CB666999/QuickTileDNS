@@ -4,7 +4,7 @@ package com.rbn.qtsettings.feature.dns.domain
 sealed interface DnsTarget {
     data object Off : DnsTarget
     data object Automatic : DnsTarget
-    data class Hostname(val value: String) : DnsTarget
+    data class Hostname(val value: String, val dohProfileId: String? = null) : DnsTarget
 }
 
 data class DnsProvider(

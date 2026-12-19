@@ -9,18 +9,19 @@ import com.rbn.qtsettings.utils.Constants.DNS_MODE_OFF
 import com.rbn.qtsettings.utils.Constants.DNS_MODE_ON
 
 internal fun DnsHostnameEntry.toProvider() = DnsProvider(
-    id, name, DnsTarget.Hostname(hostname), isPredefined, isSelectedForCycle
+    id, name, DnsTarget.Hostname(hostname, dohProfileId), isPredefined, isSelectedForCycle
 )
 
 fun PrivateDnsTarget.toDomain(): DnsTarget? = when (mode) {
     DNS_MODE_OFF -> DnsTarget.Off
     DNS_MODE_AUTO -> DnsTarget.Automatic
-    DNS_MODE_ON -> hostname?.let(DnsTarget::Hostname)
+    DNS_MODE_ON -> hostname?.let { DnsTarget.Hostname(it) }
+    com.rbn.qtsettings.utils.Constants.DNS_MODE_DOH -> hostname?.let { DnsTarget.Hostname("", it) }
     else -> null
 }
 
 fun DnsTarget.toPersisted(): PrivateDnsTarget = when (this) {
     DnsTarget.Off -> PrivateDnsTarget(DNS_MODE_OFF)
     DnsTarget.Automatic -> PrivateDnsTarget(DNS_MODE_AUTO)
-    is DnsTarget.Hostname -> PrivateDnsTarget(DNS_MODE_ON, value)
+    is DnsTarget.Hostname -> if (dohProfileId != null) PrivateDnsTarget(com.rbn.qtsettings.utils.Constants.DNS_MODE_DOH, dohProfileId) else PrivateDnsTarget(DNS_MODE_ON, value)
 }

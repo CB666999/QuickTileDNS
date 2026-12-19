@@ -115,22 +115,14 @@ internal object QuickActionResolver {
         val prefs = Prefs(context)
         dns.providers.filter { it.selectedForCycle }.forEach { entry ->
             val hostname = entry.target.value
+            val transport = if (entry.target.dohProfileId != null ||
+                (!entry.predefined && prefs.transportChoice(hostname) == DnsTransport.DOH)) DnsTransport.DOH else DnsTransport.DOT
             actions += QuickAction(
                 label = entry.name,
-                description = "DoT · $hostname",
+                description = hostname,
                 iconRes = getDnsIcon(entry),
-                kind = QuickActionKind.DnsHostname(entry, DnsTransport.DOT)
+                kind = QuickActionKind.DnsHostname(entry, transport)
             )
-            // Only offer HTTPS when the exact provider has a validated endpoint.
-            // NextDNS uses its configured profile ID; never invent a profile or fall back.
-            prefs.httpsProvider(hostname)?.let { https ->
-                actions += QuickAction(
-                    label = "${entry.name} (DoH)",
-                    description = https.url,
-                    iconRes = getDnsIcon(entry),
-                    kind = QuickActionKind.DnsHostname(entry, DnsTransport.DOH)
-                )
-            }
         }
         return actions
     }

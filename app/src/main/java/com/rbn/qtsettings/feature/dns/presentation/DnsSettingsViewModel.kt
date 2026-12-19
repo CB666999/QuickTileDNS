@@ -33,13 +33,14 @@ class DnsSettingsViewModel(
     val events = messages.receiveAsFlow()
     init {
         refresh()
-        viewModelScope.launch { store.state.collect { settings -> mutableState.update { it.copy(settings = settings) } } }
+        viewModelScope.launch { store.state.collect { refresh() } }
         viewModelScope.launch { DohVpnService.active.collect { refresh() } }
         viewModelScope.launch { DohVpnService.status.collect { refresh() } }
     }
     fun refresh() {
         mutableState.update { it.copy(settings = store.read(), active = actions.read(), hasPermission = actions.hasPermission(),
             dohProfiles = resolverPrefs?.dohProfiles().orEmpty(), selectedDohId = resolverPrefs?.selectedDohId(),
+            unifiedRows = (store as? com.rbn.qtsettings.feature.dns.data.DnsSettingsStore)?.dnsHostnames?.value.orEmpty(),
             activeResolver = DohVpnService.active.value,
             tunnelStatus = DohVpnService.status.value.takeIf { DohVpnService.startingOrActive }) }
     }
@@ -75,7 +76,7 @@ class DnsSettingsViewModel(
                 } else DnsMessage(errorFor(cycle.result)))
             }
             is DnsSettingsAction.Edit -> {
-                val provider = store.read().providers.find { it.id == action.id && !it.predefined }
+                val provider = store.read().providers.find { it.id == action.id && !it.predefined && it.target.dohProfileId == null }
                 if (action.id != null && provider == null) return
                 setEditor(withResolver(DnsEditorState(true, provider?.id, provider?.name.orEmpty(), provider?.target?.value.orEmpty())))
             }
@@ -92,6 +93,7 @@ class DnsSettingsViewModel(
             }
             is DnsSettingsAction.DeleteDoh -> {
                 if (!DohVpnService.startingOrActive) resolverPrefs?.deleteDohProfile(action.id)
+                store.refreshDohProfiles()
             }
             is DnsSettingsAction.Delete -> savedState["dns.delete"] = action.id
         }
@@ -179,6 +181,7 @@ class DnsSettingsViewModel(
                 setEditor(draft.copy(transportError = R.string.doh_profile_invalid))
                 return
             }
+            store.refreshDohProfiles()
             dismissEditor()
             refresh()
             return

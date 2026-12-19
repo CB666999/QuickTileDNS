@@ -28,21 +28,21 @@ internal fun buildPrivateDnsShortcutItems(dnsHostnames: List<DnsHostnameEntry>):
                 ShortcutCatalog.SHORTCUT_ID_DNS_ADGUARD -> ShortcutUiItem(
                     id = shortcutId,
                     title = ShortcutText.Resource(R.string.shortcut_dns_adguard_short),
-                    subtitle = ShortcutText.Value(if (ShortcutCatalog.getDohShortcutIdForDnsEntry(entry) != null) "DoT · ${entry.hostname}" else entry.hostname),
+                    subtitle = ShortcutText.Value(entry.hostname),
                     iconRes = R.drawable.ic_dns_on_adguard
                 )
 
                 ShortcutCatalog.SHORTCUT_ID_DNS_CLOUDFLARE -> ShortcutUiItem(
                     id = shortcutId,
                     title = ShortcutText.Resource(R.string.shortcut_dns_cloudflare_short),
-                    subtitle = ShortcutText.Value(if (ShortcutCatalog.getDohShortcutIdForDnsEntry(entry) != null) "DoT · ${entry.hostname}" else entry.hostname),
+                    subtitle = ShortcutText.Value(entry.hostname),
                     iconRes = R.drawable.ic_dns_on_cloudflare
                 )
 
                 ShortcutCatalog.SHORTCUT_ID_DNS_QUAD9 -> ShortcutUiItem(
                     id = shortcutId,
                     title = ShortcutText.Resource(R.string.shortcut_dns_quad9_short),
-                    subtitle = ShortcutText.Value(if (ShortcutCatalog.getDohShortcutIdForDnsEntry(entry) != null) "DoT · ${entry.hostname}" else entry.hostname),
+                    subtitle = ShortcutText.Value(entry.hostname),
                     iconRes = R.drawable.ic_dns_on_quad9_security
                 )
 
@@ -54,24 +54,13 @@ internal fun buildPrivateDnsShortcutItems(dnsHostnames: List<DnsHostnameEntry>):
                 ShortcutUiItem(
                     id = shortcutId,
                     title = ShortcutText.Value(entry.name),
-                    subtitle = ShortcutText.Value(if (ShortcutCatalog.getDohShortcutIdForDnsEntry(entry) != null) "DoT · ${entry.hostname}" else entry.hostname),
+                    subtitle = ShortcutText.Value(entry.hostname),
                     iconRes = R.drawable.ic_dns_on
                 )
             )
         }
     }
 
-    dnsHostnames.forEach { entry ->
-        val id = ShortcutCatalog.getDohShortcutIdForDnsEntry(entry) ?: return@forEach
-        val provider = ResolverCatalog.standard(entry.hostname) ?: return@forEach
-        items.add(ShortcutUiItem(
-            id = id,
-            title = ShortcutText.Value("${entry.name} (DoH)"),
-            subtitle = ShortcutText.Value(provider.url),
-            iconRes = items.firstOrNull { it.id == ShortcutCatalog.getShortcutIdForDnsEntry(entry) }?.iconRes
-                ?: R.drawable.ic_dns_on
-        ))
-    }
     return items
 }
 
