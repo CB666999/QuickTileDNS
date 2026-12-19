@@ -44,13 +44,7 @@ class DohClient(context: Context, provider: DohProvider, protectSocket: (Socket)
             release()
             throw IOException("Client closed")
         }
-        val body = try {
-            active.query(message)
-        } catch (failure: IOException) {
-            if (closed.get() || failure is javax.net.ssl.SSLException || failure is java.net.UnknownHostException) throw failure
-            // Retry once through the same protected, bootstrapped client after network handover.
-            active.query(message)
-        }
+        val body = queryEncryptedWithRetry(active, message, closed::get)
         if (!DnsMessage.isResponse(body) || message.size < 12 ||
             DnsMessage.question(body) != DnsMessage.question(message)
         ) throw IOException("Invalid DNS response")
@@ -71,7 +65,23 @@ class DohClient(context: Context, provider: DohProvider, protectSocket: (Socket)
 internal interface Transport {
     val lastProtocol: String?
     fun query(message: ByteArray): ByteArray
+    /** Discard unusable idle connections without changing the configured resolver. */
+    fun prepareRetry() = Unit
     fun shutdown()
+}
+
+internal fun queryEncryptedWithRetry(active: Transport, message: ByteArray, closed: () -> Boolean): ByteArray {
+    if (closed()) throw IOException("Client closed")
+    return try {
+        active.query(message)
+    } catch (failure: IOException) {
+        if (closed() || failure is javax.net.ssl.SSLException || failure is UnknownHostException) throw failure
+        // A timed-out HTTP/2 stream may leave a pooled connection apparently usable.
+        // Retry through the same authenticated resolver, but not through that idle socket.
+        active.prepareRetry()
+        if (closed()) throw IOException("Client closed")
+        active.query(message)
+    }
 }
 
 private class OkHttpTransport(context: Context, private val provider: DohProvider, protectSocket: (Socket) -> Boolean) : Transport {
@@ -152,6 +162,10 @@ private class OkHttpTransport(context: Context, private val provider: DohProvide
             if (source.buffer.size > MAX_DNS_SIZE) throw IOException("Response too large")
             return source.buffer.readByteArray()
         }
+    }
+
+    override fun prepareRetry() {
+        pool.evictAll()
     }
 
     override fun shutdown() {

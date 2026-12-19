@@ -104,6 +104,7 @@ class SparkleDnsInstrumentedTest {
 
     @Test fun unifiedNamedProfileSwitchesWithNativeProviderAndRetainsLocalFilter() {
         assumeTrue(Build.HARDWARE in setOf("ranchu", "goldfish"))
+        val cm = requireNotNull(app.getSystemService(ConnectivityManager::class.java))
         val resolver = app.contentResolver
         val oldMode = Settings.Global.getString(resolver, PRIVATE_DNS_MODE)
         val oldHost = Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER)
@@ -128,6 +129,23 @@ class SparkleDnsInstrumentedTest {
             val named = DnsTarget.Hostname("https://dns.nextdns.io/abc123", id)
             val native = DnsTarget.Hostname("dns.quad9.net")
             assertTrue(prefs.setTransport(native.value, DnsTransport.DOT))
+            val gateway = AndroidDnsSystemGateway(app)
+            val auditStorage = app.getSharedPreferences("audit-repeat-doh", android.content.Context.MODE_PRIVATE)
+            auditStorage.edit().clear().commit()
+            val automation = com.rbn.qtsettings.feature.automation.data.AutomationSettingsStore(auditStorage)
+            automation.setNetworkTypeDetectionEnabled(true)
+            automation.setNetworkDnsTarget(false, com.rbn.qtsettings.utils.Constants.DNS_MODE_DOH, id)
+            // Repeated same-profile requests can arrive before route validation.
+            // Their request ID must not be retired or replaced.
+            assertTrue(gateway.apply(named))
+            val request = requireNotNull(SparkleBridge.activeRequestId(app))
+            repeat(3) {
+                assertTrue(gateway.apply(named))
+                assertTrue(com.rbn.qtsettings.platform.automation.NetworkDnsAutomation.apply(app, automation,
+                    com.rbn.qtsettings.data.DetectedNetworkState(com.rbn.qtsettings.utils.Constants.NETWORK_TYPE_MOBILE)))
+                assertEquals(request, SparkleBridge.activeRequestId(app))
+            }
+            auditStorage.edit().clear().commit()
             assertEquals(SystemQuickActionResult.SUCCESS, kotlinx.coroutines.runBlocking {
                 SystemQuickActions.setActiveProvider(app, named)
             })
@@ -147,6 +165,8 @@ class SparkleDnsInstrumentedTest {
             assertEquals(named, AndroidDnsSystemGateway(app).read())
             assertTrue(DohVpnService.checkSystemRoute())
             assertAuditLocalBlock("third.$domain")
+            if (InstrumentationRegistry.getArguments().getString("extendedAudit") == "true")
+                sustainedDohAudit(cm, domain)
             assertEquals(SystemQuickActionResult.SUCCESS, SystemQuickActions.setDnsMode(app, "off"))
             assertEquals("Off must be committed before returning success", "off",
                 Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
@@ -352,6 +372,82 @@ class SparkleDnsInstrumentedTest {
         }
     }
 
+    /** Exercise the system's default DNS path for longer than the reported 73-second leak test.
+     * Each unique name must reach the active DoH tunnel; a cached result or another resolver
+     * returning a plausible answer is insufficient. Names are synthetic and non-personal.
+     */
+    private fun sustainedDohAudit(cm: ConnectivityManager, localDomain: String) {
+        val provider = requireNotNull(DohVpnService.active.value)
+        assertFalse(provider.isDot)
+        val network = requireNotNull(cm.activeNetwork)
+        fun assertRoute() {
+            assertEquals("VPN network changed during sustained DNS audit", network, cm.activeNetwork)
+            assertTrue(cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true)
+            assertEquals(listOf("10.111.222.2"), cm.getLinkProperties(network)?.dnsServers?.map { it.hostAddress })
+            assertEquals(provider.url, DohVpnService.active.value?.url)
+        }
+        QueryLog.enableRecording(true)
+        val start = SystemClock.elapsedRealtime()
+        for (index in 0 until 50) {
+            val scheduled = start + index * 2000L
+            val remaining = scheduled - SystemClock.elapsedRealtime()
+            if (remaining > 0) SystemClock.sleep(remaining)
+            assertRoute()
+            val name = "qt-upstream-${java.util.UUID.randomUUID()}.example.org"
+            fun queryOn(network: android.net.Network?, domain: String): Int {
+                val result = CompletableFuture<Int>()
+                val cancel = android.os.CancellationSignal()
+                try {
+                    DnsResolver.getInstance().query(
+                        network, domain, DnsResolver.TYPE_A,
+                        DnsResolver.FLAG_NO_CACHE_LOOKUP or DnsResolver.FLAG_NO_CACHE_STORE,
+                        Executor { it.run() }, cancel, object : DnsResolver.Callback<List<InetAddress>> {
+                            override fun onAnswer(answer: List<InetAddress>, rcode: Int) { result.complete(rcode) }
+                            override fun onError(error: DnsResolver.DnsException) { result.completeExceptionally(error) }
+                        }
+                    )
+                    return result.get(15, TimeUnit.SECONDS)
+                } finally { cancel.cancel() }
+            }
+            fun matching(domain: String) = QueryLog.snapshot().filter { it.domain == domain }
+            fun summary(domain: String) = matching(domain).joinToString(",") {
+                "type=${it.type},status=${it.status},rcode=${it.rcode}," +
+                    "providerMatches=${it.resolver == provider.name},doh=${it.protocol.equals("DoH", true)}"
+            }.ifEmpty { "no tunnel log entry" }
+            val rcode = queryOn(null, name)
+            assertTrue("Unexpected response for synthetic DNS query $index", rcode in listOf(0, 3))
+            try {
+                awaitState("System DNS query $index did not reach selected encrypted resolver") {
+                    matching(name).any {
+                        it.type == DnsResolver.TYPE_A && it.status == QueryStatus.OK &&
+                            it.resolver == provider.name && it.protocol.equals("DoH", ignoreCase = true)
+                    }
+                }
+            } catch (failure: AssertionError) {
+                // Diagnose without replacing the failing unbound/default-network query.
+                // All probe names are synthetic; emit only result categories, never profile URLs.
+                val original = summary(name)
+                val boundName = "qt-upstream-${java.util.UUID.randomUUID()}.example.org"
+                val boundRcode = runCatching { queryOn(network, boundName) }.getOrNull()
+                val nativeName = "qt-upstream-${java.util.UUID.randomUUID()}.example.org"
+                val nativeResult = runCatching { InetAddress.getAllByName(nativeName) }.isSuccess
+                val diagnostic = "defaultRcode=$rcode defaultLog=$original; " +
+                    "boundRcode=$boundRcode boundLog=${summary(boundName)}; " +
+                    "inetLookup=$nativeResult inetLog=${summary(nativeName)}; " +
+                    "activeVpn=${cm.activeNetwork == network}, " +
+                    "routeProbe=${DohVpnService.checkSystemRoute()}, recording=${QueryLog.recording}"
+                android.util.Log.e("QtAudit", diagnostic)
+                throw AssertionError(diagnostic, failure)
+            }
+            assertRoute()
+            if (index % 10 == 0) assertAuditLocalBlock("sustained-$index.$localDomain")
+        }
+        val elapsed = SystemClock.elapsedRealtime() - start
+        assertTrue("Sustained DNS test was too short", elapsed >= 98_000)
+        android.util.Log.i("QtAudit", "sustainedDoh=ok queries=50 elapsedMs=$elapsed")
+        android.util.Log.i("QtWeekly", "sustainedDoh=ok queries=50 elapsedMs=$elapsed")
+    }
+
     private fun assertAuditLocalBlock(domain: String) {
         val external = InetAddress.getByAddress(byteArrayOf(8, 8, 8, 8))
         for (type in listOf(1, 28, 65)) {
@@ -476,7 +572,7 @@ class SparkleDnsInstrumentedTest {
             awaitState("Local block missing from history") {
                 QueryLog.snapshot().any { it.domain == domain && it.status == QueryStatus.BLOCKED }
             }
-            if (weekly) weeklyProbe(dns, domain)
+            if (weekly) weeklyProbe(dns, domain, if (transport == DnsTransport.DOH) cm else null)
             SparkleBridge.setEnabled(app, false)
             val stopStarted = SystemClock.elapsedRealtime()
             assertTrue(SparkleBridge.stop(app))
@@ -674,7 +770,7 @@ class SparkleDnsInstrumentedTest {
         fail("No uncached strict DNS answer after $phase within 30 seconds (attempts=$attempt)")
     }
 
-    private fun weeklyProbe(dns: InetAddress, domain: String) {
+    private fun weeklyProbe(dns: InetAddress, domain: String, sustainedNetwork: ConnectivityManager? = null) {
         // Real emulator-to-host traffic proves that IPv4 works and the capture is live.
         java.net.Socket().use { socket ->
             socket.soTimeout = 5000
@@ -682,6 +778,7 @@ class SparkleDnsInstrumentedTest {
             socket.getOutputStream().write("qt-control-start".toByteArray())
             assertEquals(42, socket.getInputStream().read())
         }
+        sustainedNetwork?.let { sustainedDohAudit(it, domain) }
         val ipv6 = InetAddress.getByName("2001:db8::17")
         val sent = try {
             DatagramSocket().use {

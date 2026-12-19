@@ -866,7 +866,10 @@ private class Session(
                 health(status == QueryStatus.OK)
                 cache.put(message, it)
             }
-        } catch (_: Exception) {
+        } catch (failure: Exception) {
+            // Report the error category only (no domains, URLs, profile IDs or request data).
+            if (healthy.get() != false)
+                Log.w(TAG, "Encrypted upstream query failed: ${failure.javaClass.simpleName}")
             health(false)
             status = QueryStatus.FAILED
             DnsMessage.servfail(message)

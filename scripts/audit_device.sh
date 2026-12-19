@@ -13,7 +13,7 @@ case "${1:?audit lane missing}" in
     classes=${classes%,}
     ;;
   providers)
-    classes='com.rbn.qtsettings.SparkleDnsInstrumentedTest#auditAllProviderTransportSwitches'
+    classes='com.rbn.qtsettings.SparkleDnsInstrumentedTest#auditAllProviderTransportSwitches,com.rbn.qtsettings.SparkleDnsInstrumentedTest#unifiedNamedProfileSwitchesWithNativeProviderAndRetainsLocalFilter'
     adb shell cmd connectivity airplane-mode disable
     adb emu gsm voice home
     adb emu gsm data home
@@ -40,7 +40,7 @@ case "${1:?audit lane missing}" in
 esac
 collect_metrics() {
     # Only fixed synthetic audit identifiers, not full logcat or network addresses.
-    adb logcat -d -s QtAudit:I | grep -E 'provider=[1-4] protocol=(DOT|DOH) round=[12] routeAndDns=ok|handoverRound=[12] mobileDohWifiOff=ok' > audit/extended-metrics.txt || true
+    adb logcat -d -s QtAudit:I | grep -E 'provider=[1-4] protocol=(DOT|DOH) round=[12] routeAndDns=ok|handoverRound=[12] mobileDohWifiOff=ok|sustainedDoh=ok queries=50 elapsedMs=[0-9]+' > audit/extended-metrics.txt || true
 }
 collect_exit() {
     local rc=$?
@@ -60,6 +60,7 @@ grep -Eq '^OK \([1-9][0-9]* tests?\)' audit/extended-instrumentation.txt
 collect_metrics
 case "$1" in
   providers)
+    grep -Eq 'sustainedDoh=ok queries=50 elapsedMs=[0-9]+' audit/extended-metrics.txt
     for provider in 1 2 3 4; do
       for protocol in DOT DOH; do
         for round in 1 2; do
