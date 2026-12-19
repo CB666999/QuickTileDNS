@@ -20,7 +20,7 @@ class DnsActions(private val gateway: DnsSystemGateway) {
     fun generation() = gateway.generation()
     fun set(target: DnsTarget): DnsActionResult = synchronized(lock) {
         if (!gateway.hasPermission()) return@synchronized DnsActionResult.PermissionMissing
-        val normalized = if (target is DnsTarget.Hostname) {
+        val normalized = if (target is DnsTarget.Hostname && target.dohProfileId == null) {
             if (!DnsHostnameValidator.isValid(target.value)) return@synchronized DnsActionResult.InvalidHostname
             DnsTarget.Hostname(target.value.trim())
         } else target

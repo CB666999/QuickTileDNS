@@ -154,8 +154,7 @@ class AndroidShortcutPublisher(context: Context) : ShortcutPublisher {
                         .build()
                 } else if (builtInDefinition != null) {
                     ShortcutInfo.Builder(context, builtInDefinition.id)
-                        .setShortLabel(context.getString(builtInDefinition.shortLabelRes) +
-                            if (builtInDefinition.action in setOf(ACTION_DNS_ADGUARD, ACTION_DNS_CLOUDFLARE, ACTION_DNS_QUAD9)) " (DoT)" else "")
+                        .setShortLabel(context.getString(builtInDefinition.shortLabelRes))
                         .setLongLabel(context.getString(builtInDefinition.longLabelRes))
                         .setIcon(Icon.createWithResource(context, builtInDefinition.iconRes))
                         .setIntent(Intent(context, ShortcutActionActivity::class.java).apply {
@@ -166,7 +165,7 @@ class AndroidShortcutPublisher(context: Context) : ShortcutPublisher {
                 } else {
                     val entry = customShortcutsById[shortcutId] ?: return@mapIndexedNotNull null
                     ShortcutInfo.Builder(context, shortcutId)
-                        .setShortLabel(entry.name + if (ShortcutCatalog.getDohShortcutIdForDnsEntry(entry) != null) " (DoT)" else "")
+                        .setShortLabel(entry.name)
                         .setLongLabel(
                             context.getString(
                                 R.string.shortcut_dns_custom_long,

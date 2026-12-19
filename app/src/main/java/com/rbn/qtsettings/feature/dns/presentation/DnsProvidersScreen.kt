@@ -49,7 +49,18 @@ fun DnsProvidersScreen(
     val scroll = rememberScrollState()
     var viewport by remember { mutableStateOf<Rect?>(null) }
     var infoId by rememberSaveable { mutableStateOf<String?>(null) }
-    val entries = state.settings.providers.map { it.toRowEntry() }
+    val entries = state.unifiedRows.takeIf { it.isNotEmpty() } ?: state.settings.providers.map { it.toRowEntry() }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var pendingProfile by rememberSaveable { mutableStateOf<String?>(null) }
+    val vpnPermission = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val id = pendingProfile
+        pendingProfile = null
+        if (result.resultCode == android.app.Activity.RESULT_OK) entries.firstOrNull { it.id == id }?.let {
+            onAction(DnsSettingsAction.Activate(DnsTarget.Hostname(it.hostname, it.dohProfileId), it.name))
+        }
+    }
     val sortMode = if (state.settings.manualOrder) DnsListSortMode.MANUAL else DnsListSortMode.ALPHABETICAL
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(AppSpacing.contentGap)) {
         Column(
@@ -90,16 +101,26 @@ fun DnsProvidersScreen(
                     DnsHostnameList(
                         entries = entries,
                         sortMode = sortMode,
-                        activeDnsHostname = (state.activeNativeTarget as? DnsTarget.Hostname)?.value,
+                        activeDnsHostname = state.activeResolver?.url?.takeIf { state.activeDohId != null } ?: (state.activeNativeTarget as? DnsTarget.Hostname)?.value,
                         scrollState = scroll,
                         scrollViewport = viewport,
                         onSelectionChanged = { id, selected -> onAction(DnsSettingsAction.Selected(id, selected)) },
                         onOrderCommitted = onReorder,
-                        onSetActive = { onAction(DnsSettingsAction.Activate(DnsTarget.Hostname(it.hostname), it.name)) },
-                        onEdit = { onAction(DnsSettingsAction.Edit(it.id)) },
+                        onSetActive = { entry ->
+                            val prefs = cc.skysparkle.sparkledns.Prefs(context)
+                            val requiresVpn = entry.dohProfileId != null || com.rbn.qtsettings.platform.dns.SparkleBridge.enabled(context) ||
+                                (!entry.isPredefined && prefs.transportChoice(entry.hostname) == cc.skysparkle.sparkledns.DnsTransport.DOH)
+                            val consent = if (requiresVpn) android.net.VpnService.prepare(context) else null
+                            if (consent != null) {
+                                pendingProfile = entry.id
+                                vpnPermission.launch(consent)
+                            } else onAction(DnsSettingsAction.Activate(DnsTarget.Hostname(entry.hostname, entry.dohProfileId), entry.name))
+                        },
+                        onEdit = { if (it.dohProfileId != null) onAction(DnsSettingsAction.EditDoh(it.dohProfileId)) else onAction(DnsSettingsAction.Edit(it.id)) },
                         onDelete = { onAction(DnsSettingsAction.Delete(it?.id)) },
                         onInfo = { infoId = it.id },
-                        canActivate = state.hasPermission
+                        canActivate = state.hasPermission,
+                        activeProfileId = state.activeDohId
                     )
                 }
                 if (!state.settings.toggleOff && !state.settings.toggleAuto && entries.none { it.isSelectedForCycle })
@@ -107,33 +128,7 @@ fun DnsProvidersScreen(
                 if (entries.any { it.isSelectedForCycle && it.hostname.isBlank() })
                     Text(stringResource(R.string.warning_hostname_blank), color = MaterialTheme.colorScheme.error)
             }
-            SettingsSection(title = stringResource(R.string.doh_profiles_title)) {
-                val status by DohVpnService.status.collectAsState()
-                val active by DohVpnService.active.collectAsState()
-                val editable = active == null && !DohVpnService.startingOrActive && status.isNotEmpty()
-                SettingsGroup(items = listOf(Unit), itemKey = { it }) {
-                    SettingsChoiceRow(
-                        title = stringResource(R.string.doh_profile_follow_native),
-                        selected = state.selectedDohId == null, enabled = editable,
-                        onClick = { onAction(DnsSettingsAction.SelectDoh(null)) }
-                    )
-                }
-                SettingsGroup(items = state.dohProfiles, itemKey = { it.id }) { profile ->
-                    val selected = state.selectedDohId == profile.id
-                    DnsHostnameRow(
-                        entry = DnsHostnameEntry(profile.id, profile.name, profile.url, false, selected, null),
-                        isActive = state.activeDohId == profile.id, isDragged = false, reorderEnabled = false,
-                        canMoveUp = false, canMoveDown = false,
-                        onSelectionChanged = { onAction(DnsSettingsAction.SelectDoh(if (it) profile.id else null)) },
-                        onSetActiveClicked = { onAction(DnsSettingsAction.SelectDoh(profile.id)) },
-                        onEditClicked = { onAction(DnsSettingsAction.EditDoh(profile.id)) },
-                        onDeleteClicked = { onAction(DnsSettingsAction.DeleteDoh(profile.id)) },
-                        onInfoClicked = {}, onMoveUp = {}, onMoveDown = {}, onMeasured = {},
-                        onDragStart = {}, onDrag = {}, onDragStopped = {}, onDragCancelled = {},
-                        canActivate = editable, canSelect = editable, canEdit = editable, independentDoh = true
-                    )
-                }
-            }
+
         }
         AppButton(stringResource(R.string.dns_add_custom_hostname_button), { onAction(DnsSettingsAction.Edit(null)) },
             Modifier.fillMaxWidth(), style = AppButtonStyle.Secondary, icon = Icons.Filled.Add)

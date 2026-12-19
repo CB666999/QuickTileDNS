@@ -75,8 +75,10 @@ class DnsEditorInstrumentedTest {
             compose.onAllNodes(hasSetTextAction()).assertCountEquals(2)
             compose.onNodeWithText(context.getString(R.string.dialog_save)).performClick()
             compose.runOnIdle {
-                assertEquals(before, store.read().providers)
                 val profile = prefs.dohProfiles().single { it.id !in existing }
+                val rows = store.read().providers
+                assertEquals(before, rows.filter { it.target.dohProfileId != profile.id })
+                assertEquals("https://resolver.example/dns-query", rows.single { it.target.dohProfileId == profile.id }.target.value)
                 assertEquals(profile.id, prefs.selectedDohId())
                 assertEquals("Independent DoH", prefs.selectedDohProvider()?.name)
                 assertEquals("https://resolver.example/dns-query", prefs.selectedDohProvider()?.url)

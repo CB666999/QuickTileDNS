@@ -129,8 +129,7 @@ class ShortcutActionActivity : ComponentActivity() {
     private fun run(request: ShortcutRequest, customEntry: DnsHostnameEntry?) {
         // Report only after policy and unlock checks, including pinned custom DNS actions.
         val shortcutId = request.shortcutId ?: customEntry?.let {
-            if (request.action == ACTION_DNS_DOH) ShortcutCatalog.getDohShortcutIdForDnsEntry(it)
-            else ShortcutCatalog.getShortcutIdForDnsEntry(it)
+            ShortcutCatalog.getShortcutIdForDnsEntry(it)
         }
         if (shortcutId != null) runCatching {
             getSystemService(android.content.pm.ShortcutManager::class.java)?.reportShortcutUsed(shortcutId)
@@ -145,22 +144,18 @@ class ShortcutActionActivity : ComponentActivity() {
             }
             return
         }
-        // Keep legacy shortcut IDs, but make known DNS choices explicitly DoT.
-        val hostnameAndName = when (request.action) {
-            ACTION_DNS_ADGUARD -> "dns.adguard-dns.com" to getString(R.string.shortcut_dns_adguard_short)
-            ACTION_DNS_CLOUDFLARE -> "one.one.one.one" to getString(R.string.shortcut_dns_cloudflare_short)
-            ACTION_DNS_QUAD9 -> "dns.quad9.net" to getString(R.string.shortcut_dns_quad9_short)
-            ACTION_DNS_CUSTOM, ACTION_DNS_DOH -> customEntry?.let { it.hostname to it.name }
+        val provider = when (request.action) {
+            ACTION_DNS_ADGUARD -> container.dnsSettingsStore.read().providers.find { it.id == "adguard_default" }
+            ACTION_DNS_CLOUDFLARE -> container.dnsSettingsStore.read().providers.find { it.id == "cloudflare_default" }
+            ACTION_DNS_QUAD9 -> container.dnsSettingsStore.read().providers.find { it.id == "quad9_default" }
+            ACTION_DNS_CUSTOM, ACTION_DNS_DOH -> customEntry?.let { row ->
+                container.dnsSettingsStore.read().providers.find { it.id == row.id }
+            }
             else -> null
         }
-        if (hostnameAndName != null) {
-            val (hostname, name) = hostnameAndName
-            val transport = if (request.action == ACTION_DNS_DOH) DnsTransport.DOH
-                else if (ResolverCatalog.standard(hostname) != null) DnsTransport.DOT else null
-            if (transport != null) {
-                executeTransport(hostname, name, transport)
-                return
-            }
+        if (provider != null) {
+            executeProvider(provider)
+            return
         }
         try {
             when (request.action) {
@@ -177,9 +172,11 @@ class ShortcutActionActivity : ComponentActivity() {
         }
     }
 
-    private fun executeTransport(hostname: String, name: String, transport: DnsTransport) {
+    private fun executeProvider(provider: com.rbn.qtsettings.feature.dns.domain.DnsProvider) {
         try {
-            val needsVpn = transport == DnsTransport.DOH || SparkleBridge.enabled(this)
+            val prefs = cc.skysparkle.sparkledns.Prefs(this)
+            val needsVpn = provider.target.dohProfileId != null || SparkleBridge.enabled(this) ||
+                (!provider.predefined && prefs.transportChoice(provider.target.value) == DnsTransport.DOH)
             val consent = if (needsVpn) VpnService.prepare(this) else null
             if (consent != null) {
                 waitingForVpnConsent = true
@@ -193,11 +190,10 @@ class ShortcutActionActivity : ComponentActivity() {
         }
         lifecycleScope.launch {
             try {
-                val result = SystemQuickActions.setActiveDnsTransport(this@ShortcutActionActivity, hostname, transport)
+                val result = SystemQuickActions.setActiveProvider(this@ShortcutActionActivity, provider.target, provider.predefined)
                 if (result == SystemQuickActionResult.SUCCESS) {
-                    val protocol = if (transport == DnsTransport.DOH) "DoH" else "DoT"
                     Toast.makeText(this@ShortcutActionActivity,
-                        getString(R.string.shortcut_toast_dns_hostname, "$name ($protocol)"), Toast.LENGTH_SHORT).show()
+                        getString(R.string.shortcut_toast_dns_hostname, provider.name), Toast.LENGTH_SHORT).show()
                     android.service.quicksettings.TileService.requestListeningState(this@ShortcutActionActivity,
                         android.content.ComponentName(this@ShortcutActionActivity, com.rbn.qtsettings.services.PrivateDnsTileService::class.java))
                 } else toast(R.string.shortcut_toast_action_failed)

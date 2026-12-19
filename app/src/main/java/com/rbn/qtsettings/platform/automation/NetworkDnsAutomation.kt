@@ -46,8 +46,11 @@ object NetworkDnsAutomation {
             if (resolveTarget(settings, detected) != target) return false
         }
         val config = Prefs(context)
-        val isDoh = target.mode == DNS_MODE_DOH
-        val profile = if (isDoh) config.dohProfiles().firstOrNull { it.id == target.hostname } else null
+        val aliasProfileId = if (target.mode == com.rbn.qtsettings.utils.Constants.DNS_MODE_ON)
+            com.rbn.qtsettings.app.AppStores.getInstance(context).dns.getAllDnsHostnamesBlocking()
+                .firstOrNull { it.nativeAlias == target.hostname && it.nativeAlias != null }?.dohProfileId else null
+        val isDoh = target.mode == DNS_MODE_DOH || aliasProfileId != null
+        val profile = if (isDoh) config.dohProfiles().firstOrNull { it.id == (aliasProfileId ?: target.hostname) } else null
         if (isDoh && (profile == null || VpnService.prepare(context) != null)) {
             Log.w(TAG, "Requested DoH profile or VPN permission unavailable; DNS unchanged")
             return false

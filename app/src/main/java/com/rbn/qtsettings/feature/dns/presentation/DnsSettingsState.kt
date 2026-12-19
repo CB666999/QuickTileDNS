@@ -15,7 +15,8 @@ data class DnsSettingsState(
     val dohProfiles: List<CustomServer> = emptyList(),
     val selectedDohId: String? = null,
     val activeResolver: DohProvider? = null,
-    val tunnelStatus: String? = null
+    val tunnelStatus: String? = null,
+    val unifiedRows: List<DnsHostnameEntry> = emptyList()
 ) {
     // Selection is not evidence that the route is active. The service reports
     // the actual resolver, including independent profiles with native DNS Off.
@@ -76,5 +77,5 @@ data class DnsMessage(val resource: Int, val argument: String? = null)
 /** Existing row model is retained until #116; resource metadata stays out of domain providers. */
 internal fun DnsProvider.toRowEntry() = DnsHostnameEntry(
     id, name, target.value, predefined, selectedForCycle,
-    if (predefined) DnsHostnamePolicy.defaultHostnames().find { it.id == id }?.descriptionResId else null
+    if (predefined) DnsHostnamePolicy.defaultHostnames().find { it.id == id }?.descriptionResId else null, target.dohProfileId
 )

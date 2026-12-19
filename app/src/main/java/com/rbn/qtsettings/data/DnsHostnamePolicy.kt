@@ -84,14 +84,18 @@ internal object DnsHostnamePolicy {
                     name = reconciledName.trim().take(MAX_HOSTNAME_DISPLAY_NAME_LENGTH),
                     hostname = storedHostname.trim().lowercase(Locale.ROOT),
                     isPredefined = false,
-                    descriptionResId = null
+                    descriptionResId = null,
+                    dohProfileId = null,
+                    nativeAlias = null
                 )
             } else {
                 storedEntry.copy(
                     id = reconciledId,
                     name = reconciledName,
                     isPredefined = false,
-                    descriptionResId = null
+                    descriptionResId = null,
+                    dohProfileId = null,
+                    nativeAlias = null
                 )
             }
         }

@@ -85,6 +85,33 @@ object SystemQuickActions {
         } == true) SystemQuickActionResult.SUCCESS else SystemQuickActionResult.FAILED
     }
 
+    internal suspend fun setActiveProvider(context: Context, target: DnsTarget.Hostname, predefined: Boolean = false): SystemQuickActionResult {
+        val prefs = Prefs(context)
+        if (target.dohProfileId != null) {
+            val profile = prefs.dohProfiles().firstOrNull { it.id == target.dohProfileId }
+                ?: return SystemQuickActionResult.INVALID_DNS_HOSTNAME
+            val result = dnsActions(context).set(target).toQuickActionResult()
+            if (result != SystemQuickActionResult.SUCCESS) return result
+            return if (withTimeoutOrNull(30_000L) {
+                while (DohVpnService.active.value?.url != profile.url || prefs.selectedDohId() != profile.id) delay(100)
+                true
+            } == true) SystemQuickActionResult.SUCCESS else SystemQuickActionResult.FAILED
+        }
+        // A custom provider keeps its saved protocol. Predefined entries keep the original native
+        // DNS / optional filter path, rather than exposing separate transport actions.
+        if (!predefined && prefs.transportChoice(target.value) == DnsTransport.DOH)
+            return setActiveDnsTransport(context, target.value, DnsTransport.DOH)
+        val result = dnsActions(context).set(target).toQuickActionResult()
+        if (result != SystemQuickActionResult.SUCCESS) return result
+        // Confirm the actual filter resolver when filtering was enabled.
+        if (!SparkleBridge.enabled(context)) return result
+        val expected = prefs.provider(target.value) ?: return SystemQuickActionResult.FAILED
+        return if (withTimeoutOrNull(30_000L) {
+            while (DohVpnService.active.value?.url != expected.url || prefs.selectedDohId() != null) delay(100)
+            true
+        } == true) SystemQuickActionResult.SUCCESS else SystemQuickActionResult.FAILED
+    }
+
     fun setDnsMode(context: Context, mode: String): SystemQuickActionResult {
         val actions = dnsActions(context)
         if (!actions.hasPermission()) return SystemQuickActionResult.PERMISSION_MISSING

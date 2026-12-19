@@ -50,7 +50,7 @@ object ShortcutCatalog {
      * The old IDs remain stable for installed/pinned DoT shortcuts.
      */
     fun getDohShortcutIdForDnsEntry(entry: DnsHostnameEntry): String? =
-        ResolverCatalog.standard(entry.hostname)?.let { "$DOH_DNS_SHORTCUT_PREFIX${entry.id}" }
+        null
 
     const val DOH_DNS_SHORTCUT_PREFIX = "dns_doh_"
 
@@ -61,7 +61,12 @@ object ShortcutCatalog {
     }
 
     fun migrateLegacyShortcutIds(shortcutIds: Set<String>): Set<String> {
-        return shortcutIds.map { shortcutId -> legacyShortcutIdMap[shortcutId] ?: shortcutId }
+        return shortcutIds.map { shortcutId ->
+            if (shortcutId.startsWith(DOH_DNS_SHORTCUT_PREFIX)) {
+                val entryId = shortcutId.removePrefix(DOH_DNS_SHORTCUT_PREFIX)
+                predefinedDnsShortcutIdMap[entryId] ?: createCustomDnsShortcutId(entryId)
+            } else legacyShortcutIdMap[shortcutId] ?: shortcutId
+        }
             .toSet()
     }
 

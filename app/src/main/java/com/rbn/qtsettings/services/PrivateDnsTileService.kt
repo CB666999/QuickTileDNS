@@ -311,6 +311,7 @@ class PrivateDnsTileService : TileService() {
                 DNS_MODE_ON -> persisted.hostname?.let { host ->
                     names().find { it.hostname == host }?.name ?: host
                 } ?: context.getString(R.string.on_state)
+                com.rbn.qtsettings.utils.Constants.DNS_MODE_DOH -> names().find { it.dohProfileId == persisted.hostname }?.name ?: "DoH"
                 else -> persisted.mode
             }
             Toast.makeText(context, context.getString(R.string.dns_state_reverted_to, readable),
@@ -342,6 +343,7 @@ class PrivateDnsTileService : TileService() {
                 }
             }
 
+            com.rbn.qtsettings.utils.Constants.DNS_MODE_DOH -> dnsStore.getAllDnsHostnamesBlocking().find { it.dohProfileId == hostname }?.name ?: "DoH"
             else -> mode
         }
     }

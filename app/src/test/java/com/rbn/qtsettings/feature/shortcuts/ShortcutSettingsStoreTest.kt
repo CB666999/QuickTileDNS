@@ -27,14 +27,14 @@ class ShortcutSettingsStoreTest {
         store = ShortcutSettingsStore(prefs, providers, publisher)
     }
 
-    @Test fun dohHasIndependentExposureAndRemovedProviderCannotExecute() {
-        val next = custom.copy(hostname = "abc123.dns.nextdns.io")
+    @Test fun unifiedProfileExposureAndRemovedProviderCannotExecute() {
+        val next = custom.copy(hostname = "https://dns.nextdns.io/abc123", dohProfileId = "profile")
         providers.value = listOf(next)
         store.reconcileProviders()
-        val dot = ShortcutCatalog.getShortcutIdForDnsEntry(next)
-        val doh = requireNotNull(ShortcutCatalog.getDohShortcutIdForDnsEntry(next))
+        val doh = ShortcutCatalog.getShortcutIdForDnsEntry(next)
         assertTrue(store.setShortcutExposureEnabled(doh, true))
-        assertFalse(store.canExecuteShortcutId(dot))
+        assertTrue(store.canExecuteShortcutId(doh))
+        assertEquals(next, store.resolveCustomDnsShortcutEntry(next.id))
         assertEquals(next.hostname, store.resolveDohShortcutEntry(next.id)?.hostname)
         assertTrue(store.setShortcutFavorite(doh, true))
         assertTrue(store.setShortcutExposureEnabled(doh, false))

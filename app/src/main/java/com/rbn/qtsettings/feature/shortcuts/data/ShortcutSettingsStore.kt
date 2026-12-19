@@ -152,6 +152,7 @@ class ShortcutSettingsStore(
         val availableIds = availableShortcutIds()
         _favoriteShortcutIds.value = normalizeFavoriteIds(
             storedFavoriteIds
+                ?.let(ShortcutCatalog::migrateLegacyShortcutIds)
                 ?.intersect(availableIds)
                 ?.intersect(_enabledShortcutIds.value)
                 ?: emptySet()
@@ -236,7 +237,7 @@ class ShortcutSettingsStore(
 
     fun resolveDohShortcutEntry(entryId: String?): DnsHostnameEntry? {
         val entry = providers.value.firstOrNull { it.id == entryId } ?: return null
-        val id = ShortcutCatalog.getDohShortcutIdForDnsEntry(entry) ?: return null
+        val id = ShortcutCatalog.getShortcutIdForDnsEntry(entry)
         return entry.takeIf { canExecuteShortcutId(id) }
     }
 

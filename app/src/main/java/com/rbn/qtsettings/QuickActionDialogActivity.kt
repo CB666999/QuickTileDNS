@@ -296,8 +296,8 @@ class QuickActionDialogActivity : ComponentActivity() {
         executing = true
         lifecycleScope.launch {
             try {
-                val result = SystemQuickActions.setActiveDnsTransport(
-                    this@QuickActionDialogActivity, kind.entry.target.value, kind.transport
+                val result = SystemQuickActions.setActiveProvider(
+                    this@QuickActionDialogActivity, kind.entry.target, kind.entry.predefined
                 )
                 handleDnsActionResult(result, getString(R.string.shortcut_toast_dns_hostname,
                     "${kind.entry.name} (${if (kind.transport == DnsTransport.DOH) "DoH" else "DoT"})"))

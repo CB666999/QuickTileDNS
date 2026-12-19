@@ -69,10 +69,7 @@ fun AutomationRoot(
         dnsHostnameOnMobile = dnsHostnameOnMobile
     )
     val context = LocalContext.current
-    val choices = dnsHostnames + cc.skysparkle.sparkledns.Prefs(context).dohProfiles().map { profile ->
-        DnsHostnameEntry(id = "doh_" + profile.id, name = profile.label + " (DoH)",
-            hostname = profile.url, isSelectedForCycle = false, dohProfileId = profile.id)
-    }
+    val choices = dnsHostnames
     var pendingDoh by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<Pair<Boolean, String?>?>(null) }
     val consentLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()

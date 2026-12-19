@@ -13,7 +13,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /** Owns the unchanged DNS preference keys and legacy hostname JSON. */
-class DnsSettingsStore(private val sharedPreferences: SharedPreferences) : DnsSettingsSource {
+class DnsSettingsStore(private val sharedPreferences: SharedPreferences, private val resolverPrefs: cc.skysparkle.sparkledns.Prefs? = null) : DnsSettingsSource {
     private val gson = Gson()
     var onProvidersChanged: () -> Unit = {}
     // DNS Settings
@@ -66,15 +66,65 @@ class DnsSettingsStore(private val sharedPreferences: SharedPreferences) : DnsSe
     fun getDnsListSortModeBlocking() = DnsListSortMode.fromPersistedValue(sharedPreferences.getString(KEY_DNS_LIST_SORT_MODE, null))
     fun manualEntries(): List<DnsHostnameEntry> = readManualDnsHostnamesBlocking()
     override fun setSelected(id: String, selected: Boolean) {
-        dnsHostnames.value.find { it.id == id }?.let { updateDnsHostnameEntry(it.copy(isSelectedForCycle = selected)) }
+        dnsHostnames.value.find { it.id == id }?.let {
+            val profile = it.dohProfileId
+            if (profile != null) {
+                sharedPreferences.edit { putBoolean("doh_cycle:$profile", selected) }
+                refreshDohProfiles()
+            } else updateDnsHostnameEntry(it.copy(isSelectedForCycle = selected))
+        }
     }
     override fun edit(id: String, name: String, hostname: String) {
-        dnsHostnames.value.find { it.id == id && !it.isPredefined }?.let { updateDnsHostnameEntry(it.copy(name = name, hostname = hostname)) }
+        dnsHostnames.value.find { it.id == id && !it.isPredefined && it.dohProfileId == null }?.let { updateDnsHostnameEntry(it.copy(name = name, hostname = hostname)) }
     }
     override fun setManualOrder(manual: Boolean) = setDnsListSortMode(if (manual) DnsListSortMode.MANUAL else DnsListSortMode.ALPHABETICAL)
     override fun reorder(ids: List<String>) = reorderDnsHostnames(ids)
     override fun add(name: String, hostname: String) = addCustomDnsHostname(name, hostname)
-    override fun delete(id: String) = deleteCustomDnsHostname(id)
+    override fun delete(id: String) {
+        val entry = dnsHostnames.value.firstOrNull { it.id == id } ?: return
+        val profile = entry.dohProfileId
+        if (profile != null) {
+            if (cc.skysparkle.sparkledns.DohVpnService.startingOrActive) return
+            if (resolverPrefs?.deleteDohProfile(profile) != true) return
+            deleteCustomDnsHostname(id)
+            refreshDohProfiles()
+        } else deleteCustomDnsHostname(id)
+    }
+
+    override fun refreshDohProfiles() {
+        publishEffectiveDnsHostnames()
+        publishState()
+        onProvidersChanged()
+    }
+
+    /** Profiles retain their own storage and identity; no HTTPS URL is stored as a native hostname. */
+    private fun unifiedEntries(native: List<DnsHostnameEntry>, mode: DnsListSortMode): List<DnsHostnameEntry> {
+        val prefs = resolverPrefs ?: return DnsHostnamePolicy.sort(native, mode)
+        val remaining = prefs.dohProfiles().toMutableList()
+        val rows = native.map { entry ->
+            val match = if (!entry.isPredefined) {
+                val pairedId = sharedPreferences.getString("doh_pair:${entry.id}", null)
+                remaining.firstOrNull { it.id == pairedId } ?: remaining.firstOrNull {
+                    it.label.equals(entry.name, ignoreCase = true) && prefs.httpsProvider(entry.hostname)?.url == it.url
+                }
+            } else null
+            if (match == null) entry else {
+                remaining.remove(match)
+                if (sharedPreferences.getString("doh_pair:${entry.id}", null) != match.id)
+                    sharedPreferences.edit { putString("doh_pair:${entry.id}", match.id) }
+                entry.copy(name = match.label, hostname = match.url, dohProfileId = match.id, nativeAlias = entry.hostname,
+                    isSelectedForCycle = sharedPreferences.getBoolean("doh_cycle:${match.id}", true))
+            }
+        } + remaining.map { profile ->
+            DnsHostnameEntry(id = "doh_" + profile.id, name = profile.label, hostname = profile.url,
+                isSelectedForCycle = sharedPreferences.getBoolean("doh_cycle:${profile.id}", true),
+                dohProfileId = profile.id)
+        }
+        if (mode != DnsListSortMode.MANUAL) return DnsHostnamePolicy.sort(rows, mode)
+        val order = sharedPreferences.getString("dns_unified_order", "").orEmpty().split(',')
+        val ranks = order.withIndex().associate { it.value to it.index }
+        return rows.sortedBy { ranks[it.id] ?: Int.MAX_VALUE }
+    }
 
     /** Joins the validated cross-feature backup transaction without changing the schema. */
     fun writeTo(editor: SharedPreferences.Editor, backup: DnsSettingsBackup) {
@@ -138,10 +188,7 @@ class DnsSettingsStore(private val sharedPreferences: SharedPreferences) : DnsSe
     }
 
     private fun publishEffectiveDnsHostnames() {
-        _dnsHostnames.value = DnsHostnamePolicy.sort(
-            hostnames = manualDnsHostnames,
-            mode = _dnsListSortMode.value
-        )
+        _dnsHostnames.value = unifiedEntries(manualDnsHostnames, _dnsListSortMode.value)
     }
 
     private fun loadDnsHostnames() {
@@ -192,6 +239,7 @@ class DnsSettingsStore(private val sharedPreferences: SharedPreferences) : DnsSe
     }
 
     fun updateDnsHostnameEntry(updatedEntry: DnsHostnameEntry) {
+        if (updatedEntry.dohProfileId != null) return
         val currentList = manualDnsHostnames.toMutableList()
         val index = currentList.indexOfFirst { it.id == updatedEntry.id }
         if (index != -1) {
@@ -234,8 +282,20 @@ class DnsSettingsStore(private val sharedPreferences: SharedPreferences) : DnsSe
 
     fun reorderDnsHostnames(orderedIds: List<String>): Boolean {
         if (_dnsListSortMode.value != DnsListSortMode.MANUAL) return false
-        if (orderedIds.size != manualDnsHostnames.size) return false
+        if (orderedIds.size != dnsHostnames.value.size || orderedIds.toSet() != dnsHostnames.value.map { it.id }.toSet()) return false
         if (orderedIds.toSet().size != orderedIds.size) return false
+        if (resolverPrefs != null) {
+            sharedPreferences.edit { putString("dns_unified_order", orderedIds.joinToString(",")) }
+            val nativeIds = manualDnsHostnames.map { it.id }.toSet()
+            val nativeOrder = orderedIds.filter { it in nativeIds }
+            if (nativeOrder.size == nativeIds.size) {
+                val byId = manualDnsHostnames.associateBy { it.id }
+                manualDnsHostnames = nativeOrder.map { byId.getValue(it) }
+                saveDnsHostnamesInternal()
+            }
+            refreshDohProfiles()
+            return true
+        }
 
         val entriesById = manualDnsHostnames.associateBy { it.id }
         if (entriesById.size != manualDnsHostnames.size || orderedIds.toSet() != entriesById.keys) {
@@ -259,10 +319,7 @@ class DnsSettingsStore(private val sharedPreferences: SharedPreferences) : DnsSe
 
     fun getAllDnsHostnamesBlocking(): List<DnsHostnameEntry> {
         val manualHostnames = readManualDnsHostnamesBlocking()
-        return DnsHostnamePolicy.sort(
-            hostnames = manualHostnames,
-            mode = getDnsListSortModeBlocking()
-        )
+        return unifiedEntries(manualHostnames, getDnsListSortModeBlocking())
     }
 
     private fun readManualDnsHostnamesBlocking(): List<DnsHostnameEntry> {

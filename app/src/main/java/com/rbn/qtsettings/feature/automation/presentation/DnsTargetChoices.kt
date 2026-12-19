@@ -48,7 +48,8 @@ internal fun DnsTargetChoices(mode: String, hostname: String?, providers: List<D
             else -> providers.first { it.id == key }.let { provider ->
                 val targetMode = if (provider.dohProfileId != null) com.rbn.qtsettings.utils.Constants.DNS_MODE_DOH else DNS_MODE_ON
                 val targetValue = provider.dohProfileId ?: provider.hostname
-                SettingsChoiceRow(provider.name, mode == targetMode && hostname == targetValue,
+                SettingsChoiceRow(provider.name, (mode == targetMode && hostname == targetValue) ||
+                    (mode == DNS_MODE_ON && provider.nativeAlias != null && hostname == provider.nativeAlias),
                     { onTarget(targetMode, targetValue) }, Modifier.testTag("automation_target_${provider.id}"),
                     summary = provider.hostname,
                     icon = ImageVector.vectorResource(when (provider.hostname) {
