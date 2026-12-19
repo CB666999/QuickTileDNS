@@ -89,6 +89,12 @@ def restored_dns(metrics, phases=("baseline", "stop", "client-loss")):
 def report(native_control=False):
     capture = Path("/tmp/quicktile.pcap").read_bytes()
     print("Capture bytes:", len(capture), "control markers:", capture.count(b"qt-control-"))
+    # Count synthetic cleartext indicators even when an earlier failing device
+    # test did not reach the end control. A missing control remains a hard failure.
+    lowered = capture.lower()
+    print("Capture synthetic DNS markers:",
+          {prefix.decode(): lowered.count(prefix) for prefix in
+           (b"qt-upstream-", b"qt-local-", b"qt-load-", b"qt-ipv6-egress")})
     check_capture(capture)
     # Native DNS handshake counters, including failed runs; do not treat these
     # counters as proof of encryption/validation or change the acceptance criteria.

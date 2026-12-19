@@ -394,24 +394,50 @@ class SparkleDnsInstrumentedTest {
             if (remaining > 0) SystemClock.sleep(remaining)
             assertRoute()
             val name = "qt-upstream-${java.util.UUID.randomUUID()}.example.org"
-            val result = CompletableFuture<Int>()
-            val cancel = android.os.CancellationSignal()
+            fun queryOn(network: android.net.Network?, domain: String): Int {
+                val result = CompletableFuture<Int>()
+                val cancel = android.os.CancellationSignal()
+                try {
+                    DnsResolver.getInstance().query(
+                        network, domain, DnsResolver.TYPE_A,
+                        DnsResolver.FLAG_NO_CACHE_LOOKUP or DnsResolver.FLAG_NO_CACHE_STORE,
+                        Executor { it.run() }, cancel, object : DnsResolver.Callback<List<InetAddress>> {
+                            override fun onAnswer(answer: List<InetAddress>, rcode: Int) { result.complete(rcode) }
+                            override fun onError(error: DnsResolver.DnsException) { result.completeExceptionally(error) }
+                        }
+                    )
+                    return result.get(15, TimeUnit.SECONDS)
+                } finally { cancel.cancel() }
+            }
+            fun matching(domain: String) = QueryLog.snapshot().filter { it.domain == domain }
+            fun summary(domain: String) = matching(domain).joinToString(",") {
+                "type=${it.type},status=${it.status},rcode=${it.rcode}," +
+                    "providerMatches=${it.resolver == provider.name},doh=${it.protocol.equals("DoH", true)}"
+            }.ifEmpty { "no tunnel log entry" }
+            val rcode = queryOn(null, name)
+            assertTrue("Unexpected response for synthetic DNS query $index", rcode in listOf(0, 3))
             try {
-                DnsResolver.getInstance().query(
-                    null, name, DnsResolver.TYPE_A,
-                    DnsResolver.FLAG_NO_CACHE_LOOKUP or DnsResolver.FLAG_NO_CACHE_STORE,
-                    Executor { it.run() }, cancel, object : DnsResolver.Callback<List<InetAddress>> {
-                        override fun onAnswer(answer: List<InetAddress>, rcode: Int) { result.complete(rcode) }
-                        override fun onError(error: DnsResolver.DnsException) { result.completeExceptionally(error) }
+                awaitState("System DNS query $index did not reach selected encrypted resolver") {
+                    matching(name).any {
+                        it.type == DnsResolver.TYPE_A && it.status == QueryStatus.OK &&
+                            it.resolver == provider.name && it.protocol.equals("DoH", ignoreCase = true)
                     }
-                )
-                assertTrue("Unexpected response for synthetic DNS query $index", result.get(15, TimeUnit.SECONDS) in listOf(0, 3))
-            } finally { cancel.cancel() }
-            awaitState("System DNS query $index did not reach selected encrypted resolver") {
-                QueryLog.snapshot().any {
-                    it.domain == name && it.type == DnsResolver.TYPE_A && it.status == QueryStatus.OK &&
-                        it.resolver == provider.name && it.protocol.equals("DoH", ignoreCase = true)
                 }
+            } catch (failure: AssertionError) {
+                // Diagnose without replacing the failing unbound/default-network query.
+                // All probe names are synthetic; emit only result categories, never profile URLs.
+                val original = summary(name)
+                val boundName = "qt-upstream-${java.util.UUID.randomUUID()}.example.org"
+                val boundRcode = runCatching { queryOn(network, boundName) }.getOrNull()
+                val nativeName = "qt-upstream-${java.util.UUID.randomUUID()}.example.org"
+                val nativeResult = runCatching { InetAddress.getAllByName(nativeName) }.isSuccess
+                val diagnostic = "defaultRcode=$rcode defaultLog=$original; " +
+                    "boundRcode=$boundRcode boundLog=${summary(boundName)}; " +
+                    "inetLookup=$nativeResult inetLog=${summary(nativeName)}; " +
+                    "activeVpn=${cm.activeNetwork == network}, " +
+                    "routeProbe=${DohVpnService.checkSystemRoute()}, recording=${QueryLog.recording}"
+                android.util.Log.e("QtAudit", diagnostic)
+                throw AssertionError(diagnostic, failure)
             }
             assertRoute()
             if (index % 10 == 0) assertAuditLocalBlock("sustained-$index.$localDomain")
@@ -546,8 +572,7 @@ class SparkleDnsInstrumentedTest {
             awaitState("Local block missing from history") {
                 QueryLog.snapshot().any { it.domain == domain && it.status == QueryStatus.BLOCKED }
             }
-            if (weekly && transport == DnsTransport.DOH) sustainedDohAudit(cm, domain)
-            if (weekly) weeklyProbe(dns, domain)
+            if (weekly) weeklyProbe(dns, domain, if (transport == DnsTransport.DOH) cm else null)
             SparkleBridge.setEnabled(app, false)
             val stopStarted = SystemClock.elapsedRealtime()
             assertTrue(SparkleBridge.stop(app))
@@ -745,7 +770,7 @@ class SparkleDnsInstrumentedTest {
         fail("No uncached strict DNS answer after $phase within 30 seconds (attempts=$attempt)")
     }
 
-    private fun weeklyProbe(dns: InetAddress, domain: String) {
+    private fun weeklyProbe(dns: InetAddress, domain: String, sustainedNetwork: ConnectivityManager? = null) {
         // Real emulator-to-host traffic proves that IPv4 works and the capture is live.
         java.net.Socket().use { socket ->
             socket.soTimeout = 5000
@@ -753,6 +778,7 @@ class SparkleDnsInstrumentedTest {
             socket.getOutputStream().write("qt-control-start".toByteArray())
             assertEquals(42, socket.getInputStream().read())
         }
+        sustainedNetwork?.let { sustainedDohAudit(it, domain) }
         val ipv6 = InetAddress.getByName("2001:db8::17")
         val sent = try {
             DatagramSocket().use {
