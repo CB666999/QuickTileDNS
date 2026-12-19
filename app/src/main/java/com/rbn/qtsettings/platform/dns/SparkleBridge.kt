@@ -102,6 +102,15 @@ internal object SparkleBridge {
 
     @Synchronized fun activeRequestId(context: Context) = if (stopRequested) null else requestId(context)
 
+    /** A pending/revalidating session is still the requested provider. Repeated network
+     * callbacks must not tear it down simply because active (verified route) is null. */
+    @Synchronized fun independentRequestMatches(context: Context, profileId: String, url: String): Boolean {
+        if (activeRequestId(context) == null || Prefs(context).selectedDohId() != profileId) return false
+        val store = prefs(context)
+        return store.getString("requestDohId", null) == profileId &&
+            store.getString("requestDohUrl", null) == url
+    }
+
     /** Restore native DNS before releasing the TUN. Lease cleanup can follow its closure. */
     @Synchronized fun stopped(context: Context, id: String?, releaseLease: Boolean = true): Boolean {
         if (id == requestId(context)) {
@@ -238,7 +247,7 @@ internal object SparkleBridge {
             return false
         }
         restoreFailed.value = false
-        if (forget) prefs(context).edit { remove("requested").remove("requestId").remove("standaloneMode") }
+        if (forget) prefs(context).edit { remove("requested").remove("requestId").remove("standaloneMode").remove("requestDohId").remove("requestDohUrl") }
         return true
     }
 
@@ -249,7 +258,7 @@ internal object SparkleBridge {
             return true
         }
         if (nativeApplied) {
-            if (!prefs(context).commitChecked { remove("requested").remove("requestId").remove("standaloneMode") }) return false
+            if (!prefs(context).commitChecked { remove("requested").remove("requestId").remove("standaloneMode").remove("requestDohId").remove("requestDohUrl") }) return false
             RecoveryLease.release(context)
             restoreFailed.value = false
         } else if (!active) {
@@ -290,7 +299,8 @@ internal object SparkleBridge {
         if (strictConfigured(context)) return start(context, host(context) ?: return false)
         val nativeMode = currentNonStrictMode(context)
         if (nativeMode != DNS_MODE_OFF && nativeMode != "opportunistic") return false
-        if (standaloneStillSelected(context) && DohVpnService.active.value == provider) return true
+        val profileId = config.selectedDohId() ?: return false
+        if (standaloneStillSelected(context) && independentRequestMatches(context, profileId, provider.url)) return true
         if (DohVpnService.startingOrActive || requestId(context) != null) return false
         cancelNativeRevalidation()
         val started = runCatching {
@@ -299,6 +309,7 @@ internal object SparkleBridge {
             if (!prefs(context).commitChecked {
                     remove("requested").putBoolean("keepStrict", false)
                         .putString("standaloneMode", nativeMode).putString("requestId", id)
+                        .putString("requestDohId", profileId).putString("requestDohUrl", provider.url)
                 }) return@runCatching false
             context.startForegroundService(Intent(context, DohVpnService::class.java)
                 .setAction(DohVpnService.ACTION_START)) != null
@@ -316,12 +327,21 @@ internal object SparkleBridge {
         if (strict && (!strictConfigured(context) || host(context) != hostname)) return false
         val requiredMode = if (strict) DNS_MODE_ON else DNS_MODE_OFF
         if (owns(context) && mode(context) == requiredMode && DohVpnService.active.value == provider) return true
+        if (owns(context) && (mode(context) == DNS_MODE_ON || mode(context) == DNS_MODE_OFF) &&
+            activeRequestId(context) != null &&
+            prefs(context).getString("requestDohId", null) == config.selectedDohId() &&
+            prefs(context).getString("requestDohUrl", null) == provider.url) return true
         val started = runCatching {
             if (VpnService.prepare(context) != null || VpnDetectionUtils.isVpnActive(context)) return@runCatching false
             config.select(hostname)
             val requestId = java.util.UUID.randomUUID().toString()
             // Persist ownership before the service can change global settings.
-            if (!prefs(context).commitChecked { remove("standaloneMode").putBoolean("keepStrict", strict).putString("requested", hostname).putString("requestId", requestId) }) return@runCatching false
+            if (!prefs(context).commitChecked {
+                    remove("standaloneMode").putBoolean("keepStrict", strict)
+                        .putString("requested", hostname).putString("requestId", requestId)
+                        .putString("requestDohId", config.selectedDohId())
+                        .putString("requestDohUrl", provider.url)
+                }) return@runCatching false
             context.startForegroundService(Intent(context, DohVpnService::class.java)
                 .setAction(DohVpnService.ACTION_START)) != null
         }.getOrDefault(false)

@@ -38,9 +38,7 @@ class AndroidDnsSystemGateway(context: Context) : DnsSystemGateway {
             if (android.net.VpnService.prepare(context) != null ||
                 com.rbn.qtsettings.platform.automation.VpnDetectionUtils.isVpnActive(context)) return false
             // A visible old resolver is not an active selection if its stop is pending.
-            if (prefs.selectedDohId() == profileId &&
-                cc.skysparkle.sparkledns.DohVpnService.active.value?.url == profile.url &&
-                SparkleBridge.activeRequestId(context) != null) {
+            if (SparkleBridge.independentRequestMatches(context, profileId, profile.url)) {
                 ++switchGeneration
                 return true
             }

@@ -104,6 +104,7 @@ class SparkleDnsInstrumentedTest {
 
     @Test fun unifiedNamedProfileSwitchesWithNativeProviderAndRetainsLocalFilter() {
         assumeTrue(Build.HARDWARE in setOf("ranchu", "goldfish"))
+        val cm = requireNotNull(app.getSystemService(ConnectivityManager::class.java))
         val resolver = app.contentResolver
         val oldMode = Settings.Global.getString(resolver, PRIVATE_DNS_MODE)
         val oldHost = Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER)
@@ -128,6 +129,23 @@ class SparkleDnsInstrumentedTest {
             val named = DnsTarget.Hostname("https://dns.nextdns.io/abc123", id)
             val native = DnsTarget.Hostname("dns.quad9.net")
             assertTrue(prefs.setTransport(native.value, DnsTransport.DOT))
+            val gateway = AndroidDnsSystemGateway(app)
+            val auditStorage = app.getSharedPreferences("audit-repeat-doh", android.content.Context.MODE_PRIVATE)
+            auditStorage.edit().clear().commit()
+            val automation = com.rbn.qtsettings.feature.automation.data.AutomationSettingsStore(auditStorage)
+            automation.setNetworkTypeDetectionEnabled(true)
+            automation.setNetworkDnsTarget(false, com.rbn.qtsettings.utils.Constants.DNS_MODE_DOH, id)
+            // Repeated same-profile requests can arrive before route validation.
+            // Their request ID must not be retired or replaced.
+            assertTrue(gateway.apply(named))
+            val request = requireNotNull(SparkleBridge.activeRequestId(app))
+            repeat(3) {
+                assertTrue(gateway.apply(named))
+                assertTrue(com.rbn.qtsettings.platform.automation.NetworkDnsAutomation.apply(app, automation,
+                    com.rbn.qtsettings.data.DetectedNetworkState(com.rbn.qtsettings.utils.Constants.NETWORK_TYPE_MOBILE)))
+                assertEquals(request, SparkleBridge.activeRequestId(app))
+            }
+            auditStorage.edit().clear().commit()
             assertEquals(SystemQuickActionResult.SUCCESS, kotlinx.coroutines.runBlocking {
                 SystemQuickActions.setActiveProvider(app, named)
             })

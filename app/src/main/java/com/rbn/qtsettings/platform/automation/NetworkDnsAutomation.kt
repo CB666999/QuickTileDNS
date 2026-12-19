@@ -56,7 +56,7 @@ object NetworkDnsAutomation {
             return false
         }
         if (isDoh && VpnDetectionUtils.isVpnActive(context)) return false
-        if (isDoh && config.selectedDohId() == profile?.id && DohVpnService.active.value?.url == profile?.url) return true
+        if (profile != null && SparkleBridge.independentRequestMatches(context, profile.id, profile.url)) return true
         // Changing a running resolver requires closing its session before selecting another.
         // Never start a second VPN or write a DoH identifier into Android's hostname setting.
         val replacingIndependent = config.selectedDohId() != null
