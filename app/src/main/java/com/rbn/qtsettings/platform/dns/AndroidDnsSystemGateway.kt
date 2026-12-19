@@ -37,8 +37,13 @@ class AndroidDnsSystemGateway(context: Context) : DnsSystemGateway {
             val profile = prefs.dohProfiles().firstOrNull { it.id == profileId } ?: return false
             if (android.net.VpnService.prepare(context) != null ||
                 com.rbn.qtsettings.platform.automation.VpnDetectionUtils.isVpnActive(context)) return false
+            // A visible old resolver is not an active selection if its stop is pending.
             if (prefs.selectedDohId() == profileId &&
-                cc.skysparkle.sparkledns.DohVpnService.active.value?.url == profile.url) return true
+                cc.skysparkle.sparkledns.DohVpnService.active.value?.url == profile.url &&
+                SparkleBridge.activeRequestId(context) != null) {
+                ++switchGeneration
+                return true
+            }
         }
         val hostTarget = (target as? DnsTarget.Hostname)?.takeIf { it.dohProfileId == null }
         val customDoh = hostTarget != null && prefs.transportChoice(hostTarget.value) == cc.skysparkle.sparkledns.DnsTransport.DOH &&
@@ -46,8 +51,11 @@ class AndroidDnsSystemGateway(context: Context) : DnsSystemGateway {
         if (customDoh && (android.net.VpnService.prepare(context) != null ||
             com.rbn.qtsettings.platform.automation.VpnDetectionUtils.isVpnActive(context))) return false
         val token = ++switchGeneration
-        // End the previous owned resolver before changing the profile selection.
-        if ((profileId != null || prefs.selectedDohId() != null) &&
+        // Off/Auto are explicit native selections, not another VPN resolver.
+        // Commit them synchronously and discard the old recovery ownership so a
+        // delayed VPN-release callback cannot restore the borrowed hostname.
+        // Only provider-to-provider switches need to wait for the TUN to close.
+        if (target is DnsTarget.Hostname && (profileId != null || prefs.selectedDohId() != null) &&
             (cc.skysparkle.sparkledns.DohVpnService.startingOrActive || SparkleBridge.requestId(context) != null)) {
             if (!SparkleBridge.stop(context)) return false
             handler.postDelayed({ finishSwitch(target, token, 0) }, 100)

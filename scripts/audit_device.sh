@@ -17,8 +17,11 @@ case "${1:?audit lane missing}" in
     adb shell cmd connectivity airplane-mode disable
     adb emu gsm voice home
     adb emu gsm data home
+    # Keep both physical interfaces available. The provider audit checks DNS
+    # protocols, not a forced cellular transition (covered by the handover lane).
+    # In particular do not remove a working Wi-Fi route before cellular is ready.
     adb shell svc data enable
-    adb shell svc wifi disable
+    adb shell svc wifi enable
     sleep 12
     ;;
   handover)
@@ -26,6 +29,12 @@ case "${1:?audit lane missing}" in
     adb shell cmd connectivity airplane-mode disable
     adb emu gsm voice home
     adb emu gsm data home
+    # Start with a real Wi-Fi association on the disposable AOSP emulator.
+    adb shell svc wifi enable
+    adb shell svc data enable
+    adb shell cmd wifi connect-network AndroidWifi open
+    sleep 12
+    adb shell cmd wifi status
     ;;
   *) exit 2 ;;
 esac
@@ -33,7 +42,19 @@ collect_metrics() {
     # Only fixed synthetic audit identifiers, not full logcat or network addresses.
     adb logcat -d -s QtAudit:I | grep -E 'provider=[1-4] protocol=(DOT|DOH) round=[12] routeAndDns=ok|handoverRound=[12] mobileDohWifiOff=ok' > audit/extended-metrics.txt || true
 }
-trap collect_metrics EXIT
+collect_exit() {
+    local rc=$?
+    collect_metrics
+    if (( rc != 0 )); then
+        # These are disposable emulators; record system crashes and routing state
+        # before the runner destroys the device. Never convert failures to passes.
+        adb logcat -d -b crash > audit/emulator-crashes.txt || true
+        adb logcat -d -s AndroidRuntime:E ConnectivityService:I NetworkMonitor:I > audit/emulator-network.txt || true
+        cat audit/emulator-crashes.txt audit/emulator-network.txt 2>/dev/null || true
+    fi
+    return "$rc"
+}
+trap collect_exit EXIT
 timeout 2400 adb shell am instrument -w -e extendedAudit true -e class "$classes" "$runner" | tee audit/extended-instrumentation.txt
 grep -Eq '^OK \([1-9][0-9]* tests?\)' audit/extended-instrumentation.txt
 collect_metrics

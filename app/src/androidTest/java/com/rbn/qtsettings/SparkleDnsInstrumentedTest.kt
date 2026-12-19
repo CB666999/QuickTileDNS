@@ -148,8 +148,14 @@ class SparkleDnsInstrumentedTest {
             assertTrue(DohVpnService.checkSystemRoute())
             assertAuditLocalBlock("third.$domain")
             assertEquals(SystemQuickActionResult.SUCCESS, SystemQuickActions.setDnsMode(app, "off"))
-            awaitState("Unified profile did not stop") { !DohVpnService.startingOrActive }
+            assertEquals("Off must be committed before returning success", "off",
+                Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
+            assertNull(prefs.selectedDohId())
+            awaitState("Unified profile did not stop") {
+                !DohVpnService.startingOrActive && SparkleBridge.requestId(app) == null
+            }
             assertEquals("off", Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
+            assertEquals(DnsTarget.Off, AndroidDnsSystemGateway(app).read())
         } finally {
             SparkleBridge.stop(app)
             awaitState("Unified VPN cleanup") { !DohVpnService.startingOrActive }
@@ -267,7 +273,15 @@ class SparkleDnsInstrumentedTest {
         fun awaitPhysical(transport: Int, absent: Int) {
             val deadline = SystemClock.elapsedRealtime() + 45000
             while (!physical(transport) || physical(absent)) {
-                assertTrue("Expected physical network did not become available", SystemClock.elapsedRealtime() < deadline)
+                if (SystemClock.elapsedRealtime() >= deadline) {
+                    val state = cm.allNetworks.mapNotNull { cm.getNetworkCapabilities(it) }.joinToString {
+                        "wifi=${it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)} " +
+                            "cellular=${it.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)} " +
+                            "validated=${it.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)} " +
+                            "notVpn=${it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)}"
+                    }
+                    fail("Expected physical network $transport (absent $absent) did not become available: $state")
+                }
                 SystemClock.sleep(250)
             }
         }
@@ -292,6 +306,9 @@ class SparkleDnsInstrumentedTest {
             automation.setNetworkDnsTarget(true, "off", null)
             automation.setNetworkDnsTarget(false, com.rbn.qtsettings.utils.Constants.DNS_MODE_DOH, id)
             shell("svc wifi enable")
+            awaitState("Wi-Fi must validate before disabling cellular") {
+                physical(NetworkCapabilities.TRANSPORT_WIFI)
+            }
             shell("svc data disable")
             awaitPhysical(NetworkCapabilities.TRANSPORT_WIFI, NetworkCapabilities.TRANSPORT_CELLULAR)
             apply(wifi)
