@@ -49,4 +49,26 @@ class EncryptedQueryRetryTest {
         assertEquals(1, transport.calls)
         assertEquals(1, transport.resets)
     }
+    @Test fun rotatedGenerationIsNeverReacquiredEvenWhileOldCallIsRunning() {
+        class Pool
+        val evicted = mutableListOf<Pool>()
+        val generations = ConnectionGenerations({ Pool() }, { pool -> evicted.add(pool); Unit })
+        val running = generations.acquire()
+        assertSame(running, generations.acquire())
+        generations.rotate()
+        val replacement = generations.acquire()
+        assertNotSame(running, replacement)
+        assertEquals(listOf(running), evicted)
+        generations.finished(running)
+        assertEquals(listOf(running, running), evicted)
+        generations.finished(replacement)
+        assertEquals(2, evicted.size)
+        generations.close()
+        assertSame(replacement, evicted.last())
+        generations.rotate()
+        try {
+            generations.acquire()
+            fail("Closed pool must not reopen")
+        } catch (_: IOException) { }
+    }
 }

@@ -84,16 +84,43 @@ internal fun queryEncryptedWithRetry(active: Transport, message: ByteArray, clos
     }
 }
 
+/** A stale multiplexed HTTP/2 socket can be busy, so evictAll() alone is
+ * insufficient: subsequent calls can still reuse it. Retire the entire generation
+ * while allowing existing calls to complete; evict their idle sockets on completion.
+ */
+internal class ConnectionGenerations<T : Any>(
+    private val create: () -> T,
+    private val evictIdle: (T) -> Unit,
+) {
+    private var current: T? = create()
+
+    @Synchronized fun acquire(): T = current ?: throw IOException("Client closed")
+
+    @Synchronized fun rotate() {
+        val old = current ?: return
+        current = create()
+        evictIdle(old)
+    }
+
+    @Synchronized fun finished(used: T) {
+        if (used !== current) evictIdle(used)
+    }
+
+    @Synchronized fun close() {
+        val old = current ?: return
+        current = null
+        evictIdle(old)
+    }
+}
+
 private class OkHttpTransport(context: Context, private val provider: DohProvider, protectSocket: (Socket) -> Boolean) : Transport {
 
     private val url by lazy { provider.url.toHttpUrl() }
 
-    // Its own connection pool, so stopping a session drops only DoH connections
-    private val pool = ConnectionPool()
+    // All generations share cancellation, but never share a retired pool.
     private val dispatcher = okhttp3.Dispatcher()
 
-    private val client = Http.client.newBuilder()
-        .connectionPool(pool)
+    private val template = Http.client.newBuilder()
         .dispatcher(dispatcher)
         .dns(BootstrapDns(
             provider.bootstrap.ifEmpty { ResolverCatalog.knownHttpsBootstrap(url.host) },
@@ -109,6 +136,15 @@ private class OkHttpTransport(context: Context, private val provider: DohProvide
         .callTimeout(8, TimeUnit.SECONDS)
         .build()
 
+    private class Generation(val pool: ConnectionPool, val client: okhttp3.OkHttpClient)
+    private val generations = ConnectionGenerations(
+        create = {
+            val pool = ConnectionPool()
+            Generation(pool, template.newBuilder().connectionPool(pool).build())
+        },
+        evictIdle = { generation: Generation -> generation.pool.evictAll() },
+    )
+
     // Pooled connections still belong to the previous network after a switch between Wi-Fi and
     // mobile data, and lookups over them can hang until the timeout. Drop them whenever the default
     // network changes.
@@ -117,22 +153,22 @@ private class OkHttpTransport(context: Context, private val provider: DohProvide
         private var current: Network? = null
 
         override fun onAvailable(network: Network) {
-            if (current != null && current != network) pool.evictAll()
+            if (current != null && current != network) generations.rotate()
             current = network
         }
 
         override fun onLost(network: Network) {
             if (network != current) return
             current = null
-            pool.evictAll()
+            generations.rotate()
         }
     }
     private val watchingNetwork =
         connectivity != null && runCatching { connectivity.registerDefaultNetworkCallback(networkCallback) }.isSuccess
 
     private val physicalCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) { pool.evictAll() }
-        override fun onLost(network: Network) { pool.evictAll() }
+        override fun onAvailable(network: Network) { generations.rotate() }
+        override fun onLost(network: Network) { generations.rotate() }
     }
     private val watchingPhysical = connectivity != null && runCatching {
         connectivity.registerNetworkCallback(android.net.NetworkRequest.Builder()
@@ -150,29 +186,34 @@ private class OkHttpTransport(context: Context, private val provider: DohProvide
             .post(message.toRequestBody(MEDIA_TYPE))
             .build()
 
-        client.newCall(request).execute().use { response ->
-            lastProtocol = response.protocol.toString()
-            if (response.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase() != DNS_MESSAGE) throw IOException("Expected DNS response")
-            if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
-            val body = response.body ?: throw IOException("Empty response")
-            if (body.contentLength() > MAX_DNS_SIZE) throw IOException("Response too large")
-            // Without Content-Length the size is only known while reading: stop one byte past the limit
-            val source = body.source()
-            source.request(MAX_DNS_SIZE + 1L)
-            if (source.buffer.size > MAX_DNS_SIZE) throw IOException("Response too large")
-            return source.buffer.readByteArray()
+        val generation = generations.acquire()
+        try {
+            generation.client.newCall(request).execute().use { response ->
+                lastProtocol = response.protocol.toString()
+                if (response.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase() != DNS_MESSAGE) throw IOException("Expected DNS response")
+                if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
+                val body = response.body ?: throw IOException("Empty response")
+                if (body.contentLength() > MAX_DNS_SIZE) throw IOException("Response too large")
+                // Without Content-Length the size is only known while reading: stop one byte past the limit
+                val source = body.source()
+                source.request(MAX_DNS_SIZE + 1L)
+                if (source.buffer.size > MAX_DNS_SIZE) throw IOException("Response too large")
+                return source.buffer.readByteArray()
+            }
+        } finally {
+            generations.finished(generation)
         }
     }
 
     override fun prepareRetry() {
-        pool.evictAll()
+        generations.rotate()
     }
 
     override fun shutdown() {
         if (watchingNetwork) runCatching { connectivity?.unregisterNetworkCallback(networkCallback) }
         if (watchingPhysical) runCatching { connectivity?.unregisterNetworkCallback(physicalCallback) }
+        generations.close()
         dispatcher.cancelAll()
-        pool.evictAll()
     }
 
     private companion object {
