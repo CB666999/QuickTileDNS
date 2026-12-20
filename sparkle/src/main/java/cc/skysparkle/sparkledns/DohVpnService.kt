@@ -52,6 +52,23 @@ private const val ROUTE_CONFIRMATION_TIMEOUT_MS = 30_000L
 
 // Android's resolver retries after 5 s, so an older lookup no longer has anyone waiting for it
 private const val QUEUE_TIMEOUT_MS = 5000L
+internal const val DOH_QUEUE_CAPACITY = 64
+internal fun createDnsExecutor(isDoh: Boolean) = java.util.concurrent.ThreadPoolExecutor(
+    WORKERS, WORKERS, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
+    java.util.concurrent.ArrayBlockingQueue<Runnable>(if (isDoh) DOH_QUEUE_CAPACITY else 256)
+)
+internal fun remainingDohBudget(queued: Long, now: Long) =
+    (DOH_REQUEST_BUDGET_MS - (now - queued)).coerceAtLeast(0L)
+
+private enum class DnsFailure(val description: String) {
+    QUEUE_FULL("DNS-Warteschlange voll"),
+    DEADLINE("DNS-Zeitlimit erreicht"),
+    FILTER_UNAVAILABLE("Filterlisten nicht verfügbar"),
+    UPSTREAM("Verschlüsselter DNS-Server nicht erreichbar"),
+    SERVER_FAILURE("DNS-Serverfehler")
+}
+
+private data class DnsHealth(val ok: Boolean, val reason: DnsFailure?)
 // Overdue blocklists: first look shortly after connecting, then every few hours
 private const val FIRST_UPDATE_CHECK_MS = 60_000L
 private const val UPDATE_CHECK_MS = 3 * 60 * 60 * 1000L
@@ -455,10 +472,11 @@ class DohVpnService : VpnService() {
 
         val next = try {
             Session(tun, provider.name, provider.protocolName, DohClient(this, provider) { socket -> protect(socket) },
-                { socket -> protect(socket) }, { socket -> protect(socket) }, ::onSessionFailed) { source, ok ->
+                { socket -> protect(socket) }, { socket -> protect(socket) }, ::onSessionFailed) { source, ok, reason ->
                 mainHandler.post {
                     if (source === session && active.value != null) {
-                        updateStatus(if (ok) "${provider.name} · ${provider.protocolName} verbunden" else "${provider.name} nicht erreichbar · kein DNS-Ersatz")
+                        updateStatus(if (ok) "${provider.name} · ${provider.protocolName} verbunden"
+                            else "${reason?.description ?: "DNS nicht erreichbar"} · kein DNS-Ersatz")
                     }
                 }
             }
@@ -668,13 +686,11 @@ private class Session(
     protectUdp: (java.net.DatagramSocket) -> Boolean,
     protectTcp: (java.net.Socket) -> Boolean,
     private val onFailure: (Session) -> Unit,
-    private val report: (Session, Boolean) -> Unit,
+    private val report: (Session, Boolean, DnsFailure?) -> Unit,
 ) {
     private val alive = AtomicBoolean(true)
-    private val pool = java.util.concurrent.ThreadPoolExecutor(
-        WORKERS, WORKERS, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
-        java.util.concurrent.ArrayBlockingQueue<Runnable>(256)
-    )
+    private val isDoh = protocol.equals("DoH", ignoreCase = true)
+    private val pool = createDnsExecutor(isDoh)
     val cache = DnsCache()
     private val output = FileOutputStream(tun.fileDescriptor)
     private val udp = Ipv4UdpForwarder(protectUdp, ::emit)
@@ -687,9 +703,23 @@ private class Session(
     private val wakeup = ParcelFileDescriptor.createPipe()
     private val reader = Thread(::readLoop, "tun-reader")
 
-    private val healthy = java.util.concurrent.atomic.AtomicReference<Boolean?>(null)
-    private fun health(ok: Boolean) {
-        if (alive.get() && healthy.getAndSet(ok) != ok) report(this, ok)
+    private val healthy = java.util.concurrent.atomic.AtomicReference<DnsHealth?>(null)
+    private val failureTimes = java.util.concurrent.ConcurrentHashMap<DnsFailure, Long>()
+    private fun health(ok: Boolean, reason: DnsFailure? = null, forceReport: Boolean = false) {
+        val state = DnsHealth(ok, reason)
+        if (!alive.get()) return
+        val changed = healthy.getAndSet(state) != state
+        if (changed || forceReport) report(this, ok, reason)
+        if (reason != null) {
+            val now = SystemClock.elapsedRealtime()
+            // No domains, addresses, profile URLs or user data in diagnostics.
+            failureTimes.compute(reason) { _, last ->
+                if (last == null || now - last >= 10_000L) {
+                    Log.w(TAG, "DNS failure=$reason workers=${pool.activeCount} queued=${pool.queue.size}")
+                    now
+                } else last
+            }
+        }
     }
 
     private val probes = java.util.concurrent.ConcurrentHashMap<String, AtomicBoolean>()
@@ -728,7 +758,7 @@ private class Session(
             val reply = doh.query(DnsMessage.buildQuery("example.org"))
             DnsMessage.rcode(reply) == 0
         }.getOrDefault(false)
-        if (forceReport && alive.get() && healthy.get() == ok) report(this, ok) else health(ok)
+        health(ok, if (ok) null else DnsFailure.UPSTREAM, forceReport)
         return ok
     }
 
@@ -841,6 +871,7 @@ private class Session(
                 resolveDns(query.payload, queued)?.let { write(query, it) }
             }
         } catch (_: RejectedExecutionException) {
+            if (alive.get()) health(false, DnsFailure.QUEUE_FULL)
             QueryLog.record(question, QueryStatus.FAILED, 0, -1, resolver = resolverName, protocol = protocol)
             DnsMessage.servfail(query.payload)?.let { write(query, it) }
         }
@@ -851,9 +882,19 @@ private class Session(
         val question = DnsMessage.question(message)
         val uid = -1
         val start = SystemClock.elapsedRealtime()
-        if (question == null || DnsMessage.isResponse(message) || u16(message, 4) != 1 ||
-            !Blocklist.ready.value || Blocklist.damaged.value || start - queued > QUEUE_TIMEOUT_MS) {
+        if (question == null || DnsMessage.isResponse(message) || u16(message, 4) != 1) {
             QueryLog.record(question, QueryStatus.FAILED, 0, uid, resolver = resolverName, protocol = protocol)
+            return DnsMessage.servfail(message)
+        }
+        val unavailable = when {
+            !Blocklist.ready.value || Blocklist.damaged.value -> DnsFailure.FILTER_UNAVAILABLE
+            isDoh && remainingDohBudget(queued, start) == 0L -> DnsFailure.DEADLINE
+            !isDoh && start - queued > QUEUE_TIMEOUT_MS -> DnsFailure.DEADLINE
+            else -> null
+        }
+        if (unavailable != null) {
+            health(false, unavailable)
+            QueryLog.record(question, QueryStatus.FAILED, (start - queued).toInt(), uid, resolver = resolverName, protocol = protocol)
             return DnsMessage.servfail(message)
         }
         probes[question.name]?.let {
@@ -867,21 +908,21 @@ private class Session(
         }
         var status = QueryStatus.OK
         val answer = try {
-            doh.query(message).also {
+            val budget = if (isDoh) remainingDohBudget(queued, SystemClock.elapsedRealtime()) else DOH_REQUEST_BUDGET_MS
+            if (isDoh && budget == 0L) throw java.net.SocketTimeoutException("DNS budget exhausted")
+            doh.query(message, budget).also {
                 if (DnsMessage.rcode(it) == DnsMessage.RCODE_SERVFAIL) status = QueryStatus.FAILED
-                health(status == QueryStatus.OK)
+                health(status == QueryStatus.OK, if (status == QueryStatus.OK) null else DnsFailure.SERVER_FAILURE)
                 cache.put(message, it)
             }
         } catch (failure: Exception) {
-            // Report the error category only (no domains, URLs, profile IDs or request data).
-            if (healthy.get() != false)
-                Log.w(TAG, "Encrypted upstream query failed: ${failure.javaClass.simpleName}")
-            health(false)
+            val reason = if (failure is java.io.InterruptedIOException) DnsFailure.DEADLINE else DnsFailure.UPSTREAM
+            health(false, reason)
             status = QueryStatus.FAILED
             DnsMessage.servfail(message)
         }
         if (!alive.get()) return null
-        QueryLog.record(question, status, (SystemClock.elapsedRealtime() - start).toInt(), uid, answer?.let(DnsMessage::rcode), resolverName, protocol)
+        QueryLog.record(question, status, (SystemClock.elapsedRealtime() - queued).toInt(), uid, answer?.let(DnsMessage::rcode), resolverName, protocol)
         return answer?.let { DnsMessage.withId(it, message) }
     }
 

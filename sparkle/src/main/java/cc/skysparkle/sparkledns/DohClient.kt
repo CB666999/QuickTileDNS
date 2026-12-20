@@ -3,6 +3,7 @@ package cc.skysparkle.sparkledns
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
+import android.os.SystemClock
 import okhttp3.ConnectionPool
 import okhttp3.Dns
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -14,6 +15,7 @@ import java.net.InetAddress
 import java.net.Inet4Address
 import java.net.UnknownHostException
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.Proxy
 import javax.net.SocketFactory
 import java.util.concurrent.TimeUnit
@@ -22,10 +24,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 private const val DNS_MESSAGE = "application/dns-message"
 private const val MAX_DNS_SIZE = 65535
 private const val TAG = "SkysparkleDNS"
+internal const val DOH_REQUEST_BUDGET_MS = 4500L
+private const val DOH_FIRST_ATTEMPT_MS = 3200L
 
 // Select the encrypted transport once. No system resolver or protocol downgrade.
 class DohClient(context: Context, provider: DohProvider, protectSocket: (Socket) -> Boolean = { DohVpnService.protectUpdate(it) }) {
     private val appContext = context.applicationContext
+    private val isDot = provider.isDot
     private val transport = lazy<Transport> {
         if (provider.isDot) DotTransport(provider.name, protectSocket, {
             bootstrapResolver(appContext, provider.name, protectSocket)
@@ -36,7 +41,10 @@ class DohClient(context: Context, provider: DohProvider, protectSocket: (Socket)
 
     val lastProtocol: String? get() = if (transport.isInitialized()) transport.value.lastProtocol else null
 
-    fun query(message: ByteArray): ByteArray {
+    fun query(message: ByteArray): ByteArray = query(message, DOH_REQUEST_BUDGET_MS)
+
+    fun query(message: ByteArray, budgetMs: Long): ByteArray {
+        val started = SystemClock.elapsedRealtime()
         if (closed.get()) throw IOException("Client closed")
         val active = transport.value
         // shutdown() may have run while the transport was being built
@@ -44,7 +52,9 @@ class DohClient(context: Context, provider: DohProvider, protectSocket: (Socket)
             release()
             throw IOException("Client closed")
         }
-        val body = queryEncryptedWithRetry(active, message, closed::get)
+        val body = if (isDot) queryEncryptedWithRetry(active, message, closed::get) else
+            queryDohWithBudget(active, message, budgetMs - (SystemClock.elapsedRealtime() - started),
+                SystemClock::elapsedRealtime, closed::get)
         if (!DnsMessage.isResponse(body) || message.size < 12 ||
             DnsMessage.question(body) != DnsMessage.question(message)
         ) throw IOException("Invalid DNS response")
@@ -65,6 +75,7 @@ class DohClient(context: Context, provider: DohProvider, protectSocket: (Socket)
 internal interface Transport {
     val lastProtocol: String?
     fun query(message: ByteArray): ByteArray
+    fun query(message: ByteArray, timeoutMs: Long): ByteArray = query(message)
     /** Discard unusable idle connections without changing the configured resolver. */
     fun prepareRetry() = Unit
     fun shutdown()
@@ -81,6 +92,34 @@ internal fun queryEncryptedWithRetry(active: Transport, message: ByteArray, clos
         active.prepareRetry()
         if (closed()) throw IOException("Client closed")
         active.query(message)
+    }
+}
+
+/** Bound an ordinary DoH lookup and its single retry by one monotonic budget.
+ * A late answer must not start another full-length request.
+ */
+internal fun queryDohWithBudget(
+    active: Transport, message: ByteArray, budgetMs: Long,
+    clock: () -> Long, closed: () -> Boolean,
+): ByteArray {
+    val started = clock()
+    fun remaining() = budgetMs - (clock() - started)
+    fun attempt(cap: Long): ByteArray {
+        if (closed()) throw IOException("Client closed")
+        val left = minOf(remaining(), cap)
+        if (left <= 0) throw SocketTimeoutException("DNS budget exhausted")
+        val answer = active.query(message, left)
+        if (remaining() <= 0) throw SocketTimeoutException("DNS budget exhausted")
+        if (closed()) throw IOException("Client closed")
+        return answer
+    }
+    return try {
+        attempt(DOH_FIRST_ATTEMPT_MS)
+    } catch (failure: IOException) {
+        if (closed() || failure is javax.net.ssl.SSLException || failure is UnknownHostException ||
+            remaining() <= 0) throw failure
+        active.prepareRetry()
+        attempt(Long.MAX_VALUE)
     }
 }
 
@@ -179,7 +218,10 @@ private class OkHttpTransport(context: Context, private val provider: DohProvide
     @Volatile
     override var lastProtocol: String? = null
 
-    override fun query(message: ByteArray): ByteArray {
+    override fun query(message: ByteArray): ByteArray = query(message, DOH_REQUEST_BUDGET_MS)
+
+    override fun query(message: ByteArray, timeoutMs: Long): ByteArray {
+        if (timeoutMs <= 0) throw SocketTimeoutException("DNS budget exhausted")
         val request = Request.Builder()
             .url(url)
             .header("Accept", DNS_MESSAGE)
@@ -188,7 +230,9 @@ private class OkHttpTransport(context: Context, private val provider: DohProvide
 
         val generation = generations.acquire()
         try {
-            generation.client.newCall(request).execute().use { response ->
+            val call = generation.client.newCall(request)
+            call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
+            call.execute().use { response ->
                 lastProtocol = response.protocol.toString()
                 if (response.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase() != DNS_MESSAGE) throw IOException("Expected DNS response")
                 if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
