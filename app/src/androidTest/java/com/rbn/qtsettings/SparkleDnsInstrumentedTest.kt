@@ -792,6 +792,24 @@ class SparkleDnsInstrumentedTest {
             }
             assertEquals(target, Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER))
             verifyRestoredDns(cm, target, "client-loss", "test.nextdns.io", lossStarted)
+            // Exercise the new independent TLS path even on a fast native
+            // recovery. Unlike the native query above, this probe never asks
+            // Android's resolver and must succeed on the same physical network.
+            val physical = requireNotNull(cm.activeNetwork)
+            val independent = CompletableFuture<com.rbn.qtsettings.platform.dns.NativeDotProbe.Result>()
+            val direct = com.rbn.qtsettings.platform.dns.NativeDotProbe(app, physical, target, {
+                cm.activeNetwork == physical &&
+                    cm.getNetworkCapabilities(physical)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true &&
+                    Settings.Global.getString(resolver, PRIVATE_DNS_MODE) == "hostname" &&
+                    Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER) == target
+            }, { independent.complete(it) })
+            try {
+                direct.start()
+                assertEquals("Independent authenticated DoT proof on physical network failed",
+                    com.rbn.qtsettings.platform.dns.NativeDotProbe.Result.ANSWER,
+                    independent.get(4_000L, TimeUnit.MILLISECONDS))
+                android.util.Log.i("QtWeekly", "nativeIndependentDot=ok")
+            } finally { direct.cancel() }
             captureControl("end")
         } finally {
             RecoveryLease.release(app)
