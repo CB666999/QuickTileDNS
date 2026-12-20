@@ -47,13 +47,17 @@ class DnsInflightTest {
         val executor = createDnsExecutor(false)
         val hold = CountDownLatch(1)
         try {
-            repeat(164) { executor.execute { hold.await() } }
+            repeat(200) { executor.execute { hold.await() } }
             assertEquals(24, executor.corePoolSize)
-            assertTrue(executor.queue.remainingCapacity() > 0)
-            assertEquals(184, executor.corePoolSize + DOT_QUEUE_CAPACITY)
+            assertEquals(24, executor.queue.remainingCapacity())
+            repeat(24) { executor.execute { hold.await() } }
+            assertEquals(0, executor.queue.remainingCapacity())
+            org.junit.Assert.assertThrows(java.util.concurrent.RejectedExecutionException::class.java) {
+                executor.execute { hold.await() }
+            }
         } finally {
             hold.countDown()
-            executor.shutdownNow()
+            executor.shutdown()
         }
     }
 }

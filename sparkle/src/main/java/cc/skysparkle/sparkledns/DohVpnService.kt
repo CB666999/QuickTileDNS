@@ -74,8 +74,9 @@ private const val ROUTE_CONFIRMATION_TIMEOUT_MS = 30_000L
 
 // Android's resolver retries after 5 s, so an older lookup no longer has anyone waiting for it
 internal const val DOH_QUEUE_CAPACITY = 64
-// Admit a 200-query burst even when no DoT worker has finished yet.
-internal const val DOT_QUEUE_CAPACITY = 200 - DOT_CONNECTION_LANES
+// Already-created idle workers may not dequeue anything before an entire
+// 200-query burst arrives. Keep the queue itself bounded at that burst size.
+internal const val DOT_QUEUE_CAPACITY = 200
 internal fun createDnsExecutor(isDoh: Boolean) = java.util.concurrent.ThreadPoolExecutor(
     if (isDoh) WORKERS else DOT_CONNECTION_LANES, if (isDoh) WORKERS else DOT_CONNECTION_LANES,
     0L, java.util.concurrent.TimeUnit.MILLISECONDS,
