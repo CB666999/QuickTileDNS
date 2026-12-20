@@ -12,15 +12,36 @@ internal class NativeDnsRevalidation(private val startedAt: Long) {
         private set
     private var lastAttemptAt: Long? = null
 
+    private var strictNetwork: Long? = null
+    private var confirmedFailures = 0
+    private var refreshIssued = false
+
+    /** Missing link properties are a transition, not a confirmed resolver failure. */
+    fun observeStrictNetwork(network: Long?) {
+        if (strictNetwork != network) confirmedFailures = 0
+        strictNetwork = network
+    }
+
+    fun resetFailureEvidence() { confirmedFailures = 0 }
+
+    /** Require two real native failures corroborated by authenticated DoT on
+     * the same strict network; never reset Android on initial activation. */
+    fun allowStrictRefresh(): Boolean {
+        if (strictNetwork == null || refreshIssued) return false
+        if (++confirmedFailures < 2) return false
+        refreshIssued = true
+        return true
+    }
+
     fun next(
         now: Long, sameStrictSelection: Boolean, newSession: Boolean,
-        physicalDefault: Boolean, strictValidated: Boolean, nativeAnswered: Boolean,
+        physicalDefault: Boolean, strictActive: Boolean, strictValidated: Boolean, nativeAnswered: Boolean,
         probeInFlight: Boolean
     ): Decision {
         if (!sameStrictSelection || newSession) return Decision.CANCELLED
-        if (physicalDefault && strictValidated && nativeAnswered) return Decision.READY
+        if (physicalDefault && strictActive && strictValidated && nativeAnswered) return Decision.READY
         if (now - startedAt >= 23_000L) return Decision.EXPIRED
-        if (!physicalDefault || probeInFlight || attempts >= 3)
+        if (!physicalDefault || !strictActive || probeInFlight || attempts >= 3)
             return Decision.WAIT
         // Allow a native attempt plus a bounded independent TLS check to finish.
         // Never stack probes or postpone recovery indefinitely.

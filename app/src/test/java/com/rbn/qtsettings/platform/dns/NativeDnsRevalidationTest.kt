@@ -8,8 +8,8 @@ class NativeDnsRevalidationTest {
     private fun NativeDnsRevalidation.at(
         time: Long, physical: Boolean = true, validated: Boolean = false,
         nativeAnswered: Boolean = false, inFlight: Boolean = false,
-        same: Boolean = true, newSession: Boolean = false
-    ) = next(time, same, newSession, physical, validated, nativeAnswered, inFlight)
+        same: Boolean = true, newSession: Boolean = false, strict: Boolean = true
+    ) = next(time, same, newSession, physical, strict, validated, nativeAnswered, inFlight)
 
     @Test fun probeStartsOnActualPhysicalRouteWithoutFixedSettleDelay() {
         val p = NativeDnsRevalidation(0)
@@ -83,6 +83,33 @@ class NativeDnsRevalidationTest {
         assertEquals(Decision.PROBE, p.at(7_250))
         assertEquals(Decision.EXPIRED, p.at(23_000, inFlight = true))
         assertEquals(2, p.attempts)
+    }
+
+    @Test fun pendingStrictActivationNeverCountsAsFailedProbe() {
+        val p = NativeDnsRevalidation(0)
+        assertEquals(Decision.WAIT, p.at(9, strict = false, validated = true))
+        assertEquals(Decision.WAIT, p.at(105, strict = false, validated = true))
+        assertEquals(0, p.attempts)
+        assertEquals(Decision.PROBE, p.at(108, strict = true, validated = true))
+        assertEquals(Decision.READY, p.at(230, strict = true, validated = true, nativeAnswered = true))
+    }
+
+    @Test fun strictRefreshRequiresRepeatedConfirmedFailuresOnSameNetwork() {
+        val p = NativeDnsRevalidation(0)
+        org.junit.Assert.assertFalse(p.allowStrictRefresh())
+        p.observeStrictNetwork(101)
+        org.junit.Assert.assertFalse(p.allowStrictRefresh())
+        p.observeStrictNetwork(null)
+        p.observeStrictNetwork(101)
+        org.junit.Assert.assertFalse(p.allowStrictRefresh())
+        p.resetFailureEvidence()
+        org.junit.Assert.assertFalse(p.allowStrictRefresh())
+        p.observeStrictNetwork(102)
+        org.junit.Assert.assertFalse(p.allowStrictRefresh())
+        org.junit.Assert.assertTrue(p.allowStrictRefresh())
+        org.junit.Assert.assertFalse(p.allowStrictRefresh())
+        p.observeStrictNetwork(103)
+        org.junit.Assert.assertFalse(p.allowStrictRefresh())
     }
 
     @Test fun noPhysicalNetworkNeverProbes() {

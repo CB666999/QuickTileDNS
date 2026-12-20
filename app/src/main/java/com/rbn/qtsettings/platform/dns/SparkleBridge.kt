@@ -205,7 +205,7 @@ internal object SparkleBridge {
 
     private fun verifyNativeConnectivity(app: Context, cm: ConnectivityManager,
         network: Network, expectedHost: String, owner: Runnable, started: Long,
-        nativeAnswered: () -> Unit,
+        policy: NativeDnsRevalidation, nativeAnswered: () -> Unit,
     ) {
         fun current(): Boolean {
             val caps = cm.getNetworkCapabilities(network)
@@ -224,7 +224,7 @@ internal object SparkleBridge {
         fun validated() = cm.getNetworkCapabilities(network)
             ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
 
-        if (!current() || nativeRecoveryAttempt != null) return
+        if (!current() || !strictActive() || nativeRecoveryAttempt != null) return
         val attempt = NativeRecoveryAttempt(network)
         nativeRecoveryAttempt = attempt
         fun owned() = nativeRecoveryAttempt === attempt && current()
@@ -238,31 +238,36 @@ internal object SparkleBridge {
         }
 
         fun resolve(decision: NativeProbeEvidence.Decision) {
-            if (!owned()) {
+            if (!owned() || !strictActive()) {
+                policy.resetFailureEvidence()
                 cancelNativeAttempt(attempt)
                 return
             }
             when (decision) {
                 NativeProbeEvidence.Decision.WAIT -> return
                 NativeProbeEvidence.Decision.NATIVE_READY -> {
+                    policy.resetFailureEvidence()
                     nativeAnswered()
                     if (!validated()) reportConnectivity(true)
                 }
                 NativeProbeEvidence.Decision.STRICT_REFRESH -> {
-                    // Independent authenticated TLS proved the physical route
-                    // while Android's actual DNS path failed. Refresh *only*
-                    // the existing strict configuration on that same network.
-                    // Never first declare a working connection disconnected,
-                    // which invalidates an otherwise usable network.
-                    notifyNativeDns(app)
-                    if (!validated()) reportConnectivity(true)
-                    android.util.Log.i("QtHandover", "nativeRecovery=refresh-strict elapsedMs=${SystemClock.elapsedRealtime() - started}")
+                    // Do not restart Android's resolver after its first error:
+                    // a post-TUN validation callback can describe a transient
+                    // configuration. Require repeated actual DNS failures on
+                    // the same strict network with independent TLS proof.
+                    if (policy.allowStrictRefresh()) {
+                        notifyNativeDns(app)
+                        if (!validated()) reportConnectivity(true)
+                        android.util.Log.i("QtHandover", "nativeRecovery=refresh-strict elapsedMs=${SystemClock.elapsedRealtime() - started}")
+                    } else {
+                        android.util.Log.i("QtHandover", "nativeRecovery=refresh-deferred elapsedMs=${SystemClock.elapsedRealtime() - started}")
+                    }
                 }
                 NativeProbeEvidence.Decision.BOTH_FAILED -> {
                     // DNS failure, even on both paths, does not prove that the
                     // bearer itself is disconnected. Avoid a false negative
                     // network hint; keep strict DNS and let Android retry.
-                    if (!strictActive()) notifyNativeDns(app)
+                    policy.resetFailureEvidence()
                     android.util.Log.i("QtHandover", "nativeRecovery=both-unavailable elapsedMs=${SystemClock.elapsedRealtime() - started}")
                 }
             }
@@ -305,7 +310,7 @@ internal object SparkleBridge {
             else directFinished(NativeDotProbe.Result.ERROR)
         }
 
-        fun nativeFinished(answered: Boolean) {
+        fun nativeFinished(answered: Boolean?) {
             synchronized(SparkleBridge) {
                 if (nativeRecoveryAttempt !== attempt || attempt.signal == null) return
                 val signal = attempt.signal
@@ -317,7 +322,17 @@ internal object SparkleBridge {
                     cancelNativeAttempt(attempt)
                     return
                 }
-                val usable = answered && strictActive()
+                // A missing active strict configuration or our own timeout is
+                // not an actual Android resolver error; do not turn it into a
+                // failure that can trigger reconfiguration.
+                if (answered == null || !strictActive()) {
+                    policy.resetFailureEvidence()
+                    cc.skysparkle.sparkledns.DnsDiagnosis.native(cc.skysparkle.sparkledns.DnsDiagnosis.NativeEvent.NATIVE_UNAVAILABLE, SystemClock.elapsedRealtime() - started)
+                    android.util.Log.i("QtHandover", "nativeProbe=inconclusive validated=${validated()} elapsedMs=${SystemClock.elapsedRealtime() - started}")
+                    cancelNativeAttempt(attempt)
+                    return
+                }
+                val usable = answered
                 cc.skysparkle.sparkledns.DnsDiagnosis.native(if (usable) cc.skysparkle.sparkledns.DnsDiagnosis.NativeEvent.NATIVE_ANSWER else cc.skysparkle.sparkledns.DnsDiagnosis.NativeEvent.NATIVE_UNAVAILABLE, SystemClock.elapsedRealtime() - started)
                 android.util.Log.i("QtHandover",
                     "nativeProbe=${if (usable) "answer" else "unavailable"} validated=${validated()} elapsedMs=${SystemClock.elapsedRealtime() - started}")
@@ -335,15 +350,16 @@ internal object SparkleBridge {
         direct()
         if (!owned()) return
         if (!strictActive()) {
-            resolve(attempt.evidence.nativeResult(false))
+            policy.resetFailureEvidence()
+            cancelNativeAttempt(attempt)
             return
         }
         val signal = CancellationSignal()
         attempt.signal = signal
-        val timeout = Runnable { nativeFinished(false) }
+        val timeout = Runnable { nativeFinished(null) }
         attempt.nativeTimeout = timeout
-        if (!revalidationHandler.postDelayed(timeout, 1500L)) {
-            nativeFinished(false)
+        if (!revalidationHandler.postDelayed(timeout, 5_000L)) {
+            nativeFinished(null)
             return
         }
         try {
@@ -358,7 +374,7 @@ internal object SparkleBridge {
                 }
             )
         } catch (_: RuntimeException) {
-            nativeFinished(false)
+            nativeFinished(null)
         }
     }
 
@@ -387,13 +403,14 @@ internal object SparkleBridge {
                     if (!strict || answeredNetwork != network) answeredNetwork = null
                     val sameSelection = mode(app) == DNS_MODE_ON && host(app) == expectedHost
                     val busy = stopRequested || requestId(app) != null || DohVpnService.startingOrActive
-                    nativeRecoveryAttempt?.takeIf { !physical || it.network != network }?.let(::cancelNativeAttempt)
-                    when (val decision = policy.next(now, sameSelection, busy, physical, ready,
+                    policy.observeStrictNetwork(if (strict) network?.networkHandle else null)
+                    nativeRecoveryAttempt?.takeIf { !strict || it.network != network }?.let(::cancelNativeAttempt)
+                    when (val decision = policy.next(now, sameSelection, busy, physical, strict, ready,
                         answeredNetwork != null, nativeRecoveryAttempt != null)) {
                         NativeDnsRevalidation.Decision.PROBE -> {
                             answeredNetwork = null
                             android.util.Log.i("QtHandover", "nativeRevalidation=probe attempts=${policy.attempts} elapsedMs=${now - started}")
-                            if (network != null) verifyNativeConnectivity(app, cm, network, expectedHost, this, started) {
+                            if (network != null) verifyNativeConnectivity(app, cm, network, expectedHost, this, started, policy) {
                                 answeredNetwork = network
                             }
                         }
