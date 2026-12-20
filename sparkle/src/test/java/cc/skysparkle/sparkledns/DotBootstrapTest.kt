@@ -65,7 +65,8 @@ class DotBootstrapTest {
         val pool = createDnsExecutor(false)
         try {
             assertEquals(DOT_CONNECTION_LANES, pool.corePoolSize)
-            assertEquals(DOH_QUEUE_CAPACITY, pool.queue.remainingCapacity())
+            assertEquals(DOT_CONNECTION_LANES, pool.maximumPoolSize)
+            assertEquals(DOT_QUEUE_CAPACITY, pool.queue.remainingCapacity())
         } finally { pool.shutdownNow() }
     }
 }
