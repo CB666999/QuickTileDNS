@@ -68,6 +68,7 @@ internal class DotTransport(
     private val next = AtomicInteger()
     private val lanes = List(laneCount) { Lane() }
     private val slots = DotConnectionSlots(lanes)
+    private val handover = Any()
 
     private inner class Lane {
         private var socket: Socket? = null
@@ -105,10 +106,16 @@ internal class DotTransport(
             invalidate()
         }
 
-        @Synchronized fun invalidate() {
+        @Synchronized fun detach(): Socket? {
             invalid = true
-            runCatching { socket?.close() }
+            val old = socket
             socket = null
+            return old
+        }
+
+        fun invalidate() {
+            val old = detach()
+            runCatching { old?.close() }
         }
 
         @Synchronized fun finish(token: Any, success: Boolean) {
@@ -143,7 +150,7 @@ internal class DotTransport(
             // The leased lane may differ from the one that failed, especially
             // after a burst. Force the retry onto a new authenticated socket.
             if (freshConnection) lane.invalidate()
-            lane.begin(token)
+            synchronized(handover) { lane.begin(token) }
             var success = false
             var reused = false
             // A write or a multi-read TLS handshake can exceed a socket's
@@ -221,7 +228,12 @@ internal class DotTransport(
 
     // Only the failed lane is discarded during a retry. A real bearer loss
     // invalidates all old physical connections, including in-flight leases.
-    override fun networkLost() { lanes.forEach { it.invalidate() } }
+    override fun networkLost() {
+        // Retire the entire old generation before any retry can lease a lane.
+        // Socket close can block or wake workers, so do it outside the gate.
+        val old = synchronized(handover) { lanes.mapNotNull { it.detach() } }
+        old.forEach { socket -> runCatching { socket.close() } }
+    }
 
     override fun shutdown() {
         closed = true
@@ -275,6 +287,7 @@ internal class DotBootstrap(
             // deadline. Other lanes await the same result rather than immediately
             // returning SERVFAIL for every question after one failed handshake.
             var lastFailure: IOException? = null
+            var immediateRetry = true
             while (!closed && remaining() > 0) {
                 val epoch = networkEpoch.get()
                 val answer = try {
@@ -296,6 +309,13 @@ internal class DotBootstrap(
                         return addresses
                     }
                 }
+                // One immediate reconnect for a lost bootstrap socket. Keep
+                // pacing repeated outages, server failures and expired budgets.
+                if (immediateRetry && answer == null && remaining() > 0) {
+                    immediateRetry = false
+                    continue
+                }
+                immediateRetry = false
                 val pause = minOf(120L, remaining())
                 if (closed || pause <= 0) break
                 try {

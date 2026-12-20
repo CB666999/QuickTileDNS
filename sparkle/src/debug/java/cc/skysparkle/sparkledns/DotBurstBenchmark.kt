@@ -28,7 +28,7 @@ object DotBurstBenchmark {
                 catch (_: RejectedExecutionException) { rejected++ }
             }
             android.util.Log.i("QtBurst", "QtBurst lanes=$lanes queue=$DOT_QUEUE_CAPACITY heldWorkers=true rejected=$rejected")
-            check(rejected == (count - lanes - DOT_QUEUE_CAPACITY).coerceAtLeast(0))
+            check(rejected == 0) { "A 200-request burst must fit" }
         } finally {
             gate.countDown()
             baseline.shutdown()
@@ -36,7 +36,7 @@ object DotBurstBenchmark {
         }
 
         // Equal queue capacity for both arms. Never change the production executor.
-        val pool = ThreadPoolExecutor(lanes, lanes, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue<Runnable>(count))
+        val pool = ThreadPoolExecutor(lanes, lanes, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue<Runnable>(DOT_QUEUE_CAPACITY))
         val host = "abc123.dns.nextdns.io"
         val protect: (Socket) -> Boolean = { DohVpnService.protectUpdate(it) }
         val bootstrapCalls = AtomicInteger()
@@ -59,7 +59,7 @@ object DotBurstBenchmark {
         }
         var failed = 0
         try {
-            pool.prestartAllCoreThreads()
+            // Start the first wave as core workers, just like the service.
             for (mode in listOf("bootstrapIO", "reuse", "disconnect")) {
                 // Cacheable public test name limits recursive traffic. Each request
                 // still traverses authenticated DoT with its own transaction ID.

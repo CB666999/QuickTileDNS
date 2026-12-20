@@ -148,6 +148,7 @@ class DotBootstrapTest {
             assertEquals(DOT_CONNECTION_LANES, pool.corePoolSize)
             assertEquals(DOT_CONNECTION_LANES, pool.maximumPoolSize)
             assertEquals(DOT_QUEUE_CAPACITY, pool.queue.remainingCapacity())
+            assertEquals(200, pool.maximumPoolSize + pool.queue.remainingCapacity())
         } finally { pool.shutdownNow() }
     }
 }
