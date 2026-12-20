@@ -1,0 +1,106 @@
+package cc.skysparkle.sparkledns
+
+/** Only fixed categories and numeric measurements; no DNS names, addresses or profile IDs. */
+internal class DiagnosisLedger(val startedAt: Long, val durationMs: Long, val wallStart: Long) {
+    data class Event(val offsetMs: Long, val kind: String, val detail: String, val durationMs: Long?)
+    data class Counts(val ok: Long = 0, val cached: Long = 0, val blocked: Long = 0, val failed: Long = 0,
+        val latencySum: Long = 0, val latencyMax: Int = 0) {
+        val total get() = ok + cached + blocked + failed
+        val average get() = if (ok + failed == 0L) 0L else latencySum / (ok + failed)
+    }
+    data class Snapshot(val elapsed: Long, val dot: Counts, val doh: Counts, val events: List<Event>,
+        val dropped: Long, val probeOk: Long, val probeFailed: Long, val probeSkipped: Long,
+        val firstBattery: Int?, val lastBattery: Int?, val longestFailure: Long, val failureOpen: Boolean,
+        val samples: Long, val maxSampleGap: Long)
+
+    private val counts = mutableMapOf("DoT" to Counts(), "DoH" to Counts())
+    private val events = ArrayDeque<Event>()
+    private var dropped = 0L
+    private var probeOk = 0L
+    private var probeFailed = 0L
+    private var probeSkipped = 0L
+    private var firstBattery: Int? = null
+    private var lastBattery: Int? = null
+    private var failureSince: Long? = null
+    private var longestFailure = 0L
+    private var lastSample: Long? = null
+    private var samples = 0L
+    private var maxSampleGap = 0L
+    private var lastEnvironment: String? = null
+    private var closed = false
+
+    private fun accepts(now: Long) = !closed && now >= startedAt && now - startedAt < durationMs
+
+    @Synchronized fun query(now: Long, protocol: String, status: QueryStatus, latency: Int) {
+        if (!accepts(now)) return
+        val existing = counts[protocol] ?: return
+        val ms = latency.coerceAtLeast(0)
+        counts[protocol] = when (status) {
+            QueryStatus.OK -> existing.copy(ok = existing.ok + 1, latencySum = existing.latencySum + ms,
+                latencyMax = maxOf(existing.latencyMax, ms))
+            QueryStatus.FAILED -> existing.copy(failed = existing.failed + 1, latencySum = existing.latencySum + ms,
+                latencyMax = maxOf(existing.latencyMax, ms))
+            QueryStatus.CACHED -> existing.copy(cached = existing.cached + 1)
+            QueryStatus.BLOCKED -> existing.copy(blocked = existing.blocked + 1)
+        }
+    }
+
+    private fun append(now: Long, kind: String, detail: String, duration: Long?) {
+        if (events.size == 4096) { events.removeFirst(); dropped++ }
+        events.addLast(Event((now - startedAt).coerceIn(0, durationMs), kind, detail, duration))
+    }
+
+    @Synchronized fun event(now: Long, kind: String, detail: String = "", duration: Long? = null) {
+        if (accepts(now)) append(now, kind, detail, duration)
+    }
+
+    @Synchronized fun health(now: Long, protocol: String, reason: String?) {
+        if (!accepts(now)) return
+        if (reason != null) {
+            if (failureSince == null) failureSince = now
+            append(now, "resolver-health", "$protocol:$reason", null)
+        } else {
+            val span = failureSince?.let { (now - it).coerceAtLeast(0) }
+            if (span != null) longestFailure = maxOf(longestFailure, span)
+            failureSince = null
+            append(now, "resolver-health", "$protocol:OK", span)
+        }
+    }
+
+    @Synchronized fun probe(now: Long, protocol: String, result: String, latency: Long) {
+        if (!accepts(now)) return
+        when (result) {
+            "OK" -> probeOk++
+            "SKIPPED" -> probeSkipped++
+            else -> probeFailed++
+        }
+        append(now, "encrypted-probe", "$protocol:$result", latency)
+    }
+
+    @Synchronized fun sample(now: Long, environment: String, battery: Int?) {
+        if (!accepts(now)) return
+        lastSample?.let { maxSampleGap = maxOf(maxSampleGap, now - it) }
+        lastSample = now
+        samples++
+        if (firstBattery == null) firstBattery = battery
+        lastBattery = battery ?: lastBattery
+        if (environment != lastEnvironment) {
+            append(now, "environment", environment, null)
+            lastEnvironment = environment
+        }
+    }
+
+    @Synchronized fun finish(now: Long, reason: String): Snapshot {
+        if (!closed) append(now, "finished", reason, null)
+        closed = true
+        return snapshot(now)
+    }
+
+    @Synchronized fun snapshot(now: Long): Snapshot {
+        val elapsed = (now - startedAt).coerceIn(0, durationMs)
+        val openSpan = failureSince?.let { (startedAt + elapsed - it).coerceAtLeast(0) } ?: 0L
+        return Snapshot(elapsed, counts.getValue("DoT"), counts.getValue("DoH"), events.toList(),
+            dropped, probeOk, probeFailed, probeSkipped, firstBattery, lastBattery,
+            maxOf(longestFailure, openSpan), failureSince != null, samples, maxSampleGap)
+    }
+}

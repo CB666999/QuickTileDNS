@@ -281,6 +281,7 @@ internal object SparkleBridge {
                     return
                 }
                 val answered = result == NativeDotProbe.Result.ANSWER
+                cc.skysparkle.sparkledns.DnsDiagnosis.native(if (answered) cc.skysparkle.sparkledns.DnsDiagnosis.NativeEvent.DIRECT_TLS_ANSWER else cc.skysparkle.sparkledns.DnsDiagnosis.NativeEvent.DIRECT_TLS_UNAVAILABLE, SystemClock.elapsedRealtime() - started)
                 android.util.Log.i("QtHandover",
                     "nativeDotProbe=${if (answered) "answer" else "unavailable"} reason=${result.name.lowercase()} validated=${validated()} elapsedMs=${SystemClock.elapsedRealtime() - started}")
                 resolve(attempt.evidence.directResult(answered))
@@ -317,6 +318,7 @@ internal object SparkleBridge {
                     return
                 }
                 val usable = answered && strictActive()
+                cc.skysparkle.sparkledns.DnsDiagnosis.native(if (usable) cc.skysparkle.sparkledns.DnsDiagnosis.NativeEvent.NATIVE_ANSWER else cc.skysparkle.sparkledns.DnsDiagnosis.NativeEvent.NATIVE_UNAVAILABLE, SystemClock.elapsedRealtime() - started)
                 android.util.Log.i("QtHandover",
                     "nativeProbe=${if (usable) "answer" else "unavailable"} validated=${validated()} elapsedMs=${SystemClock.elapsedRealtime() - started}")
                 resolve(attempt.evidence.nativeResult(usable))
@@ -365,6 +367,7 @@ internal object SparkleBridge {
         val app = context.applicationContext
         val cm = app.getSystemService(ConnectivityManager::class.java) ?: return
         val started = SystemClock.elapsedRealtime()
+        cc.skysparkle.sparkledns.DnsDiagnosis.native(cc.skysparkle.sparkledns.DnsDiagnosis.NativeEvent.REVALIDATION_BEGIN)
         val policy = NativeDnsRevalidation(started)
         val task = object : Runnable {
             private var answeredNetwork: Network? = null
@@ -396,6 +399,11 @@ internal object SparkleBridge {
                         }
                         NativeDnsRevalidation.Decision.WAIT -> Unit
                         else -> {
+                            cc.skysparkle.sparkledns.DnsDiagnosis.native(when (decision) {
+                                NativeDnsRevalidation.Decision.READY -> cc.skysparkle.sparkledns.DnsDiagnosis.NativeEvent.REVALIDATION_READY
+                                NativeDnsRevalidation.Decision.EXPIRED -> cc.skysparkle.sparkledns.DnsDiagnosis.NativeEvent.REVALIDATION_TIMEOUT
+                                else -> cc.skysparkle.sparkledns.DnsDiagnosis.NativeEvent.REVALIDATION_CANCELLED
+                            }, now - started)
                             android.util.Log.i("QtHandover", "nativeRevalidation=${decision.name.lowercase()} attempts=${policy.attempts} elapsedMs=${now - started}")
                             cancelNativeRevalidation()
                             return
@@ -440,6 +448,7 @@ internal object SparkleBridge {
                 !keepStrict(context) && owns(context) && mode(context) == DNS_MODE_OFF
             }
             val restored = restore(context)
+            cc.skysparkle.sparkledns.DnsDiagnosis.native(if (restored) cc.skysparkle.sparkledns.DnsDiagnosis.NativeEvent.RESTORE_OK else cc.skysparkle.sparkledns.DnsDiagnosis.NativeEvent.RESTORE_FAILED)
             RecoveryLease.release(context, keepLease = !restored)
             stopRequested = false
             if (restored && borrowedHost != null && mode(context) == DNS_MODE_ON && host(context) == borrowedHost) {

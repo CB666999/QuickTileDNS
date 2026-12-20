@@ -184,9 +184,10 @@ internal fun LocalFilterSettings(onGrantSettings: (() -> Unit)? = null) {
     val custom by Blocklist.custom.collectAsState()
     val allowed by Blocklist.allowed.collectAsState()
     var page by remember { mutableStateOf("") }
+    val diagnosis by cc.skysparkle.sparkledns.DnsDiagnosis.view.collectAsState()
     val count = lists.count { it.enabled }
     LaunchedEffect(Unit) { withContext(Dispatchers.IO) { Blocklist.ensureLoaded(context) } }
-    SettingsGroup(items = listOf(0, 1, 8, 2, 3, 4, 6), itemKey = { it }) { item ->
+    SettingsGroup(items = listOf(0, 1, 8, 9, 2, 3, 4, 6), itemKey = { it }) { item ->
         when (item) {
             0 -> SettingsSwitchRow("Lokale Filterlisten", enabled, { value ->
                 if (value) requestFilterStart() else {
@@ -216,6 +217,8 @@ internal fun LocalFilterSettings(onGrantSettings: (() -> Unit)? = null) {
                     active == null -> "Aufzeichnung ein · wartet auf das DNS-VPN"
                     else -> "Aufzeichnung aktiv · Anfragen und Sperrgründe ansehen"
                 })
+            9 -> SettingsNavigationRow("Diagnosemodus", Icons.Outlined.History, { page = "diagnosis" },
+                summary = if (diagnosis.running) "Messung läuft · Bericht ansehen" else "DNS-Stabilität messen und Bericht speichern")
             2 -> SettingsNavigationRow("Listen automatisch aktualisieren", Icons.Outlined.Timer, { page = "updates" },
                 summary = if (page.isEmpty()) updatePrefs.updateInterval.label() else "Zeitplan")
             3 -> SettingsNavigationRow("Eigene Sperrliste", Icons.Outlined.Lock, { page = "block" },
@@ -233,6 +236,7 @@ internal fun LocalFilterSettings(onGrantSettings: (() -> Unit)? = null) {
         "updates" -> FilterSchedule(close)
         "allow", "block" -> DomainEditor(page == "allow", close)
         "history" -> QueryHistory(close)
+        "diagnosis" -> DiagnosisDialog(close)
         "system" -> FilterSystem({ requestFilterStart() }, close, onGrantSettings)
     }
 }

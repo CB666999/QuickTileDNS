@@ -1,0 +1,199 @@
+package cc.skysparkle.sparkledns
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.BatteryManager
+import android.os.Build
+import android.os.SystemClock
+import android.util.AtomicFile
+import java.io.File
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** Explicit opt-in; no callbacks, timers, probes or disk writes while inactive. */
+object DnsDiagnosis {
+    enum class NativeEvent { REVALIDATION_BEGIN, NATIVE_ANSWER, NATIVE_UNAVAILABLE, DIRECT_TLS_ANSWER,
+        DIRECT_TLS_UNAVAILABLE, REVALIDATION_READY, REVALIDATION_TIMEOUT, REVALIDATION_CANCELLED, RESTORE_OK, RESTORE_FAILED }
+    data class View(val running: Boolean = false, val report: String? = null, val storageError: Boolean = false)
+    private val state = MutableStateFlow(View())
+    val view = state.asStateFlow()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile private var session: DiagnosisLedger? = null
+    private var job: Job? = null
+    private var initialized = false
+    private val durations = setOf(15, 30, 60, 480, 1440)
+    private fun now() = SystemClock.elapsedRealtime()
+    private fun file(context: Context) = AtomicFile(File(context.filesDir, "dns-diagnosis.json"))
+
+    @Synchronized fun load(context: Context) {
+        if (initialized) return
+        initialized = true
+        val stored = file(context)
+        if (!stored.baseFile.exists()) return
+        try {
+            val report = JSONObject(String(stored.readFully(), Charsets.UTF_8))
+            if (report.optString("state") == "running") {
+                report.put("state", "process_interrupted")
+                report.put("complete", false)
+                save(context, report.toString(2), false)
+            } else state.value = View(report = report.toString(2))
+        } catch (_: Exception) { state.value = View(storageError = true) }
+    }
+
+    @Synchronized fun start(context: Context, minutes: Int) {
+        require(minutes in durations)
+        val app = context.applicationContext
+        load(app)
+        if (session != null) return
+        val ledger = DiagnosisLedger(now(), minutes * 60_000L, System.currentTimeMillis())
+        session = ledger
+        val model = Build.VERSION.SDK_INT
+        ledger.event(now(), "started", "android-api-$model")
+        save(app, json(ledger, ledger.snapshot(now()), "running"), true)
+        job = scope.launch {
+            var nextProbe = now()
+            var lastSave = now()
+            try {
+                while (isActive && session === ledger) {
+                    val time = now()
+                    if (time - ledger.startedAt >= ledger.durationMs) {
+                        finish(app, ledger, "completed")
+                        break
+                    }
+                    val environment = withContext(Dispatchers.Main.immediate) { environment(app) }
+                    val battery = app.getSystemService(BatteryManager::class.java)
+                        ?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?.takeIf { it in 0..100 }
+                    ledger.sample(now(), environment, battery)
+                    if (time >= nextProbe) {
+                        nextProbe = time + 60_000L
+                        val since = now()
+                        val result = DohVpnService.diagnosisProbe()
+                        if (session === ledger) ledger.probe(now(), result?.first ?: "VPN", result?.second ?: "SKIPPED", now() - since)
+                    }
+                    publish(app, ledger, now() - lastSave >= 30_000L)
+                    if (now() - lastSave >= 30_000L) lastSave = now()
+                    delay(5_000)
+                }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { finish(app, ledger, "monitor_error") }
+        }
+    }
+
+    @Synchronized fun stop(context: Context) {
+        session?.let { finish(context.applicationContext, it, "stopped") }
+        job?.cancel()
+        job = null
+    }
+
+    @Synchronized fun clear(context: Context) {
+        if (session != null) return
+        file(context).delete()
+        state.value = View()
+    }
+
+    @Synchronized private fun publish(context: Context, ledger: DiagnosisLedger, checkpoint: Boolean) {
+        if (session !== ledger) return
+        val report = json(ledger, ledger.snapshot(now()), "running")
+        if (checkpoint) save(context, report, true)
+        else state.value = state.value.copy(running = true, report = report)
+    }
+
+    @Synchronized private fun finish(context: Context, ledger: DiagnosisLedger, reason: String) {
+        if (session !== ledger) return
+        session = null
+        save(context, json(ledger, ledger.finish(now(), reason), reason), false)
+    }
+
+    private fun save(context: Context, report: String, running: Boolean) {
+        val target = file(context)
+        val success = runCatching {
+            val stream = target.startWrite()
+            try { stream.write(report.toByteArray(Charsets.UTF_8)); target.finishWrite(stream) }
+            catch (e: Exception) { target.failWrite(stream); throw e }
+        }.isSuccess
+        state.value = View(running, report, !success)
+    }
+
+    // Hooks are independent from QueryLog's optional domain history.
+    internal fun query(protocol: String, status: QueryStatus, latency: Int) {
+        session?.let { it.query(now(), protocol, status, latency) }
+    }
+    internal fun route(stage: String, protocol: String = "", duration: Long? = null) {
+        session?.let { it.event(now(), "vpn", "$stage:$protocol", duration) }
+    }
+    internal fun health(protocol: String, reason: String?) {
+        session?.let { it.health(now(), protocol, reason) }
+    }
+    fun native(event: NativeEvent, duration: Long? = null) {
+        session?.let { it.event(now(), "native", event.name, duration) }
+    }
+
+    private fun environment(context: Context): String {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        val network = cm?.activeNetwork
+        val caps = network?.let { cm?.getNetworkCapabilities(it) }
+        val link = when {
+            caps == null -> "none"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "wifi+mobile"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "mobile"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+            else -> "other"
+        }
+        val provider = DohVpnService.active.value
+        val vpn = when {
+            provider != null -> "confirmed-${provider.protocolName}"
+            DohVpnService.startingOrActive -> "unconfirmed"
+            else -> "inactive"
+        }
+        val valid = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+        val privateDns = network?.let { cm?.getLinkProperties(it)?.isPrivateDnsActive } == true
+        return "network=$link;validated=$valid;vpn=$vpn;privateDns=$privateDns;filterReady=${Blocklist.ready.value};filterDamaged=${Blocklist.damaged.value}"
+    }
+
+    private fun counts(c: DiagnosisLedger.Counts) = JSONObject()
+        .put("total", c.total).put("upstream_ok", c.ok).put("cached", c.cached)
+        .put("locally_blocked", c.blocked).put("failed", c.failed)
+        .put("mean_resolver_ms", c.average).put("max_resolver_ms", c.latencyMax)
+
+    private fun json(ledger: DiagnosisLedger, data: DiagnosisLedger.Snapshot, status: String): String {
+        val events = JSONArray()
+        data.events.forEach {
+            events.put(JSONObject().put("offset_ms", it.offsetMs).put("kind", it.kind)
+                .put("detail", it.detail).put("duration_ms", it.durationMs ?: JSONObject.NULL))
+        }
+        return JSONObject().put("schema", 1).put("app_version", "2.6")
+            .put("state", status).put("complete", status == "completed")
+            .put("started_epoch_ms", ledger.wallStart).put("planned_ms", ledger.durationMs).put("elapsed_ms", data.elapsed)
+            .put("dot", counts(data.dot)).put("doh", counts(data.doh))
+            .put("encrypted_probes_ok", data.probeOk).put("encrypted_probes_failed", data.probeFailed)
+            .put("encrypted_probes_skipped", data.probeSkipped)
+            .put("longest_observed_resolver_failure_ms", data.longestFailure).put("resolver_failure_open", data.failureOpen)
+            .put("battery_start_percent", data.firstBattery ?: JSONObject.NULL).put("battery_last_percent", data.lastBattery ?: JSONObject.NULL)
+            .put("environment_samples", data.samples).put("max_sample_gap_ms", data.maxSampleGap)
+            .put("events_dropped", data.dropped).put("events", events)
+            .put("limitations", "VPN resolver observations, not independent leak/IPv6 proof. Native DNS measured only during existing revalidation. Probe tests encrypted upstream, not complete Android DNS path. Android may suspend monitoring. Battery is whole-device charge.").toString(2)
+    }
+
+    /** TXT export is a readable summary followed by the same chronological evidence as JSON. */
+    fun asText(report: String): String {
+        val r = JSONObject(report)
+        return buildString {
+            appendLine("QuickTileDNS 2.6 – Diagnose")
+            for (key in listOf("state", "planned_ms", "elapsed_ms", "dot", "doh", "encrypted_probes_ok",
+                "encrypted_probes_failed", "encrypted_probes_skipped", "longest_observed_resolver_failure_ms",
+                "resolver_failure_open", "battery_start_percent", "battery_last_percent", "environment_samples",
+                "max_sample_gap_ms", "events_dropped", "limitations")) appendLine("$key: ${r.opt(key)}")
+            appendLine("Ereignisse (Millisekunden seit Testbeginn):")
+            val entries = r.getJSONArray("events")
+            for (i in 0 until entries.length()) {
+                val e = entries.getJSONObject(i)
+                appendLine("${e.optLong("offset_ms")}  ${e.optString("kind")}  ${e.optString("detail")}  ${e.opt("duration_ms")}")
+            }
+        }
+    }
+}

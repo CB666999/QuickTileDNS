@@ -145,6 +145,22 @@ class DohVpnService : VpnService() {
         private val _status = MutableStateFlow("VPN inaktiv")
         val status: StateFlow<String> = _status
 
+        // Only while the existing VPN route is confirmed. Use its protected,
+        // encrypted resolver; never issue a raw or fallback DNS request.
+        internal suspend fun diagnosisProbe(): Pair<String, String>? {
+            val capture = withContext(Dispatchers.Main.immediate) {
+                val owner = service ?: return@withContext null
+                val reader = owner.session ?: return@withContext null
+                val provider = active.value ?: return@withContext null
+                Triple(owner, reader, provider)
+            } ?: return null
+            val result = withContext(Dispatchers.IO) { capture.second.diagnosisProbe(capture.third) }
+            return withContext(Dispatchers.Main.immediate) {
+                if (service !== capture.first || capture.first.session !== capture.second || active.value != capture.third) null
+                else capture.third.protocolName to result
+            }
+        }
+
         fun checkSystemRoute(): Boolean {
             val vpn = service ?: return false
             val reader = vpn.session ?: return false
@@ -219,6 +235,7 @@ class DohVpnService : VpnService() {
                     _active.value = null
                     prepared.reader.installResolver(next)
                     installed = true
+                    DnsDiagnosis.route("resolver-swapped-in-place", candidate.protocolName)
                     Log.i("QtRoute", "stage=resolver-swapped-in-place transport=${if (candidate.isDot) "DOT" else "DOH"}")
                     vpn.updateStatus("DNS wird geprüft …")
                     // Re-prove the local resolver path, without establishing a new
@@ -407,6 +424,7 @@ class DohVpnService : VpnService() {
             requestId() == expected && routeRevision == revision
         fun hasLocalRoute() = localDnsRoute(cm) != null
         fun routeLog(stage: String) {
+            DnsDiagnosis.route(stage, provider.protocolName)
             Log.i("QtRoute", "stage=$stage transport=${if (provider.isDot) "DOT" else "DOH"}")
         }
         routeLog("start")
@@ -539,7 +557,12 @@ class DohVpnService : VpnService() {
                 // secondary transport becoming available does not invalidate established
                 // sockets. Only a physical loss requires recycling the forwarding state.
                 // New protected connections can use the current route without a global reset.
-                override fun onLost(network: android.net.Network) { if (current()) next.resetForwarding() }
+                override fun onLost(network: android.net.Network) {
+                    if (current()) {
+                        DnsDiagnosis.route("physical-network-lost", provider.protocolName)
+                        next.resetForwarding()
+                    }
+                }
             }
             cm?.registerNetworkCallback(android.net.NetworkRequest.Builder()
                 .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -652,6 +675,7 @@ class DohVpnService : VpnService() {
                 { socket -> protect(socket) }, { socket -> protect(socket) }, ::onSessionFailed) { source, generation, ok, reason ->
                 mainHandler.post {
                     if (source === session && active.value == generation.provider && source.healthIsCurrent(generation, ok, reason)) {
+                        DnsDiagnosis.health(generation.provider.protocolName, if (ok) null else reason?.name ?: "UNKNOWN")
                         updateStatus(if (ok) "${generation.provider.name} · ${generation.provider.protocolName} verbunden"
                             else "${reason?.description ?: "DNS nicht erreichbar"} · kein DNS-Ersatz")
                         if (source.needsUpstreamRecovery()) scheduleDnsRecovery(source) else cancelDnsRecovery()
@@ -664,6 +688,7 @@ class DohVpnService : VpnService() {
             throw e
         }
         session = next.also { it.start() }
+        DnsDiagnosis.route("tun-established", provider.protocolName)
         runCatching { previous?.stop() }
 
         _active.value = null
@@ -687,6 +712,7 @@ class DohVpnService : VpnService() {
     }
 
     private fun beginExplicitStop(startId: Int) {
+        DnsDiagnosis.route("stop-requested")
         // Only a live compatibility-mode VPN has borrowed the native strict mode.
         // An external Off/Automatic choice, revoke, failure or a second stop must
         // not wait for DNS. Pending stop ownership remains armed until actual close.
@@ -751,7 +777,10 @@ class DohVpnService : VpnService() {
             if (closingId != null) Log.i("QtHandover", "nativeSettingStrict=$nativeStrict elapsedMs=${SystemClock.elapsedRealtime() - handoverStart}")
         }
         runCatching { session?.stop() }
-        if (closingId != null) Log.i("QtHandover", "tunCloseReturned elapsedMs=${SystemClock.elapsedRealtime() - handoverStart}")
+        if (closingId != null) {
+            DnsDiagnosis.route("tun-closed", duration = SystemClock.elapsedRealtime() - handoverStart)
+            Log.i("QtHandover", "tunCloseReturned elapsedMs=${SystemClock.elapsedRealtime() - handoverStart}")
+        }
         session = null
         _active.value = null
         service = null
@@ -771,6 +800,7 @@ class DohVpnService : VpnService() {
             _active.value = null
             _routeConflict.value = false
             val id = sessionId
+            DnsDiagnosis.route("reader-failed")
             Log.i("QtRoute", "stage=reader-failed")
             // A dead reader's TUN must be released before resuming the selected
             // native resolver or opening another Android interface.
@@ -1049,6 +1079,14 @@ private class Session(
         else -> DnsFailure.UPSTREAM
     }
 
+    fun diagnosisProbe(provider: DohProvider): String {
+        val generation = resolver
+        if (!current(generation) || generation.provider != provider ||
+            generation.pool.activeCount > 0 || generation.pool.queue.isNotEmpty()) return "SKIPPED"
+        val result = probeResult(generation)
+        return if (!current(generation)) "SKIPPED" else if (result.ok) "OK" else result.reason?.name ?: "UNKNOWN"
+    }
+
     fun probe(forceReport: Boolean = false): Boolean {
         if (!alive.get()) return false
         val generation = resolver
@@ -1197,7 +1235,10 @@ private class Session(
             it.set(true)
             return DnsMessage.errorReply(message, DnsMessage.RCODE_NXDOMAIN)
         }
-        Blocklist.localResponseCode(question, uid)?.let { return DnsMessage.errorReply(message, it) }
+        Blocklist.localResponseCode(question, uid)?.let {
+            if (current(generation)) DnsDiagnosis.query(protocol, QueryStatus.BLOCKED, 0)
+            return DnsMessage.errorReply(message, it)
+        }
         generation.cache.get(message)?.let {
             QueryLog.record(question, QueryStatus.CACHED, 0, uid, DnsMessage.rcode(it), resolverName, protocol)
             return it
@@ -1247,6 +1288,7 @@ private class Session(
         }
         // Never start teardown while holding the TUN output lock.
         failure?.let {
+            DnsDiagnosis.route("tun-write-failed")
             if (restart) readerFailed(it)
             else Log.w(TAG, "Cannot write an answer to the tunnel", it)
         }
