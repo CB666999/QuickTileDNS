@@ -72,3 +72,13 @@ else
 fi
 grep -Fq 'OK (1 test)' audit/device.txt
 wait "$server"
+
+# Separate from the normal VPN test, after both packet-capture controls.
+if [[ "${1:-dot}" == dot && "${3:-0}" =~ ^[12]$ ]]; then
+  lanes=24
+  if [[ "$3" == 2 ]]; then lanes=32; fi
+  timeout 90 adb shell am instrument -w -e lanes "$lanes" -e class 'com.rbn.qtsettings.SparkleDnsInstrumentedTest#compareDotBurstOnEmulator' "$runner" | tee audit/burst-result.txt
+  adb logcat -d -s QtBurst:I | grep -F 'QtBurst lanes=' | tee audit/burst.txt
+  grep -Fq 'OK (1 test)' audit/burst-result.txt
+  test "$(grep -c 'scenario=' audit/burst.txt)" = 3
+fi

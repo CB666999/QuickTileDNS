@@ -655,6 +655,14 @@ class SparkleDnsInstrumentedTest {
         }
     }
 
+    @Test fun compareDotBurstOnEmulator() {
+        check(Build.HARDWARE in setOf("ranchu", "goldfish"))
+        val requested = InstrumentationRegistry.getArguments().getString("lanes")
+        assumeTrue(requested != null)
+        val lanes = requireNotNull(requested).toInt()
+        cc.skysparkle.sparkledns.DotBurstBenchmark.run(lanes)
+    }
+
     @Test fun emulatorFullRoutingLocalDnsAndRestore() {
         // Only change app-ops on the disposable AOSP emulator.
         assumeTrue(Build.HARDWARE in setOf("ranchu", "goldfish"))

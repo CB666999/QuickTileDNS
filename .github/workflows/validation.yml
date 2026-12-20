@@ -105,7 +105,7 @@ jobs:
           profile: Nexus 6
           emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-metrics -tcpdump /tmp/quicktile.pcap
           disable-animations: true
-          script: bash scripts/weekly_device.sh ${{ matrix.transport }} ${{ github.event_name == 'pull_request' && 'quick' || 'full' }}
+          script: bash scripts/weekly_device.sh ${{ matrix.transport }} ${{ github.event_name == 'pull_request' && 'quick' || 'full' }} ${{ matrix.repeat }}
       - name: Check packet capture internally and publish only summary
         if: always()
         run: QT_QUICK=${{ github.event_name == 'pull_request' && '1' || '0' }} python3 scripts/check_probe.py ${{ matrix.transport }}
@@ -117,6 +117,7 @@ jobs:
             audit/probe.md
             audit/device.txt
             audit/metrics.txt
+            audit/burst.txt
           if-no-files-found: warn
   instrumentation-suite:
     if: github.event_name != 'pull_request'
