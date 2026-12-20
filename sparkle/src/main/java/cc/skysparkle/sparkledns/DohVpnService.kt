@@ -36,6 +36,26 @@ private const val MTU = 4096
 private fun fullDnsRoute(links: android.net.LinkProperties?) =
     links != null && links.dnsServers.singleOrNull()?.hostAddress == DNS_ADDRESS &&
         links.routes.any { it.isDefaultRoute && it.destination.address is java.net.Inet4Address }
+// The link stamp deliberately omits unrelated properties (e.g. MTU or
+// metering changes). Only a change to the actual default DNS path invalidates
+// a pending resolver challenge.
+private data class LocalDnsRoute(
+    val network: android.net.Network,
+    val interfaceName: String?,
+    val privateDnsActive: Boolean,
+    val privateDnsName: String?,
+)
+
+private fun localDnsRoute(cm: android.net.ConnectivityManager?): LocalDnsRoute? = runCatching {
+    val manager = cm ?: return@runCatching null
+    val network = manager.activeNetwork ?: return@runCatching null
+    val caps = manager.getNetworkCapabilities(network) ?: return@runCatching null
+    if (!caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) return@runCatching null
+    val links = manager.getLinkProperties(network) ?: return@runCatching null
+    if (!fullDnsRoute(links) || manager.activeNetwork != network) return@runCatching null
+    LocalDnsRoute(network, links.interfaceName, links.isPrivateDnsActive, links.privateDnsServerName)
+}.getOrNull()
+
 private const val WORKERS = 16
 private const val TAG = "SkysparkleDNS"
 private const val CHANNEL_ID = "vpn_status"
@@ -126,9 +146,8 @@ class DohVpnService : VpnService() {
             val vpn = service ?: return false
             val reader = vpn.session ?: return false
             val cm = vpn.getSystemService(android.net.ConnectivityManager::class.java) ?: return false
-            val network = cm.activeNetwork ?: return false
-            if (!fullDnsRoute(cm.getLinkProperties(network))) return false
-            return reader.checkResolver(network) && network == cm.activeNetwork && reader === vpn.session
+            val route = localDnsRoute(cm) ?: return false
+            return reader.checkResolver(route.network) && route == localDnsRoute(cm) && reader === vpn.session
         }
 
         /** Explicit confirmation in QuickTile. Keep the existing interface and DNS reader. */
@@ -295,19 +314,19 @@ class DohVpnService : VpnService() {
 
     // Private DNS validation may finish after the initial resolver test. If Android
     // switches to its own resolver on the VPN, do not keep advertising local protection.
-    private fun verifyRoute(next: Session, manager: android.net.ConnectivityManager, expected: String?): Boolean =
+    private fun verifyRoute(next: Session, manager: android.net.ConnectivityManager, expected: String?): LocalDnsRoute? =
         runCatching {
-            verifyResolverRoute(
+            var proved: LocalDnsRoute? = null
+            val ok = verifyResolverRoute(
                 current = { session === next && requestId() == expected },
-                localNetwork = {
-                    manager.activeNetwork?.takeIf { network ->
-                        fullDnsRoute(manager.getLinkProperties(network))
-                    }
+                localNetwork = { localDnsRoute(manager) },
+                observed = { route ->
+                    next.checkResolver(route.network).also { answer -> if (answer) proved = route }
                 },
-                observed = next::checkResolver,
                 settle = { SystemClock.sleep(350) },
             )
-        }.getOrDefault(false)
+            if (ok) proved else null
+        }.getOrNull()
 
     private fun beginRoute(next: Session, provider: DohProvider, strict: Boolean) {
         routeProvider = provider
@@ -316,10 +335,11 @@ class DohVpnService : VpnService() {
         val cm = getSystemService(android.net.ConnectivityManager::class.java)
         fun current() = session === next && sessionId == expected &&
             requestId() == expected && routeRevision == revision
-        fun hasLocalRoute() = runCatching {
-            val network = cm?.activeNetwork ?: return@runCatching false
-            fullDnsRoute(cm.getLinkProperties(network))
-        }.getOrDefault(false)
+        fun hasLocalRoute() = localDnsRoute(cm) != null
+        fun routeLog(stage: String) {
+            Log.i("QtRoute", "stage=$stage transport=${if (provider.isDot) "DOT" else "DOH"}")
+        }
+        routeLog("start")
 
         // A nonfunctional full tunnel must not become an accidental permanent kill switch.
         // Leave enough time for Android validation and for the explicit compatibility choice.
@@ -327,7 +347,10 @@ class DohVpnService : VpnService() {
             if (routeDeadline != null) return
             val timeout = Runnable {
                 routeDeadline = null
-                if (current() && _active.value == null) rejectRoute(strict)
+                if (current() && _active.value == null) {
+                    routeLog("deadline")
+                    rejectRoute(strict)
+                }
             }
             routeDeadline = timeout
             mainHandler.postDelayed(timeout, ROUTE_CONFIRMATION_TIMEOUT_MS)
@@ -351,12 +374,14 @@ class DohVpnService : VpnService() {
                 mainHandler.post {
                     if (!current()) return@post
                     if (!routed || !hasLocalRoute()) {
+                        routeLog(if (hasLocalRoute()) "source-mismatch" else "no-local-route")
                         done(false)
                         return@post
                     }
                     val first = !prepared
                     if (first) {
                         if (!runCatching { onReady(provider.url) }.getOrDefault(false)) {
+                            routeLog("lease-wait")
                             // Never disable native DNS without the recovery service.
                             if (!strict && ++waitingForLease >= 2 && strictStillSelected()) {
                                 waitingForLease = 0
@@ -370,9 +395,13 @@ class DohVpnService : VpnService() {
                     }
                     Thread({
                         if (first) SystemClock.sleep(900)
-                        val ok = cm != null && verifyRoute(next, cm, expected)
+                        val proved = cm?.let { verifyRoute(next, it, expected) }
                         mainHandler.post {
-                            if (current()) done(ok && hasLocalRoute())
+                            if (current()) {
+                                val ok = proved != null && proved == localDnsRoute(cm)
+                                routeLog(if (ok) "probe-observed" else if (proved == null) "probe-missed" else "probe-stale")
+                                done(ok)
+                            }
                         }
                     }, "sparkle-system-dns").start()
                 }
@@ -398,6 +427,7 @@ class DohVpnService : VpnService() {
                 _routeConflict.value = false
                 _active.value = provider
                 if (recovered) {
+                    routeLog("confirmed")
                     updateStatus("DNS-Tunnel aktiv · ${provider.protocolName} wird geprüft")
                     Thread({ next.probe(forceReport = true) }, "sparkle-check").start()
                 }
@@ -406,10 +436,27 @@ class DohVpnService : VpnService() {
         recovery = watch
         // Do not advance the initial settle period on Android's immediate callback.
         val settleUntil = SystemClock.elapsedRealtime() + PRIVATE_DNS_SETTLE_MS
+        var lastDefault = cm?.activeNetwork
+        var lastRoute = localDnsRoute(cm)
+        fun validated(network: android.net.Network?) = network?.let {
+            cm?.getNetworkCapabilities(it)?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        } == true
+        var lastValidated = validated(lastDefault)
         val callback = object : android.net.ConnectivityManager.NetworkCallback() {
             private fun changed() {
-                if (current()) watch.request(maxOf(400L, settleUntil - SystemClock.elapsedRealtime()))
+                if (!current()) return
+                val default = cm?.activeNetwork
+                val route = localDnsRoute(cm)
+                val isValidated = validated(default)
+                if (default == lastDefault && route == lastRoute && isValidated == lastValidated) return
+                lastDefault = default
+                lastRoute = route
+                lastValidated = isValidated
+                routeLog("link-changed")
+                watch.request(maxOf(400L, settleUntil - SystemClock.elapsedRealtime()))
             }
+            override fun onAvailable(network: android.net.Network) = changed()
+            override fun onCapabilitiesChanged(network: android.net.Network, caps: android.net.NetworkCapabilities) = changed()
             override fun onLinkPropertiesChanged(network: android.net.Network, links: android.net.LinkProperties) = changed()
             override fun onLost(network: android.net.Network) = changed()
         }
@@ -606,6 +653,19 @@ class DohVpnService : VpnService() {
     }
 
     private fun stopSession() {
+        // A late onDestroy/onRevoke from the old Service instance must not
+        // clear the replacement instance's global state or notification.
+        if (service != null && service !== this) {
+            stopHandover?.let { mainHandler.removeCallbacks(it) }
+            stopHandover = null
+            clearMonitor()
+            mainHandler.removeCallbacks(updateCheck)
+            runCatching { session?.stop() }
+            session = null
+            sessionId = null
+            handoverId = null
+            return
+        }
         stopHandover?.let { mainHandler.removeCallbacks(it) }
         stopHandover = null
         clearMonitor()
@@ -640,6 +700,11 @@ class DohVpnService : VpnService() {
             _active.value = null
             _routeConflict.value = false
             val id = sessionId
+            Log.i("QtRoute", "stage=reader-failed")
+            // A dead reader's TUN must be released before resuming the selected
+            // native resolver or opening another Android interface.
+            session = null
+            runCatching { failed.stop() }
             val canRetry = id != null && id == requestId() &&
                 runCatching { beforeReconnect(id) }.getOrDefault(false)
             if (!canRetry) {
@@ -648,26 +713,44 @@ class DohVpnService : VpnService() {
                 stopSelf()
                 return@post
             }
-            session = null
-            runCatching { failed.stop() }
             updateStatus("VPN unterbrochen · nativer DNS aktiv · erneuter Verbindungsversuch")
-            val retry = Runnable {
-                if (service !== this || session != null || id != sessionId) return@Runnable
-                if (id != requestId() || !runCatching { beforeReconnect(id) }.getOrDefault(false)) {
-                    stopSession()
-                    stopSelf()
-                    return@Runnable
-                }
-                try {
-                    startSession()
-                } catch (e: Exception) {
-                    Log.w(TAG, "Cannot re-establish DNS tunnel", e)
-                    stopSession()
-                    stopSelf()
+            val manager = getSystemService(android.net.ConnectivityManager::class.java)
+            val gate = VpnRouteReleaseGate<android.net.Network>()
+            val delay = if (readerFailures == 0) 0L else retryDelay(readerFailures - 1)
+            val releaseDeadline = SystemClock.elapsedRealtime() + delay + 30_000L
+            val retry = object : Runnable {
+                override fun run() {
+                    if (service !== this@DohVpnService || session != null || id != sessionId) return
+                    val expired = SystemClock.elapsedRealtime() >= releaseDeadline
+                    if (id != requestId() || expired) {
+                        Log.i("QtRoute", "stage=${if (expired) "reader-release-timeout" else "reader-release-cancelled"}")
+                        stopSession()
+                        stopSelf()
+                        return
+                    }
+                    val physical = manager?.let(VpnRouteRelease::physicalDefault)
+                    if (!gate.observe(physical, SystemClock.elapsedRealtime())) {
+                        mainHandler.postDelayed(this, 100L)
+                        return
+                    }
+                    Log.i("QtRoute", "stage=reader-release-ready")
+                    if (!runCatching { beforeReconnect(id) }.getOrDefault(false)) {
+                        stopSession()
+                        stopSelf()
+                        return
+                    }
+                    try {
+                        readerRetry = null
+                        startSession()
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Cannot re-establish DNS tunnel", e)
+                        stopSession()
+                        stopSelf()
+                    }
                 }
             }
             readerRetry = retry
-            mainHandler.postDelayed(retry, if (readerFailures == 0) 0 else retryDelay(readerFailures - 1))
+            mainHandler.postDelayed(retry, delay)
             readerFailures = (readerFailures + 1).coerceAtMost(6)
         }
     }
@@ -812,6 +895,7 @@ private class Session(
     fun checkResolver(network: android.net.Network): Boolean {
         val name = "qt-check-" + java.util.UUID.randomUUID() + ".example.org"
         val received = AtomicBoolean()
+        val callbackResult = java.util.concurrent.atomic.AtomicReference("timeout")
         probes[name] = received
         try {
             // getAllByName can block for the full system resolver timeout on
@@ -824,16 +908,26 @@ private class Session(
                     android.net.DnsResolver.FLAG_NO_CACHE_STORE, // Every challenge has a new UUID.
                     java.util.concurrent.Executor { it.run() }, signal,
                     object : android.net.DnsResolver.Callback<List<InetAddress>> {
-                        override fun onAnswer(answer: List<InetAddress>, rcode: Int) = done.countDown()
-                        override fun onError(error: android.net.DnsResolver.DnsException) = done.countDown()
+                        override fun onAnswer(answer: List<InetAddress>, rcode: Int) {
+                            callbackResult.set("answer")
+                            done.countDown()
+                        }
+                        override fun onError(error: android.net.DnsResolver.DnsException) {
+                            callbackResult.set("error")
+                            done.countDown()
+                        }
                     },
                 )
                 done.await(1200, java.util.concurrent.TimeUnit.MILLISECONDS)
                 return alive.get() && received.get()
             } finally { signal.cancel() }
         } catch (_: Exception) {
+            callbackResult.set("exception")
             return false
-        } finally { probes.remove(name) }
+        } finally {
+            probes.remove(name)
+            Log.i("QtRoute", "stage=resolver-challenge transport=${if (isDoh) "DOH" else "DOT"} observed=${received.get()} callback=${callbackResult.get()}")
+        }
     }
 
     private fun probeResult(): DnsHealth = try {

@@ -18,18 +18,9 @@ import com.rbn.qtsettings.utils.Constants.PRIVATE_DNS_SPECIFIER
 /** A VPN close is asynchronous: a missing default network is not proof of release.
  * Require the same confirmed physical network to remain visible before restarting.
  */
-internal class VpnReleaseGate<T : Any>(private val settleMs: Long = 500L) {
-    private var candidate: T? = null
-    private var since = 0L
-
-    fun observe(network: T?, now: Long): Boolean {
-        if (network == null || candidate != network) {
-            candidate = network
-            since = now
-            return false
-        }
-        return now - since >= settleMs
-    }
+internal class VpnReleaseGate<T : Any>(settleMs: Long = 500L) {
+    private val gate = cc.skysparkle.sparkledns.VpnRouteReleaseGate<T>(settleMs)
+    fun observe(network: T?, now: Long) = gate.observe(network, now)
 }
 
 object VpnDetectionUtils {
@@ -59,13 +50,7 @@ object VpnDetectionUtils {
      * default (or a still-published VPN) as a usable physical network.
      */
     internal fun releasedPhysicalDefault(context: Context): Network? = runCatching {
-        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return@runCatching null
-        val network = cm.activeNetwork ?: return@runCatching null
-        val caps = cm.getNetworkCapabilities(network) ?: return@runCatching null
-        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ||
-            !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
-            cm.allNetworks.any { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true } ||
-            cm.activeNetwork != network) null else network
+        context.getSystemService(ConnectivityManager::class.java)?.let(cc.skysparkle.sparkledns.VpnRouteRelease::physicalDefault)
     }.getOrNull()
 
     fun getCurrentPrivateDnsMode(context: Context): String {

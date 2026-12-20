@@ -30,6 +30,8 @@ internal object SparkleBridge {
     private var pendingStopLease: Pair<String?, Boolean>? = null
     private val revalidationHandler by lazy { Handler(Looper.getMainLooper()) }
     private var nativeRevalidation: Runnable? = null
+    private var transportSwitchGeneration = 0L
+    private var transportSwitch: Pair<Long, String?>? = null
     private var nativeRecoveryAttempt: NativeRecoveryAttempt? = null
 
     private class NativeRecoveryAttempt(val network: Network) {
@@ -162,6 +164,29 @@ internal object SparkleBridge {
         nativeRevalidation = null
         nativeRecoveryAttempt?.let(::cancelNativeAttempt)
     }
+
+    /** Provider-to-provider handoff differs from a final Off: restore the
+     * user's strict setting at TUN release, but do not start an independent
+     * probe of that old provider while a replacement is being prepared. */
+    @Synchronized fun beginTransportSwitch(context: Context): Long {
+        val token = ++transportSwitchGeneration
+        transportSwitch = token to requestId(context)
+        cancelNativeRevalidation()
+        return token
+    }
+
+    @Synchronized fun finishTransportSwitch(context: Context, token: Long) {
+        if (transportSwitch?.first != token) return
+        transportSwitch = null
+        // A failed/cancelled switch can leave the user on native strict DNS.
+        // Resume its normal recovery, only when there is no replacement VPN.
+        if (!stopRequested && !restoreFailed.value && requestId(context) == null &&
+            !DohVpnService.startingOrActive && strictConfigured(context)) {
+            host(context)?.let { revalidateNativeNetwork(context, it) }
+        }
+    }
+
+    @Synchronized fun transportSwitchCurrent(token: Long) = transportSwitch?.first == token
 
     private fun notifyNativeDns(app: Context) {
         runCatching {
@@ -370,8 +395,11 @@ internal object SparkleBridge {
             val restored = restore(context)
             RecoveryLease.release(context, keepLease = !restored)
             stopRequested = false
-            if (restored && borrowedHost != null && mode(context) == DNS_MODE_ON && host(context) == borrowedHost)
-                revalidateNativeNetwork(context, borrowedHost)
+            if (restored && borrowedHost != null && mode(context) == DNS_MODE_ON && host(context) == borrowedHost) {
+                if (id != null && transportSwitch?.second == id) {
+                    android.util.Log.i("QtRoute", "stage=switch-native-refresh-deferred")
+                } else revalidateNativeNetwork(context, borrowedHost)
+            }
         } else if (pending == null && (requestId(context) == null || requestId(context) == id)) {
             // A failed callback must not leave the app permanently unable to start.
             // If ownership remains, the pre-existing recovery lease stays armed.

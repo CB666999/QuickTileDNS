@@ -262,6 +262,32 @@ class SparkleDnsInstrumentedTest {
                     }
                 }
             }
+            // The previous run failed specifically on the Cloudflare
+            // DoH -> DoT transition. Repeat it three more times on the same
+            // running app, without weakening any of the original 16 checks.
+            val cloudflare = hosts[1]
+            repeat(3) { iteration ->
+                for (transport in listOf(DnsTransport.DOH, DnsTransport.DOT)) {
+                    val expected = requireNotNull(if (transport == DnsTransport.DOT)
+                        cc.skysparkle.sparkledns.ResolverCatalog.dot(cloudflare) else prefs.httpsProvider(cloudflare))
+                    assertEquals("Cloudflare repeat ${iteration + 1} $transport",
+                        SystemQuickActionResult.SUCCESS, kotlinx.coroutines.runBlocking {
+                            SystemQuickActions.setActiveDnsTransport(app, cloudflare, transport)
+                        })
+                    val actual = requireNotNull(DohVpnService.active.value)
+                    assertEquals(expected.url, actual.url)
+                    assertEquals(transport == DnsTransport.DOT, actual.isDot)
+                    assertTrue("Cloudflare verified VPN route", DohVpnService.checkSystemRoute())
+                    assertAuditLocalBlock("cloudflare-repeat-$iteration-${transport.name.lowercase()}.$domain")
+                    val client = cc.skysparkle.sparkledns.DohClient(app, actual)
+                    try {
+                        val answer = client.query(DnsMessage.buildQuery("example.org"))
+                        assertEquals("Cloudflare encrypted query", 0, DnsMessage.rcode(answer))
+                        assertTrue("No IPv4 answer", (answer[6].toInt() and 255) != 0 || (answer[7].toInt() and 255) != 0)
+                    } finally { client.shutdown() }
+                    android.util.Log.i("QtAudit", "cloudflareRepeat=${iteration + 1} protocol=$transport routeAndDns=ok")
+                }
+            }
             assertEquals(SystemQuickActionResult.SUCCESS, SystemQuickActions.setDnsMode(app, "off"))
             awaitState("Explicit Off did not release VPN") { !DohVpnService.startingOrActive }
             assertEquals("off", Settings.Global.getString(resolver, PRIVATE_DNS_MODE))

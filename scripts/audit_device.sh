@@ -40,7 +40,7 @@ case "${1:?audit lane missing}" in
 esac
 collect_metrics() {
     # Only fixed synthetic audit identifiers, not full logcat or network addresses.
-    adb logcat -d -s QtAudit:I | grep -E 'provider=[1-4] protocol=(DOT|DOH) round=[12] routeAndDns=ok|handoverRound=[12] (mobileDohWifiOff|liveDoh)=ok|sustained(Normal|Independent|Bound)?Doh=ok queries=50 elapsedMs=[0-9]+|independentUid=(true|false) explicit=(true|false) activeVpn=(true|false) reachedTunnel=(true|false) rcode=([0-9]+|none)' > audit/extended-metrics.txt || true
+    adb logcat -d -s QtAudit:I | grep -E 'provider=[1-4] protocol=(DOT|DOH) round=[12] routeAndDns=ok|cloudflareRepeat=[1-3] protocol=(DOT|DOH) routeAndDns=ok|handoverRound=[12] (mobileDohWifiOff|liveDoh)=ok|sustained(Normal|Independent|Bound)?Doh=ok queries=50 elapsedMs=[0-9]+|independentUid=(true|false) explicit=(true|false) activeVpn=(true|false) reachedTunnel=(true|false) rcode=([0-9]+|none)' > audit/extended-metrics.txt || true
 }
 collect_exit() {
     local rc=$?
@@ -53,6 +53,10 @@ collect_exit() {
         adb logcat -d -s AndroidRuntime:E ConnectivityService:I NetworkMonitor:I > audit/emulator-network.txt || true
         cat audit/emulator-crashes.txt audit/emulator-network.txt 2>/dev/null || true
         adb logcat -d -s QtDnsSwitch:W | grep -E 'stage=[a-z-]+ transport=(DOH|DOT)' || true
+        # Fixed stage names and booleans only: distinguish route publication,
+        # recovery lease, actual TUN observation and native revalidation.
+        adb logcat -d -s QtRoute:I | grep -E 'stage=(start|deadline|source-mismatch|no-local-route|lease-wait|probe-observed|probe-missed|probe-stale|confirmed|link-changed|reader-failed|reader-release-ready|reader-release-cancelled|reader-release-timeout|switch-native-refresh-deferred|switch-release-ready|resolver-challenge)( transport=(DOH|DOT))?( observed=(true|false) callback=(answer|error|timeout|exception))?$' || true
+        adb logcat -d -s QtHandover:I | grep -E 'nativeRevalidation=(probe|ready|cancelled|expired) attempts=[0-9]+ elapsedMs=[0-9]+|nativeProbe=(answer|unavailable) validated=(true|false) elapsedMs=[0-9]+|nativeDotProbe=(answer|unavailable) reason=(answer|dns_error|bootstrap|tls|timeout|io|cancelled|error) validated=(true|false) elapsedMs=[0-9]+|nativeConnectivityHint=(true|false) elapsedMs=[0-9]+' || true
     fi
     return "$rc"
 }
@@ -70,6 +74,11 @@ case "$1" in
         for round in 1 2; do
           grep -Fq "provider=$provider protocol=$protocol round=$round routeAndDns=ok" audit/extended-metrics.txt
         done
+      done
+    done
+    for repeat in 1 2 3; do
+      for protocol in DOT DOH; do
+        grep -Fq "cloudflareRepeat=$repeat protocol=$protocol routeAndDns=ok" audit/extended-metrics.txt
       done
     done
     ;;
