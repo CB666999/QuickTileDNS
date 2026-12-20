@@ -9,6 +9,15 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 class DotConnectionSlotsTest {
+    @Test fun sequentialTrafficReusesWarmLaneWithoutOpeningAllConnections() {
+        val slots = DotConnectionSlots(listOf(1, 2, 3))
+        repeat(30) { assertEquals(1, slots.withSlot(1000) { it }) }
+        slots.withSlot(1000) { first ->
+            assertEquals(1, first)
+            assertEquals(2, slots.withSlot(1000) { it })
+        }
+    }
+
     @Test fun stalledLaneDoesNotHoldOtherLanes() {
         val slots = DotConnectionSlots(listOf(1, 2))
         val entered = CountDownLatch(1)

@@ -1183,7 +1183,12 @@ private class Session(
                 try {
                     val datagram = Packet.parseUdp(buf, n)
                     if (datagram != null) {
-                        if (datagram.dstPort == 53) dispatch(datagram) else udp.forward(datagram)
+                        if (datagram.dstPort == 53) dispatch(datagram)
+                        else if (DnsEgressPolicy.blockUdp(datagram.dstIp, datagram.dstPort)) {
+                            // Fail prohibited QUIC/DoQ promptly instead of silently
+                            // dropping every handshake until the browser times out.
+                            Packet.udpPortUnreachable(buf, n)?.let { emit(it) }
+                        } else udp.forward(datagram)
                     } else Ipv4TcpPacket.parse(buf, n)?.let { segment ->
                         if (segment.dport == 53) resolver.dnsTcp.forward(segment) else tcp.forward(segment)
                     }
@@ -1322,7 +1327,7 @@ private class Session(
             return LocalReply(DnsMessage.errorReply(message, DnsMessage.RCODE_NXDOMAIN))
         }
         Blocklist.localResponseCode(question, -1)?.let {
-            if (current(generation)) DnsDiagnosis.query(protocol, QueryStatus.BLOCKED, 0)
+            if (current(generation)) DnsDiagnosis.query(protocol, QueryStatus.BLOCKED, 0, question, it)
             return LocalReply(DnsMessage.errorReply(message, it))
         }
         generation.cache.get(message)?.let {

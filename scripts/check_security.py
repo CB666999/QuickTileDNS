@@ -53,7 +53,7 @@ check(len(paths) == 1 and paths[0].tag == 'cache-path' and paths[0].get('path') 
 
 for path, terms in {
     dns/'DohClient.kt': ['if (!provider.isDot) throw IOException', 'DotTransport(provider.name, protectSocket', 'bootstrap.value.resolve(provider.name, budget)', 'if (!protect(socket)) throw IOException'],
-    dns/'DotTransport.kt': ['DotTransport("dns.quad9.net", protect, { ips }, diagnosticStage = "bootstrap-transport")', 'ProtectedSocketFactory(protect).createSocket()', 'endpointIdentificationAlgorithm = "HTTPS"', 'serverNames = listOf(SNIHostName(host))', 'fresh.startHandshake()', 'lock.tryLock(remaining(), TimeUnit.MILLISECONDS)'],
+    dns/'DotTransport.kt': ['DotTransport("dns.quad9.net", protect, { ips }, diagnosticStage = "bootstrap-transport", laneCount = 1)', 'ProtectedSocketFactory(protect).createSocket()', 'endpointIdentificationAlgorithm = "HTTPS"', 'serverNames = listOf(SNIHostName(host))', 'fresh.startHandshake()', 'lock.tryLock(remaining(), TimeUnit.MILLISECONDS)'],
     dns/'Prefs.kt': ['fun provider(host: String): DohProvider? = ResolverCatalog.dot(host)', 'fun selectedDohProvider(): DohProvider? = null', 'transport == DnsTransport.DOT'],
     dns/'DohVpnService.kt': ['if (!candidate.isDot) return LiveResolverSwitch.UNSUPPORTED', 'if (!provider.isDot) {'],
     dns/'Ddns.kt': ['ListDns(context)', '.followRedirects(false)', '.followSslRedirects(false)', '.proxy(Proxy.NO_PROXY)', 'url.isHttps', 'https://www.duckdns.org/update'],

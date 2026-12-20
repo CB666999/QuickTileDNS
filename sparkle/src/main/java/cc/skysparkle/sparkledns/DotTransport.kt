@@ -9,7 +9,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
-import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.LinkedBlockingDeque
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -19,11 +19,13 @@ import javax.net.ssl.SSLSocketFactory
 
 /** Exclusive, bounded lease: a hung connection must not serialize all DNS clients. */
 internal class DotConnectionSlots<T : Any>(slots: List<T>) {
-    private val available = ArrayBlockingQueue<T>(slots.size).apply { addAll(slots) }
+    // Reuse the most recently successful/used lane rather than opening every
+    // idle TLS connection in round-robin order for sequential requests.
+    private val available = LinkedBlockingDeque<T>(slots.size).apply { addAll(slots) }
     fun <R> withSlot(timeoutMs: Long, use: (T) -> R): R {
         if (timeoutMs <= 0) throw SocketTimeoutException("DoT budget exhausted")
         val item = try {
-            available.poll(timeoutMs, TimeUnit.MILLISECONDS)
+            available.pollFirst(timeoutMs, TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             throw InterruptedIOException("DoT lookup interrupted")
@@ -31,7 +33,7 @@ internal class DotConnectionSlots<T : Any>(slots: List<T>) {
         try {
             return use(item)
         } finally {
-            check(available.offer(item))
+            check(available.offerFirst(item))
         }
     }
 }
@@ -48,11 +50,12 @@ internal class DotTransport(
     private val addresses: (Long) -> List<InetAddress>,
     private val port: Int = 853,
     private val diagnosticStage: String = "transport",
+    laneCount: Int = DOT_CONNECTION_LANES,
 ) : Transport {
     override val lastProtocol = "DoT"
     @Volatile private var closed = false
     private val next = AtomicInteger()
-    private val lanes = List(DOT_CONNECTION_LANES) { Lane() }
+    private val lanes = List(laneCount) { Lane() }
     private val slots = DotConnectionSlots(lanes)
 
     private inner class Lane {
@@ -216,12 +219,17 @@ internal class DotBootstrap(
     private val lookupOverride: ((ByteArray, Long) -> ByteArray)? = null,
 ) {
     private val lock = java.util.concurrent.locks.ReentrantLock()
-    @Volatile private var cache = DnsCache(maxEntries = 16, maxBytes = 65536, clock = clock)
+    private val cache = DnsCache(maxEntries = 16, maxBytes = 65536, clock = clock)
+    private val networkEpoch = java.util.concurrent.atomic.AtomicLong()
+    private data class RecentFailure(val host: String, val epoch: Long, val until: Long)
+    // Guarded by lock. A rapid failure is shared by all waiters, not repeated
+    // by each queued DNS question and its transport retry.
+    private var recentFailure: RecentFailure? = null
     private val ips = listOf(
         InetAddress.getByAddress(byteArrayOf(9, 9, 9, 9)),
         InetAddress.getByAddress(byteArrayOf(149.toByte(), 112, 112, 112)),
     )
-    private val resolver = DotTransport("dns.quad9.net", protect, { ips }, diagnosticStage = "bootstrap-transport")
+    private val resolver = DotTransport("dns.quad9.net", protect, { ips }, diagnosticStage = "bootstrap-transport", laneCount = 1)
     @Volatile private var closed = false
 
     fun resolve(host: String, budget: Long): List<InetAddress> {
@@ -240,18 +248,36 @@ internal class DotBootstrap(
         if (!acquired) throw SocketTimeoutException("DoT bootstrap busy")
         try {
             if (closed || remaining() <= 0) throw SocketTimeoutException("DoT bootstrap deadline")
-            val currentCache = cache
-            currentCache.get(query)?.let { return listAddresses(query, it) }
-            val answer = lookupOverride?.invoke(query, remaining()) ?: resolver.query(query, remaining())
-            val addresses = listAddresses(query, answer)
-            if (closed || remaining() <= 0) throw SocketTimeoutException("DoT bootstrap deadline")
-            if (currentCache === cache) currentCache.put(query, answer)
-            return addresses
+            cache.get(query)?.let { return listAddresses(query, it) }
+            val epoch = networkEpoch.get()
+            val name = ResolverCatalog.key(host)
+            if (recentFailure?.let { it.host == name && it.epoch == epoch && clock() < it.until } == true)
+                throw java.net.UnknownHostException("Shared encrypted bootstrap failure")
+            try {
+                val answer = lookupOverride?.invoke(query, remaining()) ?: resolver.query(query, remaining())
+                val addresses = listAddresses(query, answer)
+                if (closed || remaining() <= 0 || networkEpoch.get() != epoch)
+                    throw SocketTimeoutException("DoT bootstrap expired or network changed")
+                recentFailure = null
+                cache.put(query, answer)
+                return addresses
+            } catch (failure: IOException) {
+                if (!closed && networkEpoch.get() == epoch) {
+                    recentFailure = RecentFailure(name, epoch, clock() + 350L)
+                }
+                // Do not immediately re-enter bootstrap through every data-lane
+                // retry. The next lookup after the short shared gate may retry.
+                if (failure is javax.net.ssl.SSLException) throw failure
+                throw java.net.UnknownHostException("Encrypted bootstrap unavailable").apply { initCause(failure) }
+            }
         } finally { lock.unlock() }
     }
 
     fun networkLost() {
-        cache = DnsCache(maxEntries = 16, maxBytes = 65536, clock = clock)
+        // A TTL-valid authenticated hostname answer remains usable. New
+        // sockets still verify the selected DoT hostname; no stale TLS lease
+        // or expired address is reused. Discard in-flight old-epoch results.
+        networkEpoch.incrementAndGet()
         resolver.networkLost()
     }
 

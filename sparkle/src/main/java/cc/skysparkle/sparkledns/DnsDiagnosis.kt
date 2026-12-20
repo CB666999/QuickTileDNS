@@ -14,6 +14,20 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 
+// Match only label boundaries and report a fixed category, not an actual host.
+internal fun diagnosisServiceGroup(name: String): String? {
+    val host = name.lowercase(java.util.Locale.ROOT).trimEnd('.')
+    fun within(domain: String) = host == domain || host.endsWith(".$domain")
+    return when {
+        within("chatgpt.com") -> "CHATGPT"
+        within("openai.com") -> "OPENAI"
+        within("oaistatic.com") -> "STATIC"
+        within("oaiusercontent.com") -> "CONTENT"
+        within("challenges.cloudflare.com") -> "CHALLENGE"
+        else -> null
+    }
+}
+
 /** Explicit opt-in; no callbacks, timers, probes or disk writes while inactive. */
 object DnsDiagnosis {
     enum class NativeEvent { REVALIDATION_BEGIN, NATIVE_ANSWER, NATIVE_UNAVAILABLE, DIRECT_TLS_ANSWER,
@@ -119,8 +133,22 @@ object DnsDiagnosis {
     }
 
     // Hooks are independent from QueryLog's optional domain history.
-    internal fun query(protocol: String, status: QueryStatus, latency: Int) {
-        session?.let { it.query(now(), protocol, status, latency) }
+    internal fun query(protocol: String, status: QueryStatus, latency: Int,
+        question: DnsMessage.Question? = null, rcode: Int? = null) {
+        session?.let {
+            val time = now()
+            it.query(time, protocol, status, latency)
+            // Opt-in diagnostic only. Store fixed service labels, never the
+            // actual full host, browsing history, profile or user identifier.
+            val group = question?.let { q -> diagnosisServiceGroup(q.name) }
+            if (group != null && question != null) {
+                val type = when (question.type) {
+                    1 -> "A"; 28 -> "AAAA"; 64 -> "SVCB"; 65 -> "HTTPS"; else -> "OTHER"
+                }
+                val result = rcode?.takeIf { code -> code in 0..15 }?.toString() ?: "NONE"
+                it.detail(time, protocol, "chatgpt-dns", "$group:$type:${status.name}:RCODE$result", latency.toLong())
+            }
+        }
     }
     internal fun route(stage: String, protocol: String = "", duration: Long? = null) {
         session?.let {
@@ -174,7 +202,7 @@ object DnsDiagnosis {
             events.put(JSONObject().put("offset_ms", it.offsetMs).put("kind", it.kind)
                 .put("detail", it.detail).put("duration_ms", it.durationMs ?: JSONObject.NULL))
         }
-        return JSONObject().put("schema", 2).put("app_version", "2.6.3")
+        return JSONObject().put("schema", 2).put("app_version", "2.6.4")
             .put("state", status).put("complete", status == "completed")
             .put("started_epoch_ms", ledger.wallStart).put("planned_ms", ledger.durationMs).put("elapsed_ms", data.elapsed)
             .put("dot", counts(data.dot)).put("doh", counts(data.doh))

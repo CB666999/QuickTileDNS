@@ -72,8 +72,12 @@ internal class Ipv4TcpForwarder(
         fun accept(p: Ipv4TcpPacket) {
             if (p.flags and Ipv4TcpPacket.RST != 0) { close(); return }
             synchronized(lock) {
-                if (p.flags and Ipv4TcpPacket.ACK != 0 && p.ack == next) { acknowledged = p.ack; established = true }
-                window = p.window
+                if (p.flags and Ipv4TcpPacket.ACK != 0 &&
+                    p.ack - acknowledged in 0..(next - acknowledged)) {
+                    acknowledged = p.ack
+                    if (p.ack == next) established = true
+                    window = p.window
+                }
                 lock.notifyAll()
             }
             if (p.payload.isNotEmpty() || p.flags and Ipv4TcpPacket.FIN != 0) {
@@ -87,12 +91,27 @@ internal class Ipv4TcpForwarder(
                 next += data.size + if (flags and (Ipv4TcpPacket.SYN or Ipv4TcpPacket.FIN) != 0) 1 else 0
                 repeat(6) {
                     if (stopped) return false
-                    emit(initial.reply(sequence, expected, flags, data))
+                    if (data.isEmpty()) {
+                        emit(initial.reply(sequence, expected, flags))
+                    } else {
+                        // Bounded flight of TCP segments. Cumulative ACKs advance
+                        // the retransmit point, and paired frames avoid waiting for
+                        // the client's delayed ACK after every 1200-byte read.
+                        var offset = (acknowledged - sequence).coerceIn(0, data.size)
+                        while (offset < data.size) {
+                            val end = minOf(offset + 1200, data.size)
+                            emit(initial.reply(sequence + offset, expected, flags, data.copyOfRange(offset, end)))
+                            offset = end
+                        }
+                    }
                     val deadline = System.nanoTime() + 1_000_000_000L
                     while (!stopped && acknowledged != next && System.nanoTime() < deadline) lock.wait(100)
                     if (acknowledged == next) return true
                 }
-                return false
+                if (stopped) return false
+                // The caller's failure path sends RST, so the app does not keep
+                // a dead HTTPS stream open after the retransmission limit.
+                throw java.net.SocketTimeoutException("TCP acknowledgement timeout")
             }
         }
 
@@ -112,7 +131,7 @@ internal class Ipv4TcpForwarder(
                 if (gate == null) connect()
                 if (!sendReliable(Ipv4TcpPacket.SYN or Ipv4TcpPacket.ACK)) return
                 val gateDeadline = System.nanoTime() + 10_000_000_000L
-                val buffer = ByteArray(1200)
+                val buffer = ByteArray(8 * 1200)
                 var localFin = false
                 var remoteFin = false
                 var lastActivity = System.nanoTime()

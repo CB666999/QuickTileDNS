@@ -1191,7 +1191,14 @@ class SparkleDnsInstrumentedTest {
             socket.soTimeout = 5000
             socket.connect(java.net.InetSocketAddress("10.0.2.2", 18987), 5000)
             socket.getOutputStream().write("qt-control-end".toByteArray())
-            assertEquals(42, socket.getInputStream().read())
+            val input = java.io.DataInputStream(socket.getInputStream())
+            assertEquals(42, input.read())
+            val stream = ByteArray(128 * 1024)
+            val started = SystemClock.elapsedRealtime()
+            input.readFully(stream)
+            assertTrue("TCP stream data was truncated, duplicated or reordered",
+                stream.indices.all { stream[it] == (it and 255).toByte() })
+            android.util.Log.i("QtWeekly", "tcpStream=ok bytes=${stream.size} elapsedMs=${SystemClock.elapsedRealtime() - started}")
         }
         return sustainedFailure
     }

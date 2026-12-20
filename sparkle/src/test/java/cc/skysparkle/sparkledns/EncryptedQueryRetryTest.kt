@@ -19,6 +19,27 @@ class EncryptedQueryRetryTest {
         override fun shutdown() = Unit
     }
 
+    @Test fun dotRetriesServfailOnlyOnceWithoutRetryingPolicyAnswers() {
+        val query = DnsMessage.buildQuery("example.org")
+        for (rcode in listOf(2, 3, 5, 0)) {
+            var calls = 0
+            var clock = 0L
+            val transport = object : Transport {
+                override val lastProtocol = "DoT"
+                override fun query(message: ByteArray): ByteArray = error("Unbounded attempt")
+                override fun query(message: ByteArray, timeoutMs: Long): ByteArray {
+                    calls++
+                    clock += 50
+                    return requireNotNull(DnsMessage.errorReply(message, if (calls == 1) rcode else 0))
+                }
+                override fun shutdown() = Unit
+            }
+            val result = queryDohWithBudget(transport, query, 4500, { clock }) { false }
+            assertEquals(if (rcode == 2) 2 else 1, calls)
+            assertEquals(if (rcode == 2) 0 else rcode, DnsMessage.rcode(result))
+        }
+    }
+
     @Test fun transientFailureResetsConnectionAndRetriesSameTransport() {
         val transport = Stub(java.net.SocketTimeoutException())
         val query = byteArrayOf(1, 2, 3)

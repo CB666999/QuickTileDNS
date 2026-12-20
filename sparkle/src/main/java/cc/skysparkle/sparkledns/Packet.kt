@@ -66,6 +66,30 @@ object Packet {
         return p
     }
 
+    // Tell the local UDP socket that a prohibited egress path is unavailable.
+    // The ICMP packet exists only inside the TUN; no forbidden datagram is sent.
+    internal fun udpPortUnreachable(original: ByteArray, length: Int): ByteArray? {
+        val ihl = ipv4HeaderLength(original, length, 17) ?: return null
+        if (u16(original, 2) < ihl + 8) return null
+        val dst = i32(original, 16)
+        val firstOctet = dst ushr 24
+        if (firstOctet == 0 || firstOctet >= 224) return null
+        val quote = ihl + 8
+        val reply = ByteArray(28 + quote)
+        reply[0] = 0x45
+        put16(reply, 2, reply.size)
+        reply[8] = 64
+        reply[9] = 1 // ICMP
+        put32(reply, 12, dst)
+        put32(reply, 16, i32(original, 12))
+        put16(reply, 10, checksum(reply, 0, 20, 0))
+        reply[20] = 3 // Destination unreachable
+        reply[21] = 3 // Port unreachable
+        original.copyInto(reply, 28, 0, quote)
+        put16(reply, 22, checksum(reply, 20, reply.size - 20, 0))
+        return reply
+    }
+
     private fun sum16(b: ByteArray, off: Int, len: Int): Long {
         var sum = 0L
         var i = off

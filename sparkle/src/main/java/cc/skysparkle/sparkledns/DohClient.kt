@@ -162,14 +162,25 @@ internal fun queryDohWithBudget(
         if (closed()) throw IOException("Client closed")
         return answer
     }
-    return try {
+    val answer = try {
         attempt(active.firstAttemptBudget(remaining()))
     } catch (failure: IOException) {
         if (closed() || failure is javax.net.ssl.SSLException || failure is UnknownHostException ||
             failure is DohResponseException || remaining() <= 0) throw failure
         active.prepareRetry()
-        attempt(Long.MAX_VALUE)
+        return attempt(Long.MAX_VALUE)
     }
+    // SERVFAIL is transient server failure, unlike policy decisions such as
+    // NXDOMAIN or REFUSED. One retry at the SAME authenticated resolver,
+    // never a different provider or a third attempt, within the original budget.
+    if (active.lastProtocol == "DoT" && DnsMessage.isResponse(answer) &&
+        DnsMessage.rcode(answer) == DnsMessage.RCODE_SERVFAIL &&
+        remaining() > 0 && !closed()) {
+        DnsDiagnosis.detail("DoT", "upstream-dns", "SERVFAIL_RETRY")
+        active.prepareRetry()
+        return attempt(Long.MAX_VALUE)
+    }
+    return answer
 }
 
 /** A stale multiplexed HTTP/2 socket can be busy, so evictAll() alone is

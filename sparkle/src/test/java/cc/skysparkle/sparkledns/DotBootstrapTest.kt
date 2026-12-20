@@ -40,12 +40,43 @@ class DotBootstrapTest {
             assertEquals(2, calls.get())
             bootstrap.networkLost()
             bootstrap.resolve("resolver.example", 4500)
+            assertEquals("Valid authenticated address survives a bearer change", 2, calls.get())
+            now.addAndGet(31000)
+            bootstrap.resolve("resolver.example", 4500)
             assertEquals(3, calls.get())
         } finally {
             release.countDown()
             workers.shutdownNow()
             bootstrap.shutdown()
         }
+    }
+
+    @Test fun failedBootstrapIsSharedAcrossMeasuredBurstAndRecoveryIsImmediateOnNewBearer() {
+        val calls = AtomicInteger()
+        val now = AtomicLong(1000)
+        var available = false
+        val bootstrap = DotBootstrap({ false }, now::get) { query, _ ->
+            calls.incrementAndGet()
+            if (!available) throw java.io.IOException("No route")
+            answer(query)
+        }
+        try {
+            repeat(164) {
+                assertThrows(java.net.UnknownHostException::class.java) {
+                    bootstrap.resolve("resolver.example", 4500)
+                }
+            }
+            assertEquals("One real attempt, not hundreds of failed connections", 1, calls.get())
+            now.addAndGet(351)
+            assertThrows(java.net.UnknownHostException::class.java) {
+                bootstrap.resolve("resolver.example", 4500)
+            }
+            assertEquals(2, calls.get())
+            available = true
+            bootstrap.networkLost()
+            assertEquals("192.0.2.1", bootstrap.resolve("resolver.example", 4500).single().hostAddress)
+            assertEquals(3, calls.get())
+        } finally { bootstrap.shutdown() }
     }
 
     @Test fun literalQuad9BootstrapDoesNotPerformAnyDnsLookup() {

@@ -36,8 +36,10 @@ fi
 adb shell dumpsys battery unplug
 adb shell dumpsys batterystats --reset
 adb logcat -c
-python3 -u - <<'PY' &
+python3 -u - "${1:-dot}" <<'PY' &
 import socket
+import sys
+mode = sys.argv[1]
 with socket.create_server(("127.0.0.1",18987)) as server:
     for marker in (b"qt-control-start",b"qt-control-end"):
         conn, _ = server.accept()
@@ -45,6 +47,8 @@ with socket.create_server(("127.0.0.1",18987)) as server:
             conn.settimeout(10)
             assert conn.recv(len(marker), socket.MSG_WAITALL) == marker
             conn.sendall(bytes([42]))
+            if mode != 'native' and marker == b'qt-control-end':
+                conn.sendall(bytes(range(256)) * 512)
 PY
 server=$!
 cleanup() {
