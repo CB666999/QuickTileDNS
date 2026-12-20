@@ -78,25 +78,25 @@ internal fun createDnsExecutor(isDoh: Boolean) = java.util.concurrent.ThreadPool
     WORKERS, WORKERS, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
     java.util.concurrent.ArrayBlockingQueue<Runnable>(if (isDoh) DOH_QUEUE_CAPACITY else 256)
 )
+// Local DNS decisions never wait behind slow HTTPS/TLS requests.
+internal const val LOCAL_DNS_QUEUE_CAPACITY = 128
+internal fun createLocalDnsExecutor() = java.util.concurrent.ThreadPoolExecutor(
+    2, 2, 30L, java.util.concurrent.TimeUnit.SECONDS,
+    java.util.concurrent.ArrayBlockingQueue<Runnable>(LOCAL_DNS_QUEUE_CAPACITY)
+).apply { allowCoreThreadTimeOut(true) }
+
 internal fun remainingDohBudget(queued: Long, now: Long) =
     (DOH_REQUEST_BUDGET_MS - (now - queued)).coerceAtLeast(0L)
 
 private enum class DnsFailure(val description: String) {
-    QUEUE_FULL("DNS-Warteschlange voll"),
     DEADLINE("DNS-Zeitlimit erreicht"),
-    FILTER_UNAVAILABLE("Filterlisten nicht verfügbar"),
+    BOOTSTRAP_FAILURE("Verschlüsselter DNS-Verbindungsaufbau fehlgeschlagen"),
     UPSTREAM("Verschlüsselter DNS-Server nicht erreichbar"),
     SERVER_FAILURE("DNS-Serverfehler"),
     TLS_FAILURE("DNS-TLS-Prüfung fehlgeschlagen")
 }
 
 private data class DnsHealth(val ok: Boolean, val reason: DnsFailure?)
-
-internal class DnsRecoveryBackoff {
-    private var next = 5000L
-    fun delay(): Long = next.also { next = (next * 2).coerceAtMost(60_000L) }
-    fun reset() { next = 5000L }
-}
 
 // Called under the output lock. A single transient write failure is tolerated;
 // repeated failures indicate a live-looking TUN that is no longer returning replies.
@@ -375,12 +375,15 @@ class DohVpnService : VpnService() {
             val token = Any()
             dnsRecoveryInFlight = token
             Thread({
-                try { source.recoverUpstream() } finally {
+                var result = RecoveryProbeResult.SKIPPED
+                try { result = source.recoverUpstream() } finally {
                     mainHandler.post {
                         if (dnsRecoveryInFlight === token) {
                             dnsRecoveryInFlight = null
-                            if (session === source && active.value != null && source.needsUpstreamRecovery())
+                            if (session === source && active.value != null && source.needsUpstreamRecovery()) {
+                                dnsBackoff.completed(result)
                                 scheduleDnsRecovery(source)
+                            }
                         }
                     }
                 }
@@ -942,13 +945,16 @@ private class Session(
     inner class ResolverGeneration(val provider: DohProvider, val client: DohClient) {
         val isDoh = !provider.isDot
         val pool = createDnsExecutor(isDoh)
+        val localPool = createLocalDnsExecutor()
         val cache = DnsCache()
-        val healthy = java.util.concurrent.atomic.AtomicReference<DnsHealth?>(null)
+        val healthy = OrderedResolverHealth<DnsHealth>()
+        val probeGate = ResolverProbeGate()
         val failureTimes = java.util.concurrent.ConcurrentHashMap<DnsFailure, Long>()
         val dnsTcp = Ipv4TcpForwarder(protectTcp, { emit(it, this) }, maxFlows = 16) { _, query ->
             resolveDns(this, query, SystemClock.elapsedRealtime())
         }
         fun retire() {
+            localPool.shutdownNow()
             pool.shutdownNow()
             closer.execute {
                 runCatching { dnsTcp.close() }
@@ -991,27 +997,38 @@ private class Session(
         current(generation) && generation.healthy.get() == DnsHealth(ok, reason)
 
     fun needsUpstreamRecovery(): Boolean = alive.get() && when (resolver.healthy.get()?.reason) {
-        DnsFailure.UPSTREAM, DnsFailure.SERVER_FAILURE, DnsFailure.DEADLINE -> true
+        DnsFailure.UPSTREAM, DnsFailure.SERVER_FAILURE, DnsFailure.DEADLINE, DnsFailure.BOOTSTRAP_FAILURE -> true
         else -> false
     }
 
-    fun recoverUpstream() {
+    fun recoverUpstream(): RecoveryProbeResult {
         val generation = resolver
-        val expected = generation.healthy.get() ?: return
-        if (!current(generation) || !needsUpstreamRecovery() || generation.pool.queue.isNotEmpty() ||
-            !Blocklist.ready.value || Blocklist.damaged.value) return
-        val result = probeResult(generation)
-        if (current(generation) && generation.healthy.compareAndSet(expected, result)) {
+        if (!current(generation) || !needsUpstreamRecovery() ||
+            (!generation.isDoh && generation.pool.queue.isNotEmpty()) ||
+            !Blocklist.ready.value || Blocklist.damaged.value) return RecoveryProbeResult.SKIPPED
+        // DoH recovery gets one independent probe, even while data workers are backlogged.
+        return generation.probeGate.tryRun {
+            if (!current(generation) || !needsUpstreamRecovery()) return@tryRun RecoveryProbeResult.SKIPPED
+            val ticket = generation.healthy.begin()
+            val started = SystemClock.elapsedRealtime()
+            val result = probeResult(generation)
+            if (!current(generation)) return@tryRun RecoveryProbeResult.SKIPPED
+            DnsDiagnosis.detail(generation.provider.protocolName, "recovery",
+                if (result.ok) "OK" else result.reason?.name ?: "UNKNOWN",
+                SystemClock.elapsedRealtime() - started)
+            health(generation, ticket, result.ok, result.reason)
             Log.i(TAG, "DNS automatic recovery ok=${result.ok}")
-            report(this, generation, result.ok, result.reason)
-        }
+            if (result.ok) RecoveryProbeResult.OK else RecoveryProbeResult.FAILED
+        } ?: RecoveryProbeResult.SKIPPED
     }
 
-    private fun health(generation: ResolverGeneration, ok: Boolean, reason: DnsFailure? = null, forceReport: Boolean = false) {
+    private fun health(generation: ResolverGeneration, ticket: Long, ok: Boolean,
+        reason: DnsFailure? = null, forceReport: Boolean = false) {
         val state = DnsHealth(ok, reason)
         if (!current(generation)) return
-        val changed = generation.healthy.getAndSet(state) != state
-        if (changed || forceReport) report(this, generation, ok, reason)
+        val change = generation.healthy.publish(ticket, state)
+        if (change == OrderedResolverHealth.Change.STALE) return
+        if (change == OrderedResolverHealth.Change.CHANGED || forceReport) report(this, generation, ok, reason)
         if (reason != null) {
             val now = SystemClock.elapsedRealtime()
             generation.failureTimes.compute(reason) { _, last ->
@@ -1075,6 +1092,8 @@ private class Session(
 
     private fun failureReason(failure: Exception) = when (failure) {
         is javax.net.ssl.SSLException -> DnsFailure.TLS_FAILURE
+        is java.net.UnknownHostException -> DnsFailure.BOOTSTRAP_FAILURE
+        is DohResponseException -> DnsFailure.SERVER_FAILURE
         is java.io.InterruptedIOException -> DnsFailure.DEADLINE
         else -> DnsFailure.UPSTREAM
     }
@@ -1082,17 +1101,23 @@ private class Session(
     fun diagnosisProbe(provider: DohProvider): String {
         val generation = resolver
         if (!current(generation) || generation.provider != provider ||
-            generation.pool.activeCount > 0 || generation.pool.queue.isNotEmpty()) return "SKIPPED"
-        val result = probeResult(generation)
+            (!generation.isDoh && (generation.pool.activeCount > 0 || generation.pool.queue.isNotEmpty()))) return "SKIPPED"
+        val result = generation.probeGate.tryRun { 
+            probeResult(generation)
+        } ?: return "SKIPPED"
         return if (!current(generation)) "SKIPPED" else if (result.ok) "OK" else result.reason?.name ?: "UNKNOWN"
     }
 
     fun probe(forceReport: Boolean = false): Boolean {
         if (!alive.get()) return false
         val generation = resolver
-        val result = probeResult(generation)
-        health(generation, result.ok, result.reason, forceReport)
-        return current(generation) && result.ok
+        return generation.probeGate.tryRun {
+            if (!current(generation)) return@tryRun false
+            val ticket = generation.healthy.begin()
+            val result = probeResult(generation)
+            health(generation, ticket, result.ok, result.reason, forceReport)
+            current(generation) && result.ok
+        } ?: false
     }
 
     fun start() = reader.start()
@@ -1184,7 +1209,9 @@ private class Session(
         onFailure(this)
     }
 
-    // UDP and TCP use the same local policy, cache, fail-closed encrypted resolver and log.
+    // UDP decisions take a bounded, local-only lane before joining the upstream
+    // worker queue. TCP already has separate per-flow workers and uses the same
+    // preflight. No cache hit or block needs to wait for an encrypted request.
     private fun dispatch(query: UdpPacket) {
         val question = DnsMessage.question(query.payload)
         if (question != null && !DnsMessage.isResponse(query.payload) && u16(query.payload, 4) == 1) {
@@ -1196,70 +1223,103 @@ private class Session(
         }
         val generation = resolver
         val queued = SystemClock.elapsedRealtime()
-        try {
-            generation.pool.execute {
-                resolveDns(generation, query.payload, queued)?.let { write(query, it, generation) }
-            }
-        } catch (_: RejectedExecutionException) {
+        fun rejected(reason: String) {
             if (current(generation)) {
-                health(generation, false, DnsFailure.QUEUE_FULL)
-                QueryLog.record(question, QueryStatus.FAILED, 0, -1,
-                    resolver = generation.provider.name, protocol = generation.provider.protocolName)
-                DnsMessage.servfail(query.payload)?.let { write(query, it, generation) }
+                localFailure(generation, query.payload, queued, reason)?.let { write(query, it, generation) }
             }
         }
+        try {
+            generation.localPool.execute {
+                if (!current(generation)) return@execute
+                val local = localReply(generation, query.payload, queued)
+                if (local != null) {
+                    local.answer?.let { write(query, it, generation) }
+                } else {
+                    if (remainingDohBudget(queued, SystemClock.elapsedRealtime()) == 0L) {
+                        rejected("QUEUE_DEADLINE")
+                    } else try {
+                        generation.pool.execute {
+                            // Recheck local policy after waiting: rules and cache can
+                            // change while the upstream workers are occupied.
+                            resolveDns(generation, query.payload, queued)?.let { write(query, it, generation) }
+                        }
+                    } catch (_: RejectedExecutionException) { rejected("UPSTREAM_QUEUE_FULL") }
+                }
+            }
+        } catch (_: RejectedExecutionException) { rejected("LOCAL_QUEUE_FULL") }
+    }
+
+    // Local failures are evidence about the local path, not upstream health.
+    // In particular a full queue must not overwrite an ongoing DoH recovery.
+    private fun localFailure(generation: ResolverGeneration, message: ByteArray,
+        queued: Long, reason: String): ByteArray? {
+        if (!current(generation)) return null
+        val elapsed = (SystemClock.elapsedRealtime() - queued).coerceAtLeast(0)
+        val protocol = generation.provider.protocolName
+        DnsDiagnosis.detail(protocol, "local-dns", reason, elapsed)
+        QueryLog.record(DnsMessage.question(message), QueryStatus.FAILED, elapsed.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), -1,
+            resolver = generation.provider.name, protocol = protocol)
+        return DnsMessage.servfail(message)
+    }
+
+    private data class LocalReply(val answer: ByteArray?)
+
+    /** Null means an upstream lookup is necessary; LocalReply(null) means drop. */
+    private fun localReply(generation: ResolverGeneration, message: ByteArray, queued: Long): LocalReply? {
+        if (!current(generation)) return LocalReply(null)
+        val question = DnsMessage.question(message)
+        val protocol = generation.provider.protocolName
+        if (question == null || DnsMessage.isResponse(message) || u16(message, 4) != 1)
+            return LocalReply(localFailure(generation, message, queued, "INVALID_QUERY"))
+        if (!Blocklist.ready.value || Blocklist.damaged.value)
+            return LocalReply(localFailure(generation, message, queued, "FILTER_UNAVAILABLE"))
+        probes[question.name]?.let {
+            it.set(true)
+            return LocalReply(DnsMessage.errorReply(message, DnsMessage.RCODE_NXDOMAIN))
+        }
+        Blocklist.localResponseCode(question, -1)?.let {
+            if (current(generation)) DnsDiagnosis.query(protocol, QueryStatus.BLOCKED, 0)
+            return LocalReply(DnsMessage.errorReply(message, it))
+        }
+        generation.cache.get(message)?.let {
+            QueryLog.record(question, QueryStatus.CACHED, 0, -1, DnsMessage.rcode(it), generation.provider.name, protocol)
+            return LocalReply(it)
+        }
+        return null
     }
 
     private fun resolveDns(generation: ResolverGeneration, message: ByteArray, queued: Long): ByteArray? {
         if (!current(generation)) return null
-        val resolverName = generation.provider.name
-        val protocol = generation.provider.protocolName
+        localReply(generation, message, queued)?.let { return it.answer }
         val question = DnsMessage.question(message)
-        val uid = -1
+        val protocol = generation.provider.protocolName
         val start = SystemClock.elapsedRealtime()
-        if (question == null || DnsMessage.isResponse(message) || u16(message, 4) != 1) {
-            QueryLog.record(question, QueryStatus.FAILED, 0, uid, resolver = resolverName, protocol = protocol)
-            return DnsMessage.servfail(message)
-        }
-        val unavailable = when {
-            !Blocklist.ready.value || Blocklist.damaged.value -> DnsFailure.FILTER_UNAVAILABLE
-            remainingDohBudget(queued, start) == 0L -> DnsFailure.DEADLINE
-            else -> null
-        }
-        if (unavailable != null) {
-            health(generation, false, unavailable)
-            QueryLog.record(question, QueryStatus.FAILED, (start - queued).toInt(), uid, resolver = resolverName, protocol = protocol)
-            return DnsMessage.servfail(message)
-        }
-        probes[question.name]?.let {
-            it.set(true)
-            return DnsMessage.errorReply(message, DnsMessage.RCODE_NXDOMAIN)
-        }
-        Blocklist.localResponseCode(question, uid)?.let {
-            if (current(generation)) DnsDiagnosis.query(protocol, QueryStatus.BLOCKED, 0)
-            return DnsMessage.errorReply(message, it)
-        }
-        generation.cache.get(message)?.let {
-            QueryLog.record(question, QueryStatus.CACHED, 0, uid, DnsMessage.rcode(it), resolverName, protocol)
-            return it
-        }
+        val queueMs = (start - queued).coerceAtLeast(0)
+        val budget = remainingDohBudget(queued, start)
+        if (budget == 0L) return localFailure(generation, message, queued, "QUEUE_DEADLINE")
+        if (!current(generation)) return null
+        if (queueMs >= 100) DnsDiagnosis.detail(protocol, "local-dns", "QUEUED", queueMs)
+        val ticket = generation.healthy.begin()
         var status = QueryStatus.OK
         val answer = try {
-            val budget = remainingDohBudget(queued, SystemClock.elapsedRealtime())
-            if (budget == 0L) throw java.net.SocketTimeoutException("DNS budget exhausted")
-            if (!current(generation)) return null
             generation.client.query(message, budget).also {
-                if (DnsMessage.rcode(it) == DnsMessage.RCODE_SERVFAIL) status = QueryStatus.FAILED
-                health(generation, status == QueryStatus.OK, if (status == QueryStatus.OK) null else DnsFailure.SERVER_FAILURE)
+                if (DnsMessage.rcode(it) == DnsMessage.RCODE_SERVFAIL) {
+                    status = QueryStatus.FAILED
+                    DnsDiagnosis.detail(protocol, "upstream-dns", "SERVER_FAILURE", SystemClock.elapsedRealtime() - start)
+                }
+                health(generation, ticket, status == QueryStatus.OK, if (status == QueryStatus.OK) null else DnsFailure.SERVER_FAILURE)
                 if (current(generation)) generation.cache.put(message, it)
             }
         } catch (failure: Exception) {
-            health(generation, false, failureReason(failure))
+            val reason = failureReason(failure)
+            DnsDiagnosis.detail(protocol, "upstream-dns", reason.name, SystemClock.elapsedRealtime() - start)
+            health(generation, ticket, false, reason)
             status = QueryStatus.FAILED
             DnsMessage.servfail(message)
         }
         if (!current(generation)) return null
-        QueryLog.record(question, status, (SystemClock.elapsedRealtime() - start).toInt(), uid, answer?.let(DnsMessage::rcode), resolverName, protocol)
+        QueryLog.record(question, status, (SystemClock.elapsedRealtime() - queued).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+            -1, answer?.let(DnsMessage::rcode), generation.provider.name, protocol)
         return answer?.let { DnsMessage.withId(it, message) }
     }
 

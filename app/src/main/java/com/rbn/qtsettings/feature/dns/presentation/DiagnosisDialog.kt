@@ -119,11 +119,11 @@ internal fun DiagnosisDialog(close: () -> Unit) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = {
                     pending = view.report
-                    jsonExport.launch("QuickTileDNS-2.6-Diagnose.json")
+                    jsonExport.launch("QuickTileDNS-2.6.1-Diagnose.json")
                 }) { Text("JSON") }
                 OutlinedButton(onClick = {
                     pending = view.report?.let(DnsDiagnosis::asText)
-                    textExport.launch("QuickTileDNS-2.6-Diagnose.txt")
+                    textExport.launch("QuickTileDNS-2.6.1-Diagnose.txt")
                 }) { Text("TXT") }
             }
             if (!view.running) TextButton(enabled = !busy, onClick = {

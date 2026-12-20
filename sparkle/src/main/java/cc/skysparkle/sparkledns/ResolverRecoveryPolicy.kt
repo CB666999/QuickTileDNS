@@ -1,0 +1,45 @@
+package cc.skysparkle.sparkledns
+
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** Results from an older in-flight request must never replace a newer observation. */
+internal class OrderedResolverHealth<T : Any> {
+    enum class Change { STALE, UNCHANGED, CHANGED }
+    private data class Observation<T>(val ticket: Long, val value: T)
+    private var next = 0L
+    @Volatile private var last: Observation<T>? = null
+    @Synchronized fun begin(): Long = ++next
+    fun get(): T? = last?.value
+    @Synchronized fun publish(ticket: Long, outcome: T): Change {
+        val old = last
+        if (old != null && ticket <= old.ticket) return Change.STALE
+        last = Observation(ticket, outcome)
+        return if (old?.value == outcome) Change.UNCHANGED else Change.CHANGED
+    }
+}
+
+/** One probe across startup, diagnostics, manual checks and automatic recovery.
+ * This is independent of the ordinary DNS executor, not another queue. */
+internal class ResolverProbeGate {
+    private val busy = AtomicBoolean(false)
+    fun <T : Any> tryRun(block: () -> T): T? {
+        if (!busy.compareAndSet(false, true)) return null
+        return try { block() } finally { busy.set(false) }
+    }
+}
+
+internal enum class RecoveryProbeResult { SKIPPED, FAILED, OK }
+
+/** The backoff grows only after a real failed upstream probe, never after a busy skip. */
+internal class DnsRecoveryBackoff {
+    private var next = 1000L
+    fun delay(): Long = next
+    fun completed(result: RecoveryProbeResult) {
+        when (result) {
+            RecoveryProbeResult.FAILED -> next = (next * 2).coerceAtMost(8000L)
+            RecoveryProbeResult.OK -> reset()
+            RecoveryProbeResult.SKIPPED -> Unit
+        }
+    }
+    fun reset() { next = 1000L }
+}

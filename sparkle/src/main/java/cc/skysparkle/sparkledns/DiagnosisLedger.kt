@@ -11,10 +11,11 @@ internal class DiagnosisLedger(val startedAt: Long, val durationMs: Long, val wa
     data class Snapshot(val elapsed: Long, val dot: Counts, val doh: Counts, val events: List<Event>,
         val dropped: Long, val probeOk: Long, val probeFailed: Long, val probeSkipped: Long,
         val firstBattery: Int?, val lastBattery: Int?, val longestFailure: Long, val failureOpen: Boolean,
-        val samples: Long, val maxSampleGap: Long)
+        val samples: Long, val maxSampleGap: Long, val details: Map<String, Long>)
 
     private val counts = mutableMapOf("DoT" to Counts(), "DoH" to Counts())
     private val events = ArrayDeque<Event>()
+    private val details = linkedMapOf<String, Long>()
     private var dropped = 0L
     private var probeOk = 0L
     private var probeFailed = 0L
@@ -54,6 +55,15 @@ internal class DiagnosisLedger(val startedAt: Long, val durationMs: Long, val wa
         if (accepts(now)) append(now, kind, detail, duration)
     }
 
+    @Synchronized fun detail(now: Long, protocol: String, kind: String, code: String, duration: Long?) {
+        if (!accepts(now)) return
+        val key = "$protocol:$kind:$code"
+        // Only fixed program categories are supplied, with a defensive cap.
+        val bucket = if (key in details || details.size < 256) key else "other"
+        details[bucket] = (details[bucket] ?: 0L) + 1
+        append(now, kind, "$protocol:$code", duration)
+    }
+
     @Synchronized fun health(now: Long, protocol: String, reason: String?) {
         if (!accepts(now)) return
         if (reason != null) {
@@ -65,6 +75,15 @@ internal class DiagnosisLedger(val startedAt: Long, val durationMs: Long, val wa
             failureSince = null
             append(now, "resolver-health", "$protocol:OK", span)
         }
+    }
+
+    @Synchronized fun endObservation(now: Long, reason: String) {
+        if (!accepts(now)) return
+        val since = failureSince ?: return
+        val span = (now - since).coerceAtLeast(0)
+        longestFailure = maxOf(longestFailure, span)
+        failureSince = null
+        append(now, "resolver-observation-ended", reason, span)
     }
 
     @Synchronized fun probe(now: Long, protocol: String, result: String, latency: Long) {
@@ -101,6 +120,6 @@ internal class DiagnosisLedger(val startedAt: Long, val durationMs: Long, val wa
         val openSpan = failureSince?.let { (startedAt + elapsed - it).coerceAtLeast(0) } ?: 0L
         return Snapshot(elapsed, counts.getValue("DoT"), counts.getValue("DoH"), events.toList(),
             dropped, probeOk, probeFailed, probeSkipped, firstBattery, lastBattery,
-            maxOf(longestFailure, openSpan), failureSince != null, samples, maxSampleGap)
+            maxOf(longestFailure, openSpan), failureSince != null, samples, maxSampleGap, details.toMap())
     }
 }

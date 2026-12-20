@@ -52,7 +52,7 @@ check(len(paths) == 1 and paths[0].tag == 'cache-path' and paths[0].get('path') 
       'Installer can read outside verified-update')
 
 for path, terms in {
-    dns/'DohClient.kt': ['.dns(BootstrapDns(', '.socketFactory(ProtectedSocketFactory(', '.followRedirects(false)'],
+    dns/'DohClient.kt': ['private val bootstrap = BootstrapDns(', '.dns(bootstrap)', 'expectedHost = url.host', 'encryptedLookup = { host -> bootstrapResolver(context, host, protectSocket) }', '.socketFactory(ProtectedSocketFactory(', '.followRedirects(false)', '.followSslRedirects(false)', '.proxy(Proxy.NO_PROXY)'],
     dns/'Ddns.kt': ['ListDns(context)', '.followRedirects(false)', '.followSslRedirects(false)', '.proxy(Proxy.NO_PROXY)', 'url.isHttps', 'https://www.duckdns.org/update'],
     dns/'ReleaseSource.kt': ['.dns(ListDns(', '.followRedirects(false)', 'https://api.github.com/repos/$repository/contents/'],
     dns/'Blocklist.kt': ['.dns(ListDns(', '.followSslRedirects(false)', '!address.isHttps'],

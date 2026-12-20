@@ -5,6 +5,11 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.os.SystemClock
 import okhttp3.ConnectionPool
+import okhttp3.Call
+import okhttp3.Connection
+import okhttp3.EventListener
+import okhttp3.Handshake
+import okhttp3.Response
 import okhttp3.Dns
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -12,6 +17,8 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.io.InterruptedIOException
 import java.net.Inet4Address
 import java.net.UnknownHostException
 import java.net.Socket
@@ -20,12 +27,55 @@ import java.net.Proxy
 import javax.net.SocketFactory
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 private const val DNS_MESSAGE = "application/dns-message"
 private const val MAX_DNS_SIZE = 65535
 private const val TAG = "SkysparkleDNS"
 internal const val DOH_REQUEST_BUDGET_MS = 4500L
 private const val DOH_FIRST_ATTEMPT_MS = 3200L
+
+/** Leave enough of the unchanged Android DNS deadline for a new authenticated
+ * path when the pooled socket stalls or a known alternate IPv4 route exists. */
+internal fun dohFirstAttemptBudget(remaining: Long, warm: Boolean, alternate: Boolean): Long =
+    if (remaining < 3000L) remaining else minOf(remaining, when {
+        warm -> 1800L
+        alternate -> 2200L
+        else -> DOH_FIRST_ATTEMPT_MS
+    })
+
+internal class DohResponseException(message: String) : IOException(message)
+internal enum class DohAttemptPhase { START, BOOTSTRAP, TCP_CONNECT, TLS_HANDSHAKE, SOCKET_ACQUIRED,
+    REQUEST, RESPONSE_HEADERS, RESPONSE_BODY, COMPLETE }
+internal enum class DohAttemptFailure { TIMEOUT, TLS, BOOTSTRAP, RESPONSE, IO }
+
+internal fun classifyDohFailure(failure: IOException): DohAttemptFailure = when (failure) {
+    is javax.net.ssl.SSLException -> DohAttemptFailure.TLS
+    is UnknownHostException -> DohAttemptFailure.BOOTSTRAP
+    is DohResponseException -> DohAttemptFailure.RESPONSE
+    is InterruptedIOException -> DohAttemptFailure.TIMEOUT
+    else -> DohAttemptFailure.IO
+}
+
+internal fun rotateDohPath(failure: DohAttemptFailure): Boolean =
+    failure == DohAttemptFailure.TIMEOUT || failure == DohAttemptFailure.IO
+
+/** Fixed phase names only, never host, URL, IP, query or exception text. */
+private class DohAttemptTrace : EventListener() {
+    @Volatile var phase = DohAttemptPhase.START
+        private set
+    override fun dnsStart(call: Call, domainName: String) { phase = DohAttemptPhase.BOOTSTRAP }
+    override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
+        phase = DohAttemptPhase.TCP_CONNECT
+    }
+    override fun secureConnectStart(call: Call) { phase = DohAttemptPhase.TLS_HANDSHAKE }
+    override fun secureConnectEnd(call: Call, handshake: Handshake?) { phase = DohAttemptPhase.SOCKET_ACQUIRED }
+    override fun connectionAcquired(call: Call, connection: Connection) { phase = DohAttemptPhase.SOCKET_ACQUIRED }
+    override fun requestHeadersStart(call: Call) { phase = DohAttemptPhase.REQUEST }
+    override fun requestBodyEnd(call: Call, byteCount: Long) { phase = DohAttemptPhase.RESPONSE_HEADERS }
+    override fun responseHeadersEnd(call: Call, response: Response) { phase = DohAttemptPhase.RESPONSE_BODY }
+    override fun responseBodyEnd(call: Call, byteCount: Long) { phase = DohAttemptPhase.COMPLETE }
+}
 
 // Select the encrypted transport once. No system resolver or protocol downgrade.
 class DohClient(context: Context, provider: DohProvider, protectSocket: (Socket) -> Boolean = { DohVpnService.protectUpdate(it) }) {
@@ -56,7 +106,7 @@ class DohClient(context: Context, provider: DohProvider, protectSocket: (Socket)
             SystemClock::elapsedRealtime, closed::get)
         if (!DnsMessage.isResponse(body) || message.size < 12 ||
             DnsMessage.question(body) != DnsMessage.question(message)
-        ) throw IOException("Invalid DNS response")
+        ) throw DohResponseException("Invalid DNS response")
         return DnsMessage.withId(body, message)
     }
 
@@ -79,6 +129,8 @@ internal interface Transport {
     val lastProtocol: String?
     fun query(message: ByteArray): ByteArray
     fun query(message: ByteArray, timeoutMs: Long): ByteArray = query(message)
+    /** Transport-specific first attempt within the shared monotonic deadline. */
+    fun firstAttemptBudget(remaining: Long): Long = minOf(remaining, DOH_FIRST_ATTEMPT_MS)
     /** Discard unusable idle connections without changing the configured resolver. */
     fun prepareRetry() = Unit
     fun networkLost() = Unit
@@ -90,7 +142,8 @@ internal fun queryEncryptedWithRetry(active: Transport, message: ByteArray, clos
     return try {
         active.query(message)
     } catch (failure: IOException) {
-        if (closed() || failure is javax.net.ssl.SSLException || failure is UnknownHostException) throw failure
+        if (closed() || failure is javax.net.ssl.SSLException || failure is UnknownHostException ||
+            failure is DohResponseException) throw failure
         // A timed-out HTTP/2 stream may leave a pooled connection apparently usable.
         // Retry through the same authenticated resolver, but not through that idle socket.
         active.prepareRetry()
@@ -118,10 +171,10 @@ internal fun queryDohWithBudget(
         return answer
     }
     return try {
-        attempt(DOH_FIRST_ATTEMPT_MS)
+        attempt(active.firstAttemptBudget(remaining()))
     } catch (failure: IOException) {
         if (closed() || failure is javax.net.ssl.SSLException || failure is UnknownHostException ||
-            remaining() <= 0) throw failure
+            failure is DohResponseException || remaining() <= 0) throw failure
         active.prepareRetry()
         attempt(Long.MAX_VALUE)
     }
@@ -147,8 +200,11 @@ internal class ConnectionGenerations<T : Any>(
 
     /** Concurrent failed calls from the same retired pool must not continually
      * replace a fresh, healthy pool while other lookups are reconnecting. */
-    @Synchronized fun rotateIfCurrent(used: T) {
-        if (used === current) rotate()
+    @Synchronized fun rotateIfCurrent(used: T, beforeRotate: () -> Unit = {}): Boolean {
+        if (used !== current) return false
+        beforeRotate()
+        rotate()
+        return true
     }
 
     @Synchronized fun finished(used: T) {
@@ -168,14 +224,17 @@ private class OkHttpTransport(context: Context, private val provider: DohProvide
 
     // All generations share cancellation, but never share a retired pool.
     private val dispatcher = okhttp3.Dispatcher()
+    private val stopped = AtomicBoolean(false)
+    private val bootstrap = BootstrapDns(
+        provider.bootstrap.ifEmpty { ResolverCatalog.knownHttpsBootstrap(url.host) },
+        expectedHost = url.host,
+        encryptedLookup = { host -> bootstrapResolver(context, host, protectSocket) }
+    )
 
     private val template = Http.client.newBuilder()
         .dispatcher(dispatcher)
-        .dns(BootstrapDns(
-            provider.bootstrap.ifEmpty { ResolverCatalog.knownHttpsBootstrap(url.host) },
-            expectedHost = url.host,
-            encryptedLookup = { host -> bootstrapResolver(context, host, protectSocket) }
-        ))
+        .dns(bootstrap)
+        .eventListenerFactory { call -> call.request().tag(DohAttemptTrace::class.java) ?: EventListener.NONE }
         .socketFactory(ProtectedSocketFactory(protectSocket))
         .proxy(Proxy.NO_PROXY)
         .followRedirects(false)
@@ -229,12 +288,18 @@ private class OkHttpTransport(context: Context, private val provider: DohProvide
     @Volatile
     override var lastProtocol: String? = null
 
+    override fun firstAttemptBudget(remaining: Long): Long =
+        dohFirstAttemptBudget(remaining, generations.acquire().pool.connectionCount() > 0, bootstrap.hasAlternate())
+
     override fun query(message: ByteArray): ByteArray = query(message, DOH_REQUEST_BUDGET_MS)
 
     override fun query(message: ByteArray, timeoutMs: Long): ByteArray {
         if (timeoutMs <= 0) throw SocketTimeoutException("DNS budget exhausted")
+        val trace = DohAttemptTrace()
+        val started = SystemClock.elapsedRealtime()
         val request = Request.Builder()
             .url(url)
+            .tag(DohAttemptTrace::class.java, trace)
             .header("Accept", DNS_MESSAGE)
             .post(message.toRequestBody(MEDIA_TYPE))
             .build()
@@ -245,23 +310,28 @@ private class OkHttpTransport(context: Context, private val provider: DohProvide
             call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
             call.execute().use { response ->
                 lastProtocol = response.protocol.toString()
-                if (response.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase() != DNS_MESSAGE) throw IOException("Expected DNS response")
-                if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
-                val body = response.body ?: throw IOException("Empty response")
-                if (body.contentLength() > MAX_DNS_SIZE) throw IOException("Response too large")
+                if (response.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase() != DNS_MESSAGE) throw DohResponseException("Expected DNS response")
+                if (!response.isSuccessful) throw DohResponseException("HTTP response rejected")
+                val body = response.body ?: throw DohResponseException("Empty response")
+                if (body.contentLength() > MAX_DNS_SIZE) throw DohResponseException("Response too large")
                 // Without Content-Length the size is only known while reading: stop one byte past the limit
                 val source = body.source()
                 source.request(MAX_DNS_SIZE + 1L)
-                if (source.buffer.size > MAX_DNS_SIZE) throw IOException("Response too large")
+                if (source.buffer.size > MAX_DNS_SIZE) throw DohResponseException("Response too large")
                 return source.buffer.readByteArray()
             }
         } catch (failure: IOException) {
-            // Rotate the particular generation that failed, at most once.
-            // Other in-flight requests can complete, but their stale failures
-            // cannot churn the newly created pool. TLS and bootstrap errors
-            // still propagate without an immediate retry or downgrade.
-            if (failure !is javax.net.ssl.SSLException && failure !is UnknownHostException) {
-                generations.rotateIfCurrent(generation)
+            val kind = classifyDohFailure(failure)
+            DnsDiagnosis.detail("DoH", "transport", "${trace.phase.name}:${kind.name}",
+                SystemClock.elapsedRealtime() - started)
+            // An authenticated HTTP rejection is not a broken socket. Retrying
+            // it immediately or discarding healthy pooled connections can amplify
+            // throttling. On a real path failure, rotate once for the used
+            // generation and prefer the next configured IPv4 IP. TLS/bootstrap
+            // errors still propagate without downgrade.
+            if (!stopped.get() && rotateDohPath(kind) &&
+                generations.rotateIfCurrent(generation) { bootstrap.rotateAfterFailure() }) {
+                DnsDiagnosis.detail("DoH", "transport", "PATH_ROTATED", null)
             }
             throw failure
         } finally {
@@ -273,6 +343,7 @@ private class OkHttpTransport(context: Context, private val provider: DohProvide
     override fun prepareRetry() = Unit
 
     override fun shutdown() {
+        stopped.set(true)
         if (watchingNetwork) runCatching { connectivity?.unregisterNetworkCallback(networkCallback) }
         if (watchingPhysical) runCatching { connectivity?.unregisterNetworkCallback(physicalCallback) }
         generations.close()
@@ -299,10 +370,24 @@ internal class BootstrapDns(
         }
     }
 
+    private val firstAddress = AtomicInteger(0)
+
+    fun hasAlternate() = addresses.size > 1
+
+    /** Rotate only the validated literal IPv4 addresses for this exact
+     * hostname; never change TLS identity or DNS provider. */
+    fun rotateAfterFailure() {
+        val count = addresses.size
+        if (count > 1) firstAddress.updateAndGet { (it + 1) % count }
+    }
+
     override fun lookup(hostname: String): List<InetAddress> {
         if (expectedHost != null && !hostname.equals(expectedHost, ignoreCase = true))
             throw UnknownHostException("Unexpected bootstrap hostname")
-        if (addresses.isNotEmpty()) return addresses
+        if (addresses.isNotEmpty()) {
+            val first = firstAddress.get() % addresses.size
+            return if (first == 0) addresses else addresses.drop(first) + addresses.take(first)
+        }
         // Explicit but invalid legacy addresses are not silently replaced.
         if (ips.isNotEmpty() || encryptedLookup == null || !ResolverCatalog.valid(hostname))
             throw UnknownHostException("No valid IPv4 bootstrap address")

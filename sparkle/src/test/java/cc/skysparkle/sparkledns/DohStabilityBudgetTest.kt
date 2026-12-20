@@ -96,10 +96,12 @@ class DohStabilityBudgetTest {
 
     @Test fun recoveryBackoffIsBoundedAndResetsAfterSuccess() {
         val backoff = DnsRecoveryBackoff()
-        assertEquals(listOf(5000L, 10000L, 20000L, 40000L, 60000L, 60000L),
-            List(6) { backoff.delay() })
-        backoff.reset()
-        assertEquals(5000L, backoff.delay())
+        assertEquals(listOf(1000L, 2000L, 4000L, 8000L, 8000L, 8000L),
+            List(6) { backoff.delay().also { backoff.completed(RecoveryProbeResult.FAILED) } })
+        backoff.completed(RecoveryProbeResult.SKIPPED)
+        assertEquals(8000L, backoff.delay())
+        backoff.completed(RecoveryProbeResult.OK)
+        assertEquals(1000L, backoff.delay())
     }
 
     @Test fun tunWriteFailureRequiresConsecutiveFailuresAndSuccessResetsCount() {

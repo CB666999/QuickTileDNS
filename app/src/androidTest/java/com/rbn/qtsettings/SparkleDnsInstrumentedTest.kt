@@ -85,6 +85,30 @@ class SparkleDnsInstrumentedTest {
             }
             assertFalse(requireNotNull(DohVpnService.active.value).isDot)
             assertTrue(DohVpnService.checkSystemRoute())
+            // The Samsung report contained a large blocked-query burst. A
+            // live encrypted queue must not stall local decisions or replace
+            // the active TUN. Only synthetic example.org names are used.
+            val localDomain = "qt-local-lane-${java.util.UUID.randomUUID()}.example.org"
+            Blocklist.ensureLoaded(app)
+            val recordingBeforeBurst = QueryLog.recording
+            try {
+                assertTrue(Blocklist.addCustom(app, localDomain))
+                QueryLog.enableRecording(true)
+                val route = requireNotNull(cm.activeNetwork)
+                val localDns = InetAddress.getByAddress(byteArrayOf(10, 111, 222, 2))
+                DatagramSocket().use { socket ->
+                    socket.connect(localDns, 53)
+                    repeat(32) {
+                        val payload = DnsMessage.buildQuery("qt-lane-${java.util.UUID.randomUUID()}.example.org")
+                        socket.send(DatagramPacket(payload, payload.size, localDns, 53))
+                    }
+                    assertAuditLocalBlock(localDomain)
+                    assertEquals("Local DNS burst replaced the active VPN", route, cm.activeNetwork)
+                }
+            } finally {
+                Blocklist.removeCustom(app, localDomain)
+                QueryLog.enableRecording(recordingBeforeBurst)
+            }
             assertEquals("off", Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
             assertNull(Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER))
             assertTrue(SparkleBridge.stop(app))
