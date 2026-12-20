@@ -482,8 +482,14 @@ class SparkleDnsInstrumentedTest {
             while (independent && activeVpn && !reachedTunnel() &&
                 SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(50)
             val reached = reachedTunnel()
+            val observations = QueryLog.snapshot().filter { it.domain == name }.takeLast(4).map {
+                "type=${it.type},status=${it.status},rcode=${it.rcode},ms=${it.latencyMs}," +
+                    "protocolMatch=${it.protocol.equals(expectedProtocol, true)}," +
+                    "providerMatch=${expectedProvider == null || it.resolver == expectedProvider}"
+            }
+            val receiverError = Regex("error=([A-Za-z0-9_.-]+)").find(result)?.groupValues?.get(1)
             val diagnostic = "independentUid=$independent explicit=$explicit activeVpn=$activeVpn " +
-                "reachedTunnel=$reached rcode=${rcode ?: "none"}"
+                "reachedTunnel=$reached rcode=${rcode ?: "none"} receiverError=$receiverError observations=$observations"
             android.util.Log.i("QtAudit", diagnostic)
             if ((!independent || !activeVpn || !reached || rcode !in listOf(0, 3)) &&
                 failure == null) failure = AssertionError(diagnostic)
@@ -1176,15 +1182,19 @@ class SparkleDnsInstrumentedTest {
             val vpnNetwork = requireNotNull(cm.activeNetwork)
             val provider = requireNotNull(DohVpnService.active.value)
             val started = SystemClock.elapsedRealtime()
-            repeat(50) { index ->
+            val quick = androidx.test.platform.app.InstrumentationRegistry.getArguments()
+                .getString("validationMode") == "quick"
+            val intervals = if (quick) 6 else 50
+            val stride = if (quick) 2 else 20
+            repeat(intervals) { index ->
                 val next = started + index * 2_000L
                 val delay = next - SystemClock.elapsedRealtime()
                 if (delay > 0) SystemClock.sleep(delay)
                 auditIndependentUid(listOf(false), provider.name, "DoT")?.let { throw it }
-                if (index % 20 == 0) assertConcurrentDotQueries(cm)
+                if (index % stride == 0) assertConcurrentDotQueries(cm)
                 assertEquals("Long-running DoT changed the VPN", vpnNetwork, cm.activeNetwork)
             }
-            android.util.Log.i("QtWeekly", "sustainedDot=ok intervals=50 parallelQueries=36 elapsedMs=${SystemClock.elapsedRealtime() - started}")
+            android.util.Log.i("QtWeekly", "sustainedDot=ok intervals=$intervals parallelQueries=36 elapsedMs=${SystemClock.elapsedRealtime() - started}")
             QueryLog.enableRecording(false)
         }
         java.net.Socket().use { socket ->

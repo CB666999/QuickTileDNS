@@ -202,7 +202,7 @@ object DnsDiagnosis {
             events.put(JSONObject().put("offset_ms", it.offsetMs).put("kind", it.kind)
                 .put("detail", it.detail).put("duration_ms", it.durationMs ?: JSONObject.NULL))
         }
-        return JSONObject().put("schema", 2).put("app_version", "2.6.5")
+        return JSONObject().put("schema", 2).put("app_version", "2.6.6")
             .put("state", status).put("complete", status == "completed")
             .put("started_epoch_ms", ledger.wallStart).put("planned_ms", ledger.durationMs).put("elapsed_ms", data.elapsed)
             .put("dot", counts(data.dot)).put("doh", counts(data.doh))

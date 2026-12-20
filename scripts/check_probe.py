@@ -96,11 +96,12 @@ def sustained_dns(metrics):
     return summaries
 
 
-def sustained_dot(metrics):
-    match = re.search(r"sustainedDot=ok intervals=50 parallelQueries=36 elapsedMs=(\d+)\b", metrics)
-    if not match or int(match[1]) < 98000:
+def sustained_dot(metrics, quick=False):
+    intervals = 6 if quick else 50
+    match = re.search(rf"sustainedDot=ok intervals={intervals} parallelQueries=36 elapsedMs=(\d+)\b", metrics)
+    if not match or int(match[1]) < (intervals - 1) * 2000:
         raise ValueError("Missing sustained DoT and concurrent upstream verification")
-    return [f"Sustained DoT: 50 intervals, 36 parallel queries, {match[1]} ms"]
+    return [f"Sustained DoT: {intervals} intervals, 36 parallel queries, {match[1]} ms"]
 
 
 def dot_stop_recovery(metrics):
@@ -121,6 +122,7 @@ def report(native_control=False, expected_doh=False, expected_dot=False):
     print("Capture synthetic DNS markers:",
           {prefix.decode(): lowered.count(prefix) for prefix in
            (b"qt-upstream-", b"qt-local-", b"qt-load-", b"qt-ipv6-egress", b"qt-native-recovery-")})
+    import os
     check_capture(capture)
     # Native DNS handshake counters, including failed runs; do not treat these
     # counters as proof of encryption/validation or change the acceptance criteria.
@@ -144,7 +146,7 @@ def report(native_control=False, expected_doh=False, expected_dot=False):
         raise ValueError("Emulator workload exceeded 50 mAh")
     summary = ["IPv4 control exchange OK, no cleartext probe names or IPv6 marker captured",
                *restored_dns(metrics),
-               *((dot_stop_recovery(metrics) + sustained_dot(metrics)) if expected_dot else []),
+               *((dot_stop_recovery(metrics) + sustained_dot(metrics, os.getenv("QT_QUICK") == "1")) if expected_dot else []),
                *(sustained_dns(metrics) if expected_doh else []),
                match.group(), "Emulator computed drain (device, mAh): " + estimate[1]]
     if float(estimate[1]) == 0:

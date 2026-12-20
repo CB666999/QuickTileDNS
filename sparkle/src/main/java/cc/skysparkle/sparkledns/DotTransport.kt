@@ -17,6 +17,17 @@ import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
+// Android TLS may wrap an established socket reset in SSLException.
+// Only a proven I/O loss on a previously authenticated stream is retryable.
+internal fun dotStreamFailure(error: javax.net.ssl.SSLException, reused: Boolean, phase: String): IOException {
+    if (!reused || (phase != "REQUEST" && phase != "RESPONSE") ||
+        error.javaClass != javax.net.ssl.SSLException::class.java) return error
+    return when (error.cause) {
+        is java.net.SocketException, is java.io.EOFException -> IOException("DoT stream disconnected", error)
+        else -> error
+    }
+}
+
 /** Exclusive, bounded lease: a hung connection must not serialize all DNS clients. */
 internal class DotConnectionSlots<T : Any>(slots: List<T>) {
     // Reuse the most recently successful/used lane rather than opening every
@@ -109,7 +120,13 @@ internal class DotTransport(
 
     override fun query(message: ByteArray): ByteArray = query(message, DOH_REQUEST_BUDGET_MS)
 
-    override fun query(message: ByteArray, timeoutMs: Long): ByteArray {
+    override fun query(message: ByteArray, timeoutMs: Long): ByteArray =
+        exchange(message, timeoutMs, freshConnection = false)
+
+    override fun retryQuery(message: ByteArray, timeoutMs: Long): ByteArray =
+        exchange(message, timeoutMs, freshConnection = true)
+
+    private fun exchange(message: ByteArray, timeoutMs: Long, freshConnection: Boolean): ByteArray {
         if (closed || message.size !in 12..65535) throw IOException("Invalid DoT request")
         if (timeoutMs <= 0) throw SocketTimeoutException("DoT budget exhausted")
         val started = System.nanoTime()
@@ -123,8 +140,12 @@ internal class DotTransport(
         fun socketTimeout() = remaining().coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
         return try { slots.withSlot(remaining()) { lane ->
             val token = Any()
+            // The leased lane may differ from the one that failed, especially
+            // after a burst. Force the retry onto a new authenticated socket.
+            if (freshConnection) lane.invalidate()
             lane.begin(token)
             var success = false
+            var reused = false
             // A write or a multi-read TLS handshake can exceed a socket's
             // individual SO_TIMEOUT. Close only this leased lane at the deadline.
             val expiry = try {
@@ -134,7 +155,9 @@ internal class DotTransport(
                 throw e
             }
             try {
-                val tls = lane.connection(token) ?: run {
+                val cached = lane.connection(token)
+                reused = cached != null
+                val tls = cached ?: run {
                     phase = "BOOTSTRAP"
                     val ips = addresses(remaining())
                     lane.ensure(token)
@@ -174,8 +197,11 @@ internal class DotTransport(
                     DnsMessage.question(answer) != DnsMessage.question(message)) throw IOException("Unexpected DoT response")
                 remaining()
                 lane.ensure(token)
-                success = true
+                // Do not return a SERVFAIL connection to the warm pool.
+                success = DnsMessage.rcode(answer) != DnsMessage.RCODE_SERVFAIL
                 answer
+            } catch (failure: javax.net.ssl.SSLException) {
+                throw dotStreamFailure(failure, reused, phase)
             } finally {
                 expiry.cancel(false)
                 lane.finish(token, success)

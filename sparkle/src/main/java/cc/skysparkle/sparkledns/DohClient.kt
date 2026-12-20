@@ -124,6 +124,7 @@ internal interface Transport {
     /** Transport-specific first attempt within the shared monotonic deadline. */
     fun firstAttemptBudget(remaining: Long): Long = minOf(remaining, DOH_FIRST_ATTEMPT_MS)
     /** Discard unusable idle connections without changing the configured resolver. */
+    fun retryQuery(message: ByteArray, timeoutMs: Long): ByteArray = query(message, timeoutMs)
     fun prepareRetry() = Unit
     fun networkLost() = Unit
     fun shutdown()
@@ -153,11 +154,11 @@ internal fun queryDohWithBudget(
 ): ByteArray {
     val started = clock()
     fun remaining() = budgetMs - (clock() - started)
-    fun attempt(cap: Long): ByteArray {
+    fun attempt(cap: Long, retry: Boolean = false): ByteArray {
         if (closed()) throw IOException("Client closed")
         val left = minOf(remaining(), cap)
         if (left <= 0) throw SocketTimeoutException("DNS budget exhausted")
-        val answer = active.query(message, left)
+        val answer = if (retry) active.retryQuery(message, left) else active.query(message, left)
         if (remaining() <= 0) throw SocketTimeoutException("DNS budget exhausted")
         if (closed()) throw IOException("Client closed")
         return answer
@@ -168,7 +169,7 @@ internal fun queryDohWithBudget(
         if (closed() || failure is javax.net.ssl.SSLException || failure is UnknownHostException ||
             failure is DohResponseException || remaining() <= 0) throw failure
         active.prepareRetry()
-        return attempt(Long.MAX_VALUE)
+        return attempt(Long.MAX_VALUE, retry = true)
     }
     // SERVFAIL is transient server failure, unlike policy decisions such as
     // NXDOMAIN or REFUSED. One retry at the SAME authenticated resolver,
@@ -178,7 +179,7 @@ internal fun queryDohWithBudget(
         remaining() > 0 && !closed()) {
         DnsDiagnosis.detail("DoT", "upstream-dns", "SERVFAIL_RETRY")
         active.prepareRetry()
-        return attempt(Long.MAX_VALUE)
+        return attempt(Long.MAX_VALUE, retry = true)
     }
     return answer
 }

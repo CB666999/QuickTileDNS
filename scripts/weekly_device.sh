@@ -57,7 +57,7 @@ cleanup() {
   adb logcat -d -s DnsResolver:I resolv:I SkysparkleDNS:I >audit/transport.txt
   adb logcat -d -s QtWeekly:I >audit/metrics.txt
   # Only synthetic recovery metrics, not raw resolver logs or packet captures.
-  grep -E 'strictDns=(baseline|stop|stop-repeat-[1-3]|client-loss) |sustained(Normal|Independent|Bound)?Doh=ok queries=50 elapsedMs=[0-9]+|sustainedDot=ok intervals=50 parallelQueries=36 elapsedMs=[0-9]+|nativeIndependentDot=ok' audit/metrics.txt || true
+  grep -E 'strictDns=(baseline|stop|stop-repeat-[1-3]|client-loss) |sustained(Normal|Independent|Bound)?Doh=ok queries=50 elapsedMs=[0-9]+|measuredDotBurst=ok queries=164 elapsedMs=[0-9]+|sustainedDot=ok intervals=(6|50) parallelQueries=36 elapsedMs=[0-9]+|nativeIndependentDot=ok' audit/metrics.txt || true
   # Only fixed handover event names, a boolean and elapsed milliseconds.
   adb logcat -d -s QtHandover:I | grep -E 'nativeSettingStrict=(true|false) elapsedMs=[0-9]+|tunCloseReturned elapsedMs=[0-9]+|nativeRevalidation=(probe|ready|cancelled|expired) attempts=[0-9]+ elapsedMs=[0-9]+|nativeProbe=(answer|unavailable) validated=(true|false) elapsedMs=[0-9]+|nativeDotProbe=(answer|unavailable) reason=(answer|dns_error|bootstrap|tls|timeout|io|cancelled|error) validated=(true|false) elapsedMs=[0-9]+|nativeConnectivityHint=(true|false) elapsedMs=[0-9]+|nativeRecovery=(refresh-strict|both-unavailable) elapsedMs=[0-9]+' || true
   adb shell dumpsys meminfo "$package" >audit/meminfo.txt
@@ -68,7 +68,7 @@ trap cleanup EXIT
 if [[ "${1:-dot}" == native ]]; then
   timeout 300 adb shell am instrument -w -e nativeControl true -e class 'com.rbn.qtsettings.SparkleDnsInstrumentedTest#emulatorNativeStrictDnsRecoveryWithoutVpn' "$runner" | tee audit/device.txt
 else
-  timeout 480 adb shell am instrument -w -e weekly true -e transport "${1:-dot}" -e class 'com.rbn.qtsettings.SparkleDnsInstrumentedTest#emulatorFullRoutingLocalDnsAndRestore' "$runner" | tee audit/device.txt
+  timeout 480 adb shell am instrument -w -e weekly true -e validationMode "${2:-full}" -e transport "${1:-dot}" -e class 'com.rbn.qtsettings.SparkleDnsInstrumentedTest#emulatorFullRoutingLocalDnsAndRestore' "$runner" | tee audit/device.txt
 fi
 grep -Fq 'OK (1 test)' audit/device.txt
 wait "$server"

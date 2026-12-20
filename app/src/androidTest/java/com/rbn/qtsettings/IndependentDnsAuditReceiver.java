@@ -50,7 +50,14 @@ public final class IndependentDnsAuditReceiver extends BroadcastReceiver {
                     });
                 pending.setResultData(prefix + " rcode=" + answer.get(5, TimeUnit.SECONDS));
             } catch (Exception e) {
-                pending.setResultData(prefix + " error=" + e.getClass().getSimpleName());
+                Throwable cause = e instanceof java.util.concurrent.ExecutionException && e.getCause() != null
+                    ? e.getCause() : e;
+                String detail = cause.getClass().getSimpleName();
+                if (cause instanceof DnsResolver.DnsException) {
+                    detail += "." + ((DnsResolver.DnsException) cause).code;
+                    if (cause.getCause() != null) detail += "." + cause.getCause().getClass().getSimpleName();
+                }
+                pending.setResultData(prefix + " error=" + detail);
             } finally {
                 cancel.cancel();
                 pending.finish();

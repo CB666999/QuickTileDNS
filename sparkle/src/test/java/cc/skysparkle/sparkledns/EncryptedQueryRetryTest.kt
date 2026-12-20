@@ -19,6 +19,36 @@ class EncryptedQueryRetryTest {
         override fun shutdown() = Unit
     }
 
+    @Test fun resetOnAuthenticatedStreamGetsOneFreshAttemptWithRemainingBudget() {
+        val wrapped = SSLException("closed").apply { initCause(java.net.SocketException("reset")) }
+        val query = DnsMessage.buildQuery("example.org")
+        var now = 0L
+        var calls = 0
+        val transport = object : Transport {
+            override val lastProtocol = "DoT"
+            override fun query(message: ByteArray): ByteArray = error("Unbounded query")
+            override fun query(message: ByteArray, timeoutMs: Long): ByteArray {
+                check(++calls == 1)
+                now += 350
+                throw dotStreamFailure(wrapped, true, "RESPONSE")
+            }
+            override fun retryQuery(message: ByteArray, timeoutMs: Long): ByteArray {
+                check(++calls == 2)
+                assertEquals(4150L, timeoutMs)
+                return requireNotNull(DnsMessage.errorReply(message, 3))
+            }
+            override fun shutdown() = Unit
+        }
+        assertEquals(3, DnsMessage.rcode(queryDohWithBudget(transport, query, 4500L, { now }, { false })))
+        assertEquals(2, calls)
+        assertSame(wrapped, dotStreamFailure(wrapped, false, "RESPONSE"))
+        assertSame(wrapped, dotStreamFailure(wrapped, true, "TLS_HANDSHAKE"))
+        val handshake = javax.net.ssl.SSLHandshakeException("bad certificate").apply {
+            initCause(java.net.SocketException("closed"))
+        }
+        assertSame(handshake, dotStreamFailure(handshake, true, "RESPONSE"))
+    }
+
     @Test fun dotRetriesServfailOnlyOnceWithoutRetryingPolicyAnswers() {
         val query = DnsMessage.buildQuery("example.org")
         for (rcode in listOf(2, 3, 5, 0)) {
