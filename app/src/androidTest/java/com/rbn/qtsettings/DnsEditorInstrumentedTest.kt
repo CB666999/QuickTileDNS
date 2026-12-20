@@ -14,6 +14,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.assertIsSelected
 import cc.skysparkle.sparkledns.DnsTransport
 import cc.skysparkle.sparkledns.Prefs
+import cc.skysparkle.sparkledns.isDot
 import androidx.compose.ui.test.performTextReplacement
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.platform.app.InstrumentationRegistry

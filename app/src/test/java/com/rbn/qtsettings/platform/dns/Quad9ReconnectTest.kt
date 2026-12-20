@@ -6,6 +6,7 @@ import android.content.Intent
 import android.provider.Settings
 import cc.skysparkle.sparkledns.DohVpnService
 import cc.skysparkle.sparkledns.Prefs
+import cc.skysparkle.sparkledns.isDot
 import com.rbn.qtsettings.feature.dns.domain.DnsTarget
 import com.rbn.qtsettings.utils.Constants.PRIVATE_DNS_MODE
 import com.rbn.qtsettings.utils.Constants.PRIVATE_DNS_SPECIFIER
@@ -54,7 +55,9 @@ class Quad9ReconnectTest {
         assertEquals("hostname", mode())
         val resolver = Prefs(app).resolve()
         assertEquals("tls://dns.quad9.net:853", resolver.url)
-        assertEquals(listOf("9.9.9.9", "149.112.112.112"), resolver.bootstrap)
+        // The fixed authenticated bootstrap now belongs to DotBootstrap, not HTTPS profile metadata.
+        assertTrue(resolver.isDot)
+        assertTrue(resolver.bootstrap.isEmpty())
         assertFalse(SparkleBridge.connected(app, resolver.url, requireLease = true))
         assertEquals("hostname", mode())
         assertTrue(SparkleBridge.stopped(app, retry))
