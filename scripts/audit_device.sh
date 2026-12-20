@@ -40,7 +40,7 @@ case "${1:?audit lane missing}" in
 esac
 collect_metrics() {
     # Only fixed synthetic audit identifiers, not full logcat or network addresses.
-    adb logcat -d -s QtAudit:I | grep -E 'provider=[1-4] protocol=(DOT|DOH) round=[12] routeAndDns=ok|handoverRound=[12] mobileDohWifiOff=ok|sustained(Normal)?Doh=ok queries=50 elapsedMs=[0-9]+' > audit/extended-metrics.txt || true
+    adb logcat -d -s QtAudit:I | grep -E 'provider=[1-4] protocol=(DOT|DOH) round=[12] routeAndDns=ok|handoverRound=[12] mobileDohWifiOff=ok|sustained(Normal)?Doh=ok queries=50 elapsedMs=[0-9]+|independentUid=(true|false) explicit=(true|false) activeVpn=(true|false) reachedTunnel=(true|false) rcode=([0-9]+|none)' > audit/extended-metrics.txt || true
 }
 collect_exit() {
     local rc=$?

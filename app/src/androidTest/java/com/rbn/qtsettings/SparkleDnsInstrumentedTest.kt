@@ -177,8 +177,9 @@ class SparkleDnsInstrumentedTest {
             assertTrue(DohVpnService.checkSystemRoute())
             assertAuditLocalBlock("third.$domain")
             val sustainedFailure = if (InstrumentationRegistry.getArguments().getString("extendedAudit") == "true") {
-                auditIndependentUid()
-                sustainedDohAudit(cm, domain)
+                val independentFailure = auditIndependentUid()
+                val rawFailure = sustainedDohAudit(cm, domain)
+                rawFailure ?: independentFailure
             } else null
             assertEquals(SystemQuickActionResult.SUCCESS, SystemQuickActions.setDnsMode(app, "off"))
             assertEquals("Off must be committed before returning success", "off",
@@ -304,9 +305,9 @@ class SparkleDnsInstrumentedTest {
                 caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
                 caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
         }
-        fun awaitPhysical(transport: Int, absent: Int) {
+        fun awaitPhysical(transport: Int, absent: Int? = null) {
             val deadline = SystemClock.elapsedRealtime() + 45000
-            while (!physical(transport) || physical(absent)) {
+            while (!physical(transport) || (absent != null && physical(absent))) {
                 if (SystemClock.elapsedRealtime() >= deadline) {
                     val state = cm.allNetworks.mapNotNull { cm.getNetworkCapabilities(it) }.joinToString {
                         "wifi=${it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)} " +
@@ -318,6 +319,21 @@ class SparkleDnsInstrumentedTest {
                 }
                 SystemClock.sleep(250)
             }
+        }
+        var cellularRequest: ConnectivityManager.NetworkCallback? = null
+        fun releaseCellular() {
+            cellularRequest?.let { cm.unregisterNetworkCallback(it) }
+            cellularRequest = null
+        }
+        fun requestCellular() {
+            check(cellularRequest == null)
+            val callback = object : ConnectivityManager.NetworkCallback() {}
+            cm.requestNetwork(android.net.NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build(), callback)
+            cellularRequest = callback
         }
         fun apply(type: String) {
             assertTrue(com.rbn.qtsettings.platform.automation.NetworkDnsAutomation.apply(app, automation,
@@ -348,7 +364,12 @@ class SparkleDnsInstrumentedTest {
             apply(wifi)
             assertEquals("off", Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
             repeat(2) { round ->
+                // Make-before-break: request the actual cellular bearer before
+                // removing the validated Wi-Fi path rather than relying on netd
+                // to bring cellular up after all connectivity has been lost.
                 shell("svc data enable")
+                requestCellular()
+                awaitPhysical(NetworkCapabilities.TRANSPORT_CELLULAR)
                 shell("svc wifi disable")
                 awaitPhysical(NetworkCapabilities.TRANSPORT_CELLULAR, NetworkCapabilities.TRANSPORT_WIFI)
                 apply(mobile)
@@ -361,6 +382,9 @@ class SparkleDnsInstrumentedTest {
                 // Move to Wi-Fi while the tunnel is still running, then apply
                 // the Wi-Fi Off rule. Confirm there is no stale VPN route.
                 shell("svc wifi enable")
+                shell("cmd wifi connect-network AndroidWifi open")
+                awaitPhysical(NetworkCapabilities.TRANSPORT_WIFI)
+                releaseCellular()
                 shell("svc data disable")
                 awaitPhysical(NetworkCapabilities.TRANSPORT_WIFI, NetworkCapabilities.TRANSPORT_CELLULAR)
                 apply(wifi)
@@ -371,6 +395,7 @@ class SparkleDnsInstrumentedTest {
             }
         } finally {
             SparkleBridge.stop(app)
+            releaseCellular()
             awaitState("Handover cleanup") { !DohVpnService.startingOrActive }
             SparkleBridge.setEnabled(app, oldEnabled)
             profile?.let { prefs.deleteDohProfile(it) }
@@ -389,8 +414,9 @@ class SparkleDnsInstrumentedTest {
     // The test APK receiver runs in its own application UID, not the VPN owner's
     // instrumentation UID. Shell-only permission and synthetic names keep this diagnostic
     // isolated from release code and arbitrary external lookups.
-    private fun auditIndependentUid() {
+    private fun auditIndependentUid(): AssertionError? {
         val testPackage = instrumentation.context.packageName
+        var failure: AssertionError? = null
         for (explicit in listOf(false, true)) {
             val name = "qt-upstream-${java.util.UUID.randomUUID()}.example.org"
             val command = "am broadcast -n $testPackage/com.rbn.qtsettings.IndependentDnsAuditReceiver " +
@@ -401,12 +427,23 @@ class SparkleDnsInstrumentedTest {
             }.getOrElse { "receiver unavailable: ${it.javaClass.simpleName}" }
             val uid = Regex("uid=(\\d+)").find(result)?.groupValues?.get(1)?.toIntOrNull()
             val independent = uid != null && uid != android.os.Process.myUid()
-            val reachedTunnel = QueryLog.snapshot().any {
+            val rcode = Regex("rcode=(\\d+)").find(result)?.groupValues?.get(1)?.toIntOrNull()
+            val activeVpn = result.contains("activeVpn=true")
+            fun reachedTunnel(): Boolean = QueryLog.snapshot().any {
                 it.domain == name && it.type == DnsResolver.TYPE_A && it.status == QueryStatus.OK &&
                     it.protocol.equals("DoH", true)
             }
-            android.util.Log.i("QtAudit", "independentUid=$independent explicit=$explicit reachedTunnel=$reachedTunnel result=$result")
+            val deadline = SystemClock.elapsedRealtime() + 2000
+            while (independent && activeVpn && !reachedTunnel() &&
+                SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(50)
+            val reached = reachedTunnel()
+            val diagnostic = "independentUid=$independent explicit=$explicit activeVpn=$activeVpn " +
+                "reachedTunnel=$reached rcode=${rcode ?: "none"}"
+            android.util.Log.i("QtAudit", diagnostic)
+            if ((!independent || !activeVpn || !reached || rcode !in listOf(0, 3)) &&
+                failure == null) failure = AssertionError(diagnostic)
         }
+        return failure
     }
 
     /** Exercise both Android resolver APIs for longer than the reported 73-second issue.
