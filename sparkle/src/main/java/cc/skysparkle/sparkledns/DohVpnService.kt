@@ -658,13 +658,12 @@ class DohVpnService : VpnService() {
         val builder = Builder()
             .setSession(provider.displayName(this))
             .addAddress(TUN_ADDRESS, 32)
-            .addRoute("0.0.0.0", 0)
             .addRoute(DNS_ADDRESS, 32)
             .addDnsServer(DNS_ADDRESS)
             .setMtu(MTU)
             .setBlocking(true)
-            // IPv4 full tunnel: Android blocks IPv6 for VPN-covered apps when no IPv6
-            // address, route, DNS server or allowFamily(AF_INET6) is configured.
+            // DNS-only experiment: route only the virtual DNS endpoint through the VPN.
+            // Retain the IPv6 family restriction; verify actual egress in device tests.
             .allowFamily(OsConstants.AF_INET)
         builder.setMetered(false)
 
