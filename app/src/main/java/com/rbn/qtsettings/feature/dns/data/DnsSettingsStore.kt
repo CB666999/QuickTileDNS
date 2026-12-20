@@ -99,27 +99,7 @@ class DnsSettingsStore(private val sharedPreferences: SharedPreferences, private
 
     /** Profiles retain their own storage and identity; no HTTPS URL is stored as a native hostname. */
     private fun unifiedEntries(native: List<DnsHostnameEntry>, mode: DnsListSortMode): List<DnsHostnameEntry> {
-        val prefs = resolverPrefs ?: return DnsHostnamePolicy.sort(native, mode)
-        val remaining = prefs.dohProfiles().toMutableList()
-        val rows = native.map { entry ->
-            val match = if (!entry.isPredefined) {
-                val pairedId = sharedPreferences.getString("doh_pair:${entry.id}", null)
-                remaining.firstOrNull { it.id == pairedId } ?: remaining.firstOrNull {
-                    it.label.equals(entry.name, ignoreCase = true) && prefs.httpsProvider(entry.hostname)?.url == it.url
-                }
-            } else null
-            if (match == null) entry else {
-                remaining.remove(match)
-                if (sharedPreferences.getString("doh_pair:${entry.id}", null) != match.id)
-                    sharedPreferences.edit { putString("doh_pair:${entry.id}", match.id) }
-                entry.copy(name = match.label, hostname = match.url, dohProfileId = match.id, nativeAlias = entry.hostname,
-                    isSelectedForCycle = sharedPreferences.getBoolean("doh_cycle:${match.id}", true))
-            }
-        } + remaining.map { profile ->
-            DnsHostnameEntry(id = "doh_" + profile.id, name = profile.label, hostname = profile.url,
-                isSelectedForCycle = sharedPreferences.getBoolean("doh_cycle:${profile.id}", true),
-                dohProfileId = profile.id)
-        }
+        val rows = native.filter { it.dohProfileId == null }
         if (mode != DnsListSortMode.MANUAL) return DnsHostnamePolicy.sort(rows, mode)
         val order = sharedPreferences.getString("dns_unified_order", "").orEmpty().split(',')
         val ranks = order.withIndex().associate { it.value to it.index }

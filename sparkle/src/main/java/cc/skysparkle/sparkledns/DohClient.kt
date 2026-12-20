@@ -60,30 +60,16 @@ internal fun classifyDohFailure(failure: IOException): DohAttemptFailure = when 
 internal fun rotateDohPath(failure: DohAttemptFailure): Boolean =
     failure == DohAttemptFailure.TIMEOUT || failure == DohAttemptFailure.IO
 
-/** Fixed phase names only, never host, URL, IP, query or exception text. */
-private class DohAttemptTrace : EventListener() {
-    @Volatile var phase = DohAttemptPhase.START
-        private set
-    override fun dnsStart(call: Call, domainName: String) { phase = DohAttemptPhase.BOOTSTRAP }
-    override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
-        phase = DohAttemptPhase.TCP_CONNECT
-    }
-    override fun secureConnectStart(call: Call) { phase = DohAttemptPhase.TLS_HANDSHAKE }
-    override fun secureConnectEnd(call: Call, handshake: Handshake?) { phase = DohAttemptPhase.SOCKET_ACQUIRED }
-    override fun connectionAcquired(call: Call, connection: Connection) { phase = DohAttemptPhase.SOCKET_ACQUIRED }
-    override fun requestHeadersStart(call: Call) { phase = DohAttemptPhase.REQUEST }
-    override fun requestBodyEnd(call: Call, byteCount: Long) { phase = DohAttemptPhase.RESPONSE_HEADERS }
-    override fun responseHeadersEnd(call: Call, response: Response) { phase = DohAttemptPhase.RESPONSE_BODY }
-    override fun responseBodyEnd(call: Call, byteCount: Long) { phase = DohAttemptPhase.COMPLETE }
-}
-
 // Select the encrypted transport once. No system resolver or protocol downgrade.
 class DohClient(context: Context, provider: DohProvider, protectSocket: (Socket) -> Boolean = { DohVpnService.protectUpdate(it) }) {
-    private val appContext = context.applicationContext
+    // Keep the historical class name for the service and app compatibility.
+    // No HTTP DNS transport can be constructed in the DoT-only release.
+    private val bootstrap = lazy { DotBootstrap(protectSocket) }
     private val transport = lazy<Transport> {
-        if (provider.isDot) DotTransport(provider.name, protectSocket, { budget ->
-            bootstrapResolver(appContext, provider.name, protectSocket, budget)
-        }) else OkHttpTransport(appContext, provider, protectSocket)
+        if (!provider.isDot) throw IOException("Only DNS-over-TLS is supported")
+        DotTransport(provider.name, protectSocket, { budget ->
+            bootstrap.value.resolve(provider.name, budget)
+        })
     }
     private val closed = AtomicBoolean(false)
     private val released = AtomicBoolean(false)
@@ -101,7 +87,7 @@ class DohClient(context: Context, provider: DohProvider, protectSocket: (Socket)
             release()
             throw IOException("Client closed")
         }
-        // Both encrypted protocols share the same end-to-end DNS deadline.
+        // The DoT query and retry share one end-to-end DNS deadline.
         val body = queryDohWithBudget(active, message, budgetMs - (SystemClock.elapsedRealtime() - started),
             SystemClock::elapsedRealtime, closed::get)
         if (!DnsMessage.isResponse(body) || message.size < 12 ||
@@ -111,7 +97,10 @@ class DohClient(context: Context, provider: DohProvider, protectSocket: (Socket)
     }
 
     fun onPhysicalNetworkLost() {
-        if (!closed.get() && transport.isInitialized()) transport.value.networkLost()
+        if (!closed.get()) {
+            if (transport.isInitialized()) transport.value.networkLost()
+            if (bootstrap.isInitialized()) bootstrap.value.networkLost()
+        }
     }
 
     fun shutdown() {
@@ -120,7 +109,10 @@ class DohClient(context: Context, provider: DohProvider, protectSocket: (Socket)
     }
 
     private fun release() {
-        if (released.compareAndSet(false, true)) transport.value.shutdown()
+        if (released.compareAndSet(false, true)) {
+            transport.value.shutdown()
+            if (bootstrap.isInitialized()) bootstrap.value.shutdown()
+        }
     }
 
 }
@@ -215,143 +207,6 @@ internal class ConnectionGenerations<T : Any>(
         val old = current ?: return
         current = null
         evictIdle(old)
-    }
-}
-
-private class OkHttpTransport(context: Context, private val provider: DohProvider, protectSocket: (Socket) -> Boolean) : Transport {
-
-    private val url by lazy { provider.url.toHttpUrl() }
-
-    // All generations share cancellation, but never share a retired pool.
-    private val dispatcher = okhttp3.Dispatcher()
-    private val stopped = AtomicBoolean(false)
-    private val bootstrap = BootstrapDns(
-        provider.bootstrap.ifEmpty { ResolverCatalog.knownHttpsBootstrap(url.host) },
-        expectedHost = url.host,
-        encryptedLookup = { host -> bootstrapResolver(context, host, protectSocket) }
-    )
-
-    private val template = Http.client.newBuilder()
-        .dispatcher(dispatcher)
-        .dns(bootstrap)
-        .eventListenerFactory { call -> call.request().tag(DohAttemptTrace::class.java) ?: EventListener.NONE }
-        .socketFactory(ProtectedSocketFactory(protectSocket))
-        .proxy(Proxy.NO_PROXY)
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(5, TimeUnit.SECONDS)
-        .callTimeout(8, TimeUnit.SECONDS)
-        .build()
-
-    private class Generation(val pool: ConnectionPool, val client: okhttp3.OkHttpClient)
-    private val generations = ConnectionGenerations(
-        create = {
-            val pool = ConnectionPool()
-            Generation(pool, template.newBuilder().connectionPool(pool).build())
-        },
-        evictIdle = { generation: Generation -> generation.pool.evictAll() },
-    )
-
-    // Pooled connections still belong to the previous network after a switch between Wi-Fi and
-    // mobile data, and lookups over them can hang until the timeout. Drop them whenever the default
-    // network changes.
-    private val connectivity = context.getSystemService(ConnectivityManager::class.java)
-    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
-        private var current: Network? = null
-
-        override fun onAvailable(network: Network) {
-            if (current != null && current != network) generations.rotate()
-            current = network
-        }
-
-        override fun onLost(network: Network) {
-            if (network != current) return
-            current = null
-            generations.rotate()
-        }
-    }
-    private val watchingNetwork =
-        connectivity != null && runCatching { connectivity.registerDefaultNetworkCallback(networkCallback) }.isSuccess
-
-    private val physicalCallback = object : ConnectivityManager.NetworkCallback() {
-        // Registration replays existing networks, and availability of another
-        // physical transport does not invalidate working authenticated sockets.
-        override fun onLost(network: Network) { generations.rotate() }
-    }
-    private val watchingPhysical = connectivity != null && runCatching {
-        connectivity.registerNetworkCallback(android.net.NetworkRequest.Builder()
-            .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), physicalCallback)
-    }.isSuccess
-
-    @Volatile
-    override var lastProtocol: String? = null
-
-    override fun firstAttemptBudget(remaining: Long): Long =
-        dohFirstAttemptBudget(remaining, generations.acquire().pool.connectionCount() > 0, bootstrap.hasAlternate())
-
-    override fun query(message: ByteArray): ByteArray = query(message, DOH_REQUEST_BUDGET_MS)
-
-    override fun query(message: ByteArray, timeoutMs: Long): ByteArray {
-        if (timeoutMs <= 0) throw SocketTimeoutException("DNS budget exhausted")
-        val trace = DohAttemptTrace()
-        val started = SystemClock.elapsedRealtime()
-        val request = Request.Builder()
-            .url(url)
-            .tag(DohAttemptTrace::class.java, trace)
-            .header("Accept", DNS_MESSAGE)
-            .post(message.toRequestBody(MEDIA_TYPE))
-            .build()
-
-        val generation = generations.acquire()
-        try {
-            val call = generation.client.newCall(request)
-            call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
-            call.execute().use { response ->
-                lastProtocol = response.protocol.toString()
-                if (response.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase() != DNS_MESSAGE) throw DohResponseException("Expected DNS response")
-                if (!response.isSuccessful) throw DohResponseException("HTTP response rejected")
-                val body = response.body ?: throw DohResponseException("Empty response")
-                if (body.contentLength() > MAX_DNS_SIZE) throw DohResponseException("Response too large")
-                // Without Content-Length the size is only known while reading: stop one byte past the limit
-                val source = body.source()
-                source.request(MAX_DNS_SIZE + 1L)
-                if (source.buffer.size > MAX_DNS_SIZE) throw DohResponseException("Response too large")
-                return source.buffer.readByteArray()
-            }
-        } catch (failure: IOException) {
-            val kind = classifyDohFailure(failure)
-            DnsDiagnosis.detail("DoH", "transport", "${trace.phase.name}:${kind.name}",
-                SystemClock.elapsedRealtime() - started)
-            // An authenticated HTTP rejection is not a broken socket. Retrying
-            // it immediately or discarding healthy pooled connections can amplify
-            // throttling. On a real path failure, rotate once for the used
-            // generation and prefer the next configured IPv4 IP. TLS/bootstrap
-            // errors still propagate without downgrade.
-            if (!stopped.get() && rotateDohPath(kind) &&
-                generations.rotateIfCurrent(generation) { bootstrap.rotateAfterFailure() }) {
-                DnsDiagnosis.detail("DoH", "transport", "PATH_ROTATED", null)
-            }
-            throw failure
-        } finally {
-            generations.finished(generation)
-        }
-    }
-
-    // query() already retired the failed generation before the retry.
-    override fun prepareRetry() = Unit
-
-    override fun shutdown() {
-        stopped.set(true)
-        if (watchingNetwork) runCatching { connectivity?.unregisterNetworkCallback(networkCallback) }
-        if (watchingPhysical) runCatching { connectivity?.unregisterNetworkCallback(physicalCallback) }
-        generations.close()
-        dispatcher.cancelAll()
-    }
-
-    private companion object {
-        val MEDIA_TYPE = DNS_MESSAGE.toMediaType()
     }
 }
 

@@ -98,69 +98,41 @@ class DnsSettingsViewModelTest {
         assertEquals(DnsTarget.Hostname("dns.example"), added.target)
         assertFalse(restored.editor.value.visible)
     }
-    @Test fun protocolDraftRestoresAndOnlyPersistsOnSave() {
+    @Test fun oldProtocolDraftCannotRestoreDoh() {
         val prefs = Prefs(RuntimeEnvironment.getApplication())
         val host = "abc123.dns.nextdns.io"
         assertTrue(prefs.setTransport(host, DnsTransport.DOT))
         store.add("NextDNS", host)
         val id = store.read().providers.single { !it.predefined }.id
         vm.onAction(DnsSettingsAction.Edit(id))
-        assertEquals(DnsTransport.DOT, vm.editor.value.transport)
         vm.editTransport(DnsTransport.DOH)
         val restored = viewModel(SavedStateHandle(handle.keys().associateWith { handle.get<Any?>(it) }))
-        assertEquals(DnsTransport.DOH, restored.editor.value.transport)
-        assertTrue(prefs.provider(host)!!.isDot)
-        restored.dismissEditor()
-        assertTrue(prefs.provider(host)!!.isDot)
-        vm.onAction(DnsSettingsAction.Edit(id))
-        vm.editTransport(DnsTransport.DOH)
-        vm.saveEditor()
-        assertFalse(vm.editor.value.visible)
-        assertEquals(DnsTransport.DOH, prefs.transportChoice(host))
-        assertEquals("https://dns.nextdns.io/abc123", prefs.provider(host)?.url)
+        assertEquals(DnsTransport.DOT, restored.editor.value.transport)
+        restored.saveEditor()
+        assertFalse(restored.editor.value.visible)
+        assertEquals("tls://$host:853", prefs.provider(host)?.url)
         assertEquals(id, store.read().providers.single { !it.predefined }.id)
     }
 
-    @Test fun independentDohRequiresOnlyNameAndValidHttpsUrl() {
+    @Test fun editorRequiresDotHostnameAndRejectsLegacyHttpsAction() {
         val prefs = Prefs(RuntimeEnvironment.getApplication())
-        val host = "resolver.example"
         vm.onAction(DnsSettingsAction.Edit(null))
         vm.editName("Custom")
         vm.editTransport(DnsTransport.DOH)
-        vm.editDohUrl("http://resolver.example/dns-query")
-        vm.saveEditor()
-        assertTrue(vm.editor.value.visible)
-        assertEquals(R.string.doh_profile_invalid, vm.editor.value.transportError)
-        assertNull(vm.editor.value.hostnameError)
-        assertNull(prefs.transportChoice(host))
-        assertTrue(prefs.dohProfiles().isEmpty())
-        assertTrue(store.read().providers.all { it.predefined })
         vm.editDohUrl("https://resolver.example/dns-query")
         vm.saveEditor()
-        assertFalse(vm.editor.value.visible)
-        assertNull(prefs.transportChoice(host))
-        val profile = prefs.dohProfiles().single()
-        val rows = store.read().providers
-        assertTrue(rows.filter { it.target.dohProfileId == null }.all { it.predefined })
-        assertEquals(1, rows.count { it.target.dohProfileId != null })
-        val row = rows.single { it.target.dohProfileId == profile.id }
-        assertEquals("Custom", row.name)
-        assertEquals("https://resolver.example/dns-query", row.target.value)
-        assertEquals(profile.id, prefs.selectedDohId())
-        assertEquals(emptyList<String>(), prefs.selectedDohProvider()?.bootstrap)
-        assertEquals("https://resolver.example/dns-query", prefs.resolve().url)
-        vm.onAction(DnsSettingsAction.EditDoh(profile.id))
-        assertEquals("Custom", vm.editor.value.name)
-        assertEquals("", vm.editor.value.hostname)
-        vm.editName("Renamed")
+        assertTrue(vm.editor.value.visible)
+        assertTrue(prefs.dohProfiles().isEmpty())
+        assertTrue(store.read().providers.all { it.predefined })
+        vm.editHostname("resolver.example")
         vm.saveEditor()
         assertFalse(vm.editor.value.visible)
-        assertEquals(profile.id, prefs.dohProfiles().single().id)
-        assertEquals("Renamed", store.read().providers.single { it.target.dohProfileId == profile.id }.name)
-        assertEquals("Renamed", prefs.selectedDohProvider()?.name)
-        vm.onAction(DnsSettingsAction.SelectDoh(null))
-        assertNull(prefs.selectedDohId())
-        assertEquals(1, prefs.dohProfiles().size)
+        val row = store.read().providers.single { !it.predefined }
+        assertEquals("resolver.example", row.target.value)
+        assertNull(row.target.dohProfileId)
+        assertTrue(prefs.provider(row.target.value)!!.isDot)
+        vm.onAction(DnsSettingsAction.EditDoh("obsolete"))
+        assertFalse(vm.editor.value.visible)
     }
 
     @Test fun blankFieldsHaveIndependentErrors_andNeverSave() {

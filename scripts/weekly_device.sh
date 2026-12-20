@@ -61,10 +61,10 @@ cleanup() {
   adb shell dumpsys battery reset
 }
 trap cleanup EXIT
-if [[ "${1:-doh}" == native ]]; then
+if [[ "${1:-dot}" == native ]]; then
   timeout 300 adb shell am instrument -w -e nativeControl true -e class 'com.rbn.qtsettings.SparkleDnsInstrumentedTest#emulatorNativeStrictDnsRecoveryWithoutVpn' "$runner" | tee audit/device.txt
 else
-  timeout 480 adb shell am instrument -w -e weekly true -e transport "${1:-doh}" -e class 'com.rbn.qtsettings.SparkleDnsInstrumentedTest#emulatorFullRoutingLocalDnsAndRestore' "$runner" | tee audit/device.txt
+  timeout 480 adb shell am instrument -w -e weekly true -e transport "${1:-dot}" -e class 'com.rbn.qtsettings.SparkleDnsInstrumentedTest#emulatorFullRoutingLocalDnsAndRestore' "$runner" | tee audit/device.txt
 fi
 grep -Fq 'OK (1 test)' audit/device.txt
 wait "$server"

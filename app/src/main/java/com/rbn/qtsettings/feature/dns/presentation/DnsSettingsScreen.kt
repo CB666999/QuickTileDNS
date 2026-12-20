@@ -202,8 +202,8 @@ internal fun LocalFilterSettings(onGrantSettings: (() -> Unit)? = null) {
                 !enabled && onGrantSettings != null -> "Erfordert einmalig Systemzugriff über Shizuku und die separate VPN-Freigabe."
                 failure -> "DNS-Wechsel fehlgeschlagen · Berechtigungen prüfen"
                 active != null -> status
-                enabled -> "VPN inaktiv · DoT- oder DoH-Profil wählen und unter „System und Sicherung“ verbinden"
-                else -> "DoT oder eigenständiges DoH-Profil · mit lokaler VPN-Freigabe"
+                enabled -> "VPN inaktiv · DoT-Hostname wählen und unter „System und Sicherung“ verbinden"
+                else -> "DNS-over-TLS · mit lokaler VPN-Freigabe"
             }, icon = Icons.Outlined.Dns)
             1 -> SettingsNavigationRow("Filterlisten", Icons.Outlined.Dns, { page = "lists" },
                 summary = when {

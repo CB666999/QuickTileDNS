@@ -1,0 +1,71 @@
+package cc.skysparkle.sparkledns
+
+import org.junit.Assert.*
+import org.junit.Test
+import java.net.SocketTimeoutException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+class DotBootstrapTest {
+    private fun answer(query: ByteArray) = query.copyOf().apply {
+        this[2] = 0x81.toByte()
+        put16(this, 6, 1)
+    } + byteArrayOf(0xc0.toByte(), 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 192.toByte(), 0, 2, 1)
+
+    @Test fun eightLanesShareOneCachedAuthenticatedBootstrapAndRespectTtl() {
+        val calls = AtomicInteger()
+        val now = AtomicLong(1000)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val workers = Executors.newFixedThreadPool(8)
+        val bootstrap = DotBootstrap({ fail("Synthetic bootstrap must not use a socket"); false }, now::get) { query, _ ->
+            assertEquals("resolver.example", DnsMessage.question(query)?.name)
+            if (calls.incrementAndGet() == 1) {
+                entered.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+            }
+            answer(query)
+        }
+        try {
+            val requests = List(8) { workers.submit<String> { bootstrap.resolve("resolver.example", 4500).single().hostAddress!! } }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            release.countDown()
+            requests.forEach { assertEquals("192.0.2.1", it.get(5, TimeUnit.SECONDS)) }
+            assertEquals(1, calls.get())
+            now.addAndGet(31000)
+            assertEquals("192.0.2.1", bootstrap.resolve("resolver.example", 4500).single().hostAddress)
+            assertEquals(2, calls.get())
+            bootstrap.networkLost()
+            bootstrap.resolve("resolver.example", 4500)
+            assertEquals(3, calls.get())
+        } finally {
+            release.countDown()
+            workers.shutdownNow()
+            bootstrap.shutdown()
+        }
+    }
+
+    @Test fun literalQuad9BootstrapDoesNotPerformAnyDnsLookup() {
+        val bootstrap = DotBootstrap({ false }, { 1000 }) { _, _ ->
+            fail("Literal resolver must not recurse")
+            byteArrayOf()
+        }
+        try {
+            assertEquals(listOf("9.9.9.9", "149.112.112.112"),
+                bootstrap.resolve("dns.quad9.net", 4500).map { it.hostAddress })
+            assertThrows(java.io.IOException::class.java) { bootstrap.resolve("https://invalid.example", 4500) }
+            assertThrows(java.io.IOException::class.java) { bootstrap.resolve("resolver.example", 0) }
+        } finally { bootstrap.shutdown() }
+    }
+
+    @Test fun dotWorkersMatchTlsLanesAndBacklogRemainsBounded() {
+        val pool = createDnsExecutor(false)
+        try {
+            assertEquals(DOT_CONNECTION_LANES, pool.corePoolSize)
+            assertEquals(DOH_QUEUE_CAPACITY, pool.queue.remainingCapacity())
+        } finally { pool.shutdownNow() }
+    }
+}

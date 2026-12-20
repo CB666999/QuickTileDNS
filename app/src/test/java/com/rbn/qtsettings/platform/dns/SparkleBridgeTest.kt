@@ -21,7 +21,7 @@ import org.robolectric.annotation.Config
 class SparkleBridgeTest {
     private val app get() = RuntimeEnvironment.getApplication()
     private val host = "abc123.dns.nextdns.io"
-    private val url = "https://dns.nextdns.io/abc123"
+    private val url = "tls://abc123.dns.nextdns.io:853"
     private val gateway get() = AndroidDnsSystemGateway(app)
     private fun mode() = Settings.Global.getString(app.contentResolver, PRIVATE_DNS_MODE)
 
@@ -46,41 +46,19 @@ class SparkleBridgeTest {
         assertFalse(SparkleBridge.owns(app))
     }
 
-    @Test fun standaloneDohDoesNotRestoreAStaleNativeHostname() {
-        shadowOf(app).grantPermissions(Manifest.permission.WRITE_SECURE_SETTINGS)
+    @Test fun legacyStandaloneCannotStartVpnOrChangeNativeMode() {
         val config = Prefs(app)
-        val endpoint = "https://resolver.example/dns-query"
-        assertTrue(config.saveDohProfile(null, "Independent", endpoint))
-        SparkleBridge.setEnabled(app, true)
-        val resolver = app.contentResolver
-        Settings.Global.putString(resolver, PRIVATE_DNS_SPECIFIER, host)
-        val bridge = app.getSharedPreferences("sparkle_bridge", Context.MODE_PRIVATE)
-        for (nativeMode in listOf("off", "opportunistic")) {
-            Settings.Global.putString(resolver, PRIVATE_DNS_MODE, nativeMode)
-            bridge.edit().putString("standaloneMode", nativeMode).putString("requestId", "standalone").commit()
-            assertFalse(SparkleBridge.owns(app))
-            assertTrue(SparkleBridge.canReconnect(app))
-            assertFalse(SparkleBridge.connected(app, url, requireLease = true))
-            assertTrue(SparkleBridge.connected(app, endpoint, requireLease = true))
-            assertTrue(SparkleBridge.restore(app))
-            assertEquals(nativeMode, mode())
-            assertEquals(host, Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER))
-            assertNull(SparkleBridge.requestId(app))
-        }
+        assertFalse(config.saveDohProfile(null, "Independent", "https://resolver.example/query"))
+        assertFalse(SparkleBridge.startIndependent(app))
+        assertNull(config.selectedDohProvider())
     }
 
-    @Test fun independentDohBorrowsAndRestoresOriginalNativeStrictHost() {
-        pending()
+    @Test fun obsoleteProfileCannotOverrideSelectedStrictHostname() {
         val config = Prefs(app)
-        val endpoint = "https://resolver.example/dns-query"
-        assertTrue(config.saveDohProfile(null, "Independent", endpoint))
-        assertFalse(SparkleBridge.connected(app, url))
-        assertTrue(SparkleBridge.connected(app, endpoint))
-        assertEquals("off", mode())
-        assertEquals(DnsTarget.Hostname(host), gateway.read())
-        assertTrue(SparkleBridge.restore(app))
-        assertEquals("hostname", mode())
-        assertEquals(host, Settings.Global.getString(app.contentResolver, PRIVATE_DNS_SPECIFIER))
+        config.select("dns.quad9.net")
+        assertFalse(config.chooseDohProfile("old-https"))
+        assertEquals("tls://dns.quad9.net:853", config.resolve().url)
+        assertFalse(SparkleBridge.startIndependent(app))
     }
 
     @Test fun exactProfileOnly() {

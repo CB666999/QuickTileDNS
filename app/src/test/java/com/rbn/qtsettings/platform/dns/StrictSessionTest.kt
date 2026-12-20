@@ -57,14 +57,14 @@ class StrictSessionTest {
         QueryLog.clear()
         try {
             for (host in listOf("dns.quad9.net", "abc123.dns.nextdns.io", "dot.example", "custom.example")) {
-                if (host == "custom.example") assertTrue(prefs.configure(host, "https://resolver.example/query", "192.0.2.1"))
+                if (host == "custom.example") assertFalse(prefs.configure(host, "https://resolver.example/query", "192.0.2.1"))
                 prefs.select(host)
                 val provider = Prefs(app).resolve()
                 Prefs(app).restoreQueryRecording()
                 QueryLog.record(DnsMessage.Question("check.example", 1), QueryStatus.OK, 1, -1, 0, provider.name, provider.protocolName)
                 assertEquals(provider.name, QueryLog.snapshot().first().resolver)
             }
-            assertEquals(listOf("DoH", "DoT", "DoH", "DoH"), QueryLog.snapshot().map { it.protocol })
+            assertEquals(listOf("DoT", "DoT", "DoT", "DoT"), QueryLog.snapshot().map { it.protocol })
         } finally { prefs.setQueryRecording(false) }
     }
 }

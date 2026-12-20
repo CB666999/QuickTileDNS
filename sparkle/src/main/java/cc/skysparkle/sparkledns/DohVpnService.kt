@@ -75,8 +75,9 @@ private const val ROUTE_CONFIRMATION_TIMEOUT_MS = 30_000L
 // Android's resolver retries after 5 s, so an older lookup no longer has anyone waiting for it
 internal const val DOH_QUEUE_CAPACITY = 64
 internal fun createDnsExecutor(isDoh: Boolean) = java.util.concurrent.ThreadPoolExecutor(
-    WORKERS, WORKERS, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
-    java.util.concurrent.ArrayBlockingQueue<Runnable>(if (isDoh) DOH_QUEUE_CAPACITY else 256)
+    if (isDoh) WORKERS else DOT_CONNECTION_LANES, if (isDoh) WORKERS else DOT_CONNECTION_LANES,
+    0L, java.util.concurrent.TimeUnit.MILLISECONDS,
+    java.util.concurrent.ArrayBlockingQueue<Runnable>(DOH_QUEUE_CAPACITY)
 )
 // Local DNS decisions never wait behind slow HTTPS/TLS requests.
 internal const val LOCAL_DNS_QUEUE_CAPACITY = 128
@@ -193,6 +194,7 @@ class DohVpnService : VpnService() {
         suspend fun switchLiveResolver(
             id: String, candidate: DohProvider, commitSelection: () -> Boolean
         ): LiveResolverSwitch {
+            if (!candidate.isDot) return LiveResolverSwitch.UNSUPPORTED
             val prepared = withContext(Dispatchers.Main.immediate) {
                 val vpn = service ?: return@withContext null
                 val reader = vpn.session ?: return@withContext null
@@ -637,8 +639,8 @@ class DohVpnService : VpnService() {
 
         // The app checks the address before connecting, but always-on VPN and a restart by the
         // system start the service directly. A tunnel with a broken URL would fail every lookup.
-        if (!provider.isDot && provider.url.toHttpUrlOrNull()?.isHttps != true) {
-            Log.e(TAG, "Server address is not a valid HTTPS URL, not starting")
+        if (!provider.isDot) {
+            Log.e(TAG, "Only DNS-over-TLS is supported, not starting")
             stopSession()
             showAlert(
                 R.string.sparkle_alert_bad_url_title,
@@ -1004,7 +1006,6 @@ private class Session(
     fun recoverUpstream(): RecoveryProbeResult {
         val generation = resolver
         if (!current(generation) || !needsUpstreamRecovery() ||
-            (!generation.isDoh && generation.pool.queue.isNotEmpty()) ||
             !Blocklist.ready.value || Blocklist.damaged.value) return RecoveryProbeResult.SKIPPED
         // DoH recovery gets one independent probe, even while data workers are backlogged.
         return generation.probeGate.tryRun {
@@ -1100,8 +1101,7 @@ private class Session(
 
     fun diagnosisProbe(provider: DohProvider): String {
         val generation = resolver
-        if (!current(generation) || generation.provider != provider ||
-            (!generation.isDoh && (generation.pool.activeCount > 0 || generation.pool.queue.isNotEmpty()))) return "SKIPPED"
+        if (!current(generation) || generation.provider != provider) return "SKIPPED"
         val result = generation.probeGate.tryRun { 
             probeResult(generation)
         } ?: return "SKIPPED"

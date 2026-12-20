@@ -62,7 +62,7 @@ class ForceStopPolicyTest {
         assertTrue(SparkleBridge.recoverAtLaunch(app))
         assertFalse(store.contains("keepStrict"))
         assertEquals("hostname", mode())
-        assertTrue(SparkleBridge.connected(app, "https://dns.quad9.net/dns-query"))
+        assertTrue(SparkleBridge.connected(app, "tls://dns.quad9.net:853"))
         assertEquals("off", mode())
         assertTrue(SparkleBridge.stopped(app, "old"))
         assertEquals("hostname", mode())

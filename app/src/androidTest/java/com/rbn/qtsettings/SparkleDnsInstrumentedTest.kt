@@ -56,202 +56,76 @@ class SparkleDnsInstrumentedTest {
         }
     }
 
-    @Test fun independentDohStartsWithoutNativeHostname() {
+    @Test fun retiredHttpsProfilesCannotActivateOrReplaceNativeDns() {
+        val prefs = Prefs(app)
+        val gateway = AndroidDnsSystemGateway(app)
+        val resolver = app.contentResolver
+        val oldMode = Settings.Global.getString(resolver, PRIVATE_DNS_MODE)
+        val oldHost = Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER)
+        assertFalse(prefs.saveDohProfile(null, "Old", "https://dns.nextdns.io/abc123"))
+        assertFalse(prefs.chooseDohProfile("legacy"))
+        assertFalse(SparkleBridge.startIndependent(app))
+        assertFalse(gateway.apply(DnsTarget.Hostname("https://dns.nextdns.io/abc123", "legacy")))
+        assertEquals(oldMode, Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
+        assertEquals(oldHost, Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER))
+    }
+
+    @Test fun namedDotSwitchPreservesTunnelFilterAndRejectsLegacyTransport() {
         assumeTrue(Build.HARDWARE in setOf("ranchu", "goldfish"))
-        // This scenario runs in the full instrumentation suite, not in the
-        // packet-capture matrix's strict handover test.
         val cm = requireNotNull(app.getSystemService(ConnectivityManager::class.java))
         val resolver = app.contentResolver
         val oldMode = Settings.Global.getString(resolver, PRIVATE_DNS_MODE)
         val oldHost = Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER)
-        val prefs = Prefs(app)
-        val oldSelection = prefs.selectedDohId()
         val oldEnabled = SparkleBridge.enabled(app)
-        var profile: String? = null
+        val oldStrict = SparkleBridge.keepStrict(app)
+        val oldRecording = QueryLog.recording
+        val domain = "qt-dot-switch.example.org"
         shell("pm grant ${app.packageName} android.permission.WRITE_SECURE_SETTINGS")
         try {
             shell("appops set ${app.packageName} ACTIVATE_VPN allow")
             assertNull(VpnService.prepare(app))
             assertTrue(Settings.Global.putString(resolver, PRIVATE_DNS_MODE, "off"))
-            assertTrue(Settings.Global.putString(resolver, PRIVATE_DNS_SPECIFIER, null))
-            assertTrue(prefs.saveDohProfile(null, "Independent NextDNS",
-                "https://dns.nextdns.io/abc123"))
-            profile = prefs.selectedDohId()
+            assertTrue(SparkleBridge.setKeepStrict(app, false))
             SparkleBridge.setEnabled(app, true)
-            assertTrue(SparkleBridge.startIndependent(app))
-            awaitState("Independent DoH VPN failed to start") {
-                DohVpnService.active.value?.url == "https://dns.nextdns.io/abc123" &&
-                    cm.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
-            }
-            assertFalse(requireNotNull(DohVpnService.active.value).isDot)
-            assertTrue(DohVpnService.checkSystemRoute())
-            // The Samsung report contained a large blocked-query burst. A
-            // live encrypted queue must not stall local decisions or replace
-            // the active TUN. Only synthetic example.org names are used.
-            val localDomain = "qt-local-lane-${java.util.UUID.randomUUID()}.example.org"
             Blocklist.ensureLoaded(app)
-            val recordingBeforeBurst = QueryLog.recording
-            val filteringBeforeBurst = Blocklist.enabled.value
+            val filterBefore = Blocklist.enabled.value
             try {
                 Blocklist.setEnabled(app, true)
-                assertTrue(Blocklist.addCustom(app, localDomain))
+                assertTrue(Blocklist.addCustom(app, domain))
                 QueryLog.enableRecording(true)
+                assertEquals(SystemQuickActionResult.SUCCESS, kotlinx.coroutines.runBlocking {
+                    SystemQuickActions.setActiveDnsTransport(app, "dns.quad9.net", DnsTransport.DOT)
+                })
                 val route = requireNotNull(cm.activeNetwork)
-                val localDns = InetAddress.getByAddress(byteArrayOf(10, 111, 222.toByte(), 2))
-                DatagramSocket().use { socket ->
-                    socket.connect(localDns, 53)
-                    repeat(32) {
-                        val payload = DnsMessage.buildQuery("qt-lane-${java.util.UUID.randomUUID()}.example.org")
-                        socket.send(DatagramPacket(payload, payload.size, localDns, 53))
-                    }
-                    assertAuditLocalBlock(localDomain)
-                    assertEquals("Local DNS burst replaced the active VPN", route, cm.activeNetwork)
-                }
+                assertTrue(requireNotNull(DohVpnService.active.value).isDot)
+                assertAuditLocalBlock("one.$domain")
+                assertConcurrentDotQueries(cm, 24)
+                assertEquals(SystemQuickActionResult.FAILED, kotlinx.coroutines.runBlocking {
+                    SystemQuickActions.setActiveDnsTransport(app, "dns.quad9.net", DnsTransport.DOH)
+                })
+                assertEquals(route, cm.activeNetwork)
+                assertEquals(SystemQuickActionResult.SUCCESS, kotlinx.coroutines.runBlocking {
+                    SystemQuickActions.setActiveDnsTransport(app, "one.one.one.one", DnsTransport.DOT)
+                })
+                assertEquals(route, cm.activeNetwork)
+                assertEquals("tls://one.one.one.one:853", DohVpnService.active.value?.url)
+                assertAuditLocalBlock("two.$domain")
+                assertConcurrentDotQueries(cm, 24)
             } finally {
-                Blocklist.removeCustom(app, localDomain)
-                Blocklist.setEnabled(app, filteringBeforeBurst)
-                QueryLog.enableRecording(recordingBeforeBurst)
+                Blocklist.removeCustom(app, domain)
+                Blocklist.setEnabled(app, filterBefore)
             }
-            assertEquals("off", Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
-            assertNull(Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER))
-            assertTrue(SparkleBridge.stop(app))
-            awaitState("Independent VPN did not stop") { !DohVpnService.startingOrActive }
-            assertEquals("off", Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
-            assertNull(Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER))
         } finally {
             SparkleBridge.stop(app)
             awaitState("VPN cleanup failed") { !DohVpnService.startingOrActive }
             SparkleBridge.setEnabled(app, oldEnabled)
-            profile?.let { prefs.deleteDohProfile(it) }
-            prefs.chooseDohProfile(oldSelection)
+            SparkleBridge.setKeepStrict(app, oldStrict)
+            QueryLog.enableRecording(oldRecording)
             Settings.Global.putString(resolver, PRIVATE_DNS_SPECIFIER, oldHost)
             Settings.Global.putString(resolver, PRIVATE_DNS_MODE, oldMode)
         }
     }
 
-    @Test fun unifiedNamedProfileSwitchesWithNativeProviderAndRetainsLocalFilter() {
-        assumeTrue(Build.HARDWARE in setOf("ranchu", "goldfish"))
-        val cm = requireNotNull(app.getSystemService(ConnectivityManager::class.java))
-        val resolver = app.contentResolver
-        val oldMode = Settings.Global.getString(resolver, PRIVATE_DNS_MODE)
-        val oldHost = Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER)
-        val prefs = Prefs(app)
-        val oldSelection = prefs.selectedDohId()
-        val oldEnabled = SparkleBridge.enabled(app)
-        val oldChoice = prefs.transportChoice("dns.quad9.net")
-        val domain = "unified-filter.example.org"
-        var profile: String? = null
-        shell("pm grant ${app.packageName} android.permission.WRITE_SECURE_SETTINGS")
-        try {
-            shell("appops set ${app.packageName} ACTIVATE_VPN allow")
-            assertNull(VpnService.prepare(app))
-            Settings.Global.putString(resolver, PRIVATE_DNS_MODE, "off")
-            Settings.Global.putString(resolver, PRIVATE_DNS_SPECIFIER, null)
-            assertTrue(prefs.saveDohProfile(null, "Unified NextDNS", "https://dns.nextdns.io/abc123"))
-            val id = requireNotNull(prefs.selectedDohId())
-            profile = id
-            Blocklist.ensureLoaded(app)
-            assertTrue(Blocklist.addCustom(app, domain))
-            QueryLog.enableRecording(true)
-            val named = DnsTarget.Hostname("https://dns.nextdns.io/abc123", id)
-            val native = DnsTarget.Hostname("dns.quad9.net")
-            assertTrue(prefs.setTransport(native.value, DnsTransport.DOT))
-            val gateway = AndroidDnsSystemGateway(app)
-            val auditStorage = app.getSharedPreferences("audit-repeat-doh", android.content.Context.MODE_PRIVATE)
-            auditStorage.edit().clear().commit()
-            val automation = com.rbn.qtsettings.feature.automation.data.AutomationSettingsStore(auditStorage)
-            automation.setNetworkTypeDetectionEnabled(true)
-            automation.setNetworkDnsTarget(false, com.rbn.qtsettings.utils.Constants.DNS_MODE_DOH, id)
-            // Repeated same-profile requests can arrive before route validation.
-            // Their request ID must not be retired or replaced.
-            assertTrue(gateway.apply(named))
-            val request = requireNotNull(SparkleBridge.activeRequestId(app))
-            repeat(3) {
-                assertTrue(gateway.apply(named))
-                assertTrue(com.rbn.qtsettings.platform.automation.NetworkDnsAutomation.apply(app, automation,
-                    com.rbn.qtsettings.data.DetectedNetworkState(com.rbn.qtsettings.utils.Constants.NETWORK_TYPE_MOBILE)))
-                assertEquals(request, SparkleBridge.activeRequestId(app))
-            }
-            auditStorage.edit().clear().commit()
-            assertEquals(SystemQuickActionResult.SUCCESS, kotlinx.coroutines.runBlocking {
-                SystemQuickActions.setActiveProvider(app, named)
-            })
-            assertEquals(named, AndroidDnsSystemGateway(app).read())
-            assertTrue(DohVpnService.checkSystemRoute())
-            val originalNetwork = requireNotNull(cm.activeNetwork)
-            // Exercise actual duplicate service deliveries, not only the gateway's
-            // deduplication. Re-establishing the TUN changes its Android Network ID.
-            repeat(3) {
-                app.startForegroundService(android.content.Intent(app, DohVpnService::class.java)
-                    .setAction(DohVpnService.ACTION_START))
-            }
-            SystemClock.sleep(3500)
-            assertEquals("Duplicate START replaced VPN interface", originalNetwork, cm.activeNetwork)
-            assertEquals("Duplicate START replaced request", request, SparkleBridge.activeRequestId(app))
-            assertTrue(DohVpnService.checkSystemRoute())
-            assertAuditLocalBlock("first.$domain")
-            // Starting a filtered native hostname from the existing Off state
-            // must not briefly enable global strict DNS on the new VPN.
-            val nativeModes = java.util.Collections.synchronizedList(mutableListOf<String?>())
-            val modeObserver = object : android.database.ContentObserver(android.os.Handler(android.os.Looper.getMainLooper())) {
-                override fun onChange(selfChange: Boolean) {
-                    nativeModes.add(Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
-                }
-            }
-            resolver.registerContentObserver(Settings.Global.getUriFor(PRIVATE_DNS_MODE), false, modeObserver)
-            try {
-                assertEquals("Standalone DoH to filtered DoT", SystemQuickActionResult.SUCCESS,
-                    kotlinx.coroutines.runBlocking { SystemQuickActions.setActiveProvider(app, native, predefined = true) })
-                assertEquals("off", Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
-                assertEquals(native.value, Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER))
-                assertFalse("Filtered DoT startup briefly enabled strict native DNS", nativeModes.contains("hostname"))
-            } finally {
-                resolver.unregisterContentObserver(modeObserver)
-            }
-            assertNull(prefs.selectedDohId())
-            assertTrue(requireNotNull(DohVpnService.active.value).isDot)
-            assertTrue(DohVpnService.checkSystemRoute())
-            assertAuditLocalBlock("second.$domain")
-            assertEquals(SystemQuickActionResult.SUCCESS, kotlinx.coroutines.runBlocking {
-                SystemQuickActions.setActiveProvider(app, named)
-            })
-            assertEquals(named, AndroidDnsSystemGateway(app).read())
-            assertTrue(DohVpnService.checkSystemRoute())
-            assertAuditLocalBlock("third.$domain")
-            val sustainedFailure = if (InstrumentationRegistry.getArguments().getString("extendedAudit") == "true") {
-                val independentFailure = auditIndependentUid()
-                val rawFailure = sustainedDohAudit(cm, domain)
-                rawFailure ?: independentFailure
-            } else null
-            assertEquals(SystemQuickActionResult.SUCCESS, SystemQuickActions.setDnsMode(app, "off"))
-            assertEquals("Off must be committed before returning success", "off",
-                Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
-            assertNull(prefs.selectedDohId())
-            awaitState("Unified profile did not stop") {
-                !DohVpnService.startingOrActive && SparkleBridge.requestId(app) == null
-            }
-            assertEquals("off", Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
-            assertEquals(DnsTarget.Off, AndroidDnsSystemGateway(app).read())
-            sustainedFailure?.let { throw it }
-        } finally {
-            SparkleBridge.stop(app)
-            awaitState("Unified VPN cleanup") { !DohVpnService.startingOrActive }
-            SparkleBridge.setEnabled(app, oldEnabled)
-            if (oldChoice == null) prefs.clearTransportChoice("dns.quad9.net") else prefs.setTransport("dns.quad9.net", oldChoice)
-            profile?.let { prefs.deleteDohProfile(it) }
-            prefs.chooseDohProfile(oldSelection)
-            Blocklist.removeCustom(app, domain)
-            QueryLog.enableRecording(false)
-            Settings.Global.putString(resolver, PRIVATE_DNS_SPECIFIER, oldHost)
-            Settings.Global.putString(resolver, PRIVATE_DNS_MODE, oldMode)
-            shell("appops set ${app.packageName} ACTIVATE_VPN default")
-        }
-    }
-
-    /**
-     * Opt-in audit: exercise the exact privileged path used by launcher shortcuts.
-     * Each transport is checked against its real resolver URL, local filter and route.
-     */
     @Test fun auditAllProviderTransportSwitches() {
         assumeTrue(Build.HARDWARE in setOf("ranchu", "goldfish"))
         assumeTrue(InstrumentationRegistry.getArguments().getString("extendedAudit") == "true")
@@ -307,8 +181,7 @@ class SparkleDnsInstrumentedTest {
             // protocol for the same provider without restarting the app.
             repeat(2) { round ->
                 for ((index, host) in hosts.withIndex()) {
-                    val protocols = if (round == 0) listOf(DnsTransport.DOH, DnsTransport.DOT)
-                        else listOf(DnsTransport.DOT, DnsTransport.DOH)
+                    val protocols = listOf(DnsTransport.DOT)
                     for (transport in protocols) {
                         val expected = requireNotNull(if (transport == DnsTransport.DOT)
                             cc.skysparkle.sparkledns.ResolverCatalog.dot(host) else prefs.httpsProvider(host))
@@ -347,7 +220,7 @@ class SparkleDnsInstrumentedTest {
             // running app, without weakening any of the original 16 checks.
             val cloudflare = hosts[1]
             repeat(3) { iteration ->
-                for (transport in listOf(DnsTransport.DOH, DnsTransport.DOT)) {
+                for (transport in listOf(DnsTransport.DOT)) {
                     val expected = requireNotNull(if (transport == DnsTransport.DOT)
                         cc.skysparkle.sparkledns.ResolverCatalog.dot(cloudflare) else prefs.httpsProvider(cloudflare))
                     assertEquals("Cloudflare repeat ${iteration + 1} $transport",
@@ -461,16 +334,16 @@ class SparkleDnsInstrumentedTest {
             assertNull(VpnService.prepare(app))
             assertTrue(Settings.Global.putString(resolver, PRIVATE_DNS_MODE, "off"))
             assertTrue(Settings.Global.putString(resolver, PRIVATE_DNS_SPECIFIER, null))
-            assertTrue(prefs.saveDohProfile(null, "Audit NextDNS", "https://dns.nextdns.io/abc123"))
-            val id = requireNotNull(prefs.selectedDohId())
-            profile = id
+            val mobileHost = "abc123.dns.nextdns.io"
+            SparkleBridge.setEnabled(app, true)
+            assertTrue(SparkleBridge.setKeepStrict(app, false))
             Blocklist.ensureLoaded(app)
             assertTrue(Blocklist.addCustom(app, domain))
             Blocklist.setEnabled(app, true)
             QueryLog.enableRecording(true)
             automation.setNetworkTypeDetectionEnabled(true)
             automation.setNetworkDnsTarget(true, "off", null)
-            automation.setNetworkDnsTarget(false, com.rbn.qtsettings.utils.Constants.DNS_MODE_DOH, id)
+            automation.setNetworkDnsTarget(false, "hostname", mobileHost)
             shell("svc wifi enable")
             awaitState("Wi-Fi must validate before disabling cellular") {
                 physical(NetworkCapabilities.TRANSPORT_WIFI)
@@ -489,13 +362,13 @@ class SparkleDnsInstrumentedTest {
                 shell("svc wifi disable")
                 awaitPhysical(NetworkCapabilities.TRANSPORT_CELLULAR, NetworkCapabilities.TRANSPORT_WIFI)
                 apply(mobile)
-                awaitState("Mobile DoH did not activate") {
-                    DohVpnService.active.value?.url == "https://dns.nextdns.io/abc123"
+                awaitState("Mobile DoT did not activate") {
+                    DohVpnService.active.value?.url == "tls://$mobileHost:853"
                 }
                 assertTrue(DohVpnService.checkSystemRoute())
                 assertAuditLocalBlock("mobile-$round.$domain")
                 val liveVpn = requireNotNull(cm.activeNetwork)
-                assertNull(Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER))
+                assertEquals(mobileHost, Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER))
                 // Move to Wi-Fi while the tunnel is still running, then apply
                 // the Wi-Fi Off rule. Confirm there is no stale VPN route.
                 shell("svc wifi enable")
@@ -506,21 +379,20 @@ class SparkleDnsInstrumentedTest {
                 awaitPhysical(NetworkCapabilities.TRANSPORT_WIFI, NetworkCapabilities.TRANSPORT_CELLULAR)
                 // Check the still-running tunnel across the actual bearer switch,
                 // before changing the Wi-Fi rule to Off.
-                awaitState("DoH route not recovered on Wi-Fi") {
+                awaitState("DoT route not recovered on Wi-Fi") {
                     cm.activeNetwork == liveVpn && DohVpnService.active.value != null &&
                         DohVpnService.checkSystemRoute()
                 }
                 assertAuditLocalBlock("wifi-live-$round.$domain")
                 auditIndependentUid(listOf(false), DohVpnService.active.value?.name)?.let { throw it }
-                android.util.Log.i("QtAudit", "handoverRound=${round + 1} liveDoh=ok")
+                android.util.Log.i("QtAudit", "handoverRound=${round + 1} liveDot=ok")
                 apply(wifi)
                 assertNull("Off automation must clear the old selection synchronously", prefs.selectedDohId())
                 assertEquals("Off automation must commit mode synchronously", "off",
                     Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
                 awaitState("Wi-Fi Off rule did not release VPN") { !DohVpnService.startingOrActive }
                 assertEquals("off", Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
-                assertNull(Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER))
-                android.util.Log.i("QtAudit", "handoverRound=${round + 1} mobileDohWifiOff=ok")
+                android.util.Log.i("QtAudit", "handoverRound=${round + 1} mobileDotWifiOff=ok")
             }
             // DoT's persistent TLS lanes must reconnect after actual bearer loss
             // without replacing the verified TUN or falling back to plain DNS.
@@ -586,7 +458,7 @@ class SparkleDnsInstrumentedTest {
     // instrumentation UID. Shell-only permission and synthetic names keep this diagnostic
     // isolated from release code and arbitrary external lookups.
     private fun auditIndependentUid(explicitModes: List<Boolean> = listOf(false, true),
-        expectedProvider: String? = null, expectedProtocol: String = "DoH"): AssertionError? {
+        expectedProvider: String? = null, expectedProtocol: String = "DoT"): AssertionError? {
         assertTrue("Independent DNS audit requires query recording", QueryLog.recording)
         val testPackage = instrumentation.context.packageName
         var failure: AssertionError? = null
@@ -789,8 +661,7 @@ class SparkleDnsInstrumentedTest {
         val target = DnsTarget.Hostname("abc123.dns.nextdns.io")
         val prefs = Prefs(app)
         val previousTransport = prefs.transportChoice(target.value)
-        val transport = if (InstrumentationRegistry.getArguments().getString("transport") == "dot")
-            DnsTransport.DOT else DnsTransport.DOH
+        val transport = DnsTransport.DOT
         val domain = "local-block.example.org"
         val dns = InetAddress.getByName("10.111.222.2")
         shell("pm grant ${app.packageName} android.permission.WRITE_SECURE_SETTINGS")

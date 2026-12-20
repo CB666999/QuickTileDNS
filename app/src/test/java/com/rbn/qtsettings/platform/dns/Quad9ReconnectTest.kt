@@ -53,7 +53,7 @@ class Quad9ReconnectTest {
         assertEquals(target, gateway.read())
         assertEquals("hostname", mode())
         val resolver = Prefs(app).resolve()
-        assertEquals("https://dns.quad9.net/dns-query", resolver.url)
+        assertEquals("tls://dns.quad9.net:853", resolver.url)
         assertEquals(listOf("9.9.9.9", "149.112.112.112"), resolver.bootstrap)
         assertFalse(SparkleBridge.connected(app, resolver.url, requireLease = true))
         assertEquals("hostname", mode())

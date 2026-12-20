@@ -114,7 +114,7 @@ class ShortcutSettingsInstrumentedTest {
     }
 
     @Test
-    fun shortcutSettings_namedDohProfilePublishesOneActualLauncherAction() {
+    fun shortcutSettings_namedDotHostnamePublishesOneActualLauncherAction() {
         val prefsManager = AppStores.getInstance(context)
         val shortcutManager = context.getSystemService(ShortcutManager::class.java)
         val prefs = cc.skysparkle.sparkledns.Prefs(context)
@@ -123,12 +123,11 @@ class ShortcutSettingsInstrumentedTest {
         try {
             InstrumentationRegistry.getInstrumentation().runOnMainSync {
                 prefsManager.dns.addCustomDnsHostname("NextDNS", "abc123.dns.nextdns.io")
-                assertTrue(prefs.saveDohProfile(null, "NextDNS", "https://dns.nextdns.io/abc123"))
+                assertFalse(prefs.saveDohProfile(null, "NextDNS", "https://dns.nextdns.io/abc123"))
                 prefsManager.dns.refreshDohProfiles()
             }
-            val profile = prefs.dohProfiles().single { it.id !in before }
-            val entry = prefsManager.dns.dnsHostnames.value.single { it.name == "NextDNS" }
-            assertEquals(profile.id, entry.dohProfileId)
+                        val entry = prefsManager.dns.dnsHostnames.value.single { it.name == "NextDNS" }
+            assertEquals(null, entry.dohProfileId)
             val id = ShortcutCatalog.getShortcutIdForDnsEntry(entry)
             composeTestRule.navigateToShortcutSettings(context)
             scrollToShortcut(entry.name)

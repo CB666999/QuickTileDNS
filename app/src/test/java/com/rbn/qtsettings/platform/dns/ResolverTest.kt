@@ -34,86 +34,62 @@ class ResolverTest {
     @Test fun noSilentFallbackWhenSwitching() {
         val prefs = Prefs(app)
         prefs.quickTileNextDnsProfile = "abc123"
-        assertEquals("NextDNS", prefs.resolve().name)
+        assertEquals("tls://abc123.dns.nextdns.io:853", prefs.resolve().url)
         prefs.select(host)
         assertEquals("tls://dot.example:853", prefs.resolve().url)
-        assertTrue(prefs.resolve().isDot)
-        assertTrue(prefs.configure(host, endpoint, "192.0.2.1, 192.0.2.2"))
-        assertEquals(endpoint, Prefs(app).resolve().url)
+        assertFalse(prefs.configure(host, endpoint, "192.0.2.1"))
         prefs.select("dns.quad9.net")
-        assertEquals("Quad9", Prefs(app).resolve().name)
-        prefs.select(host)
-        assertEquals(endpoint, Prefs(app).resolve().url)
-        prefs.resetEndpoint(host)
-        assertTrue(Prefs(app).resolve().isDot)
+        assertEquals("tls://dns.quad9.net:853", Prefs(app).resolve().url)
         prefs.select("http://bad.example")
         assertEquals("", Prefs(app).resolve().url)
     }
 
-    @Test fun protocolChoicePersistsPerHostWithoutLosingEndpoint() {
+    @Test fun oldProtocolChoiceMigratesToDotAndCannotBeReenabled() {
         val prefs = Prefs(app)
         val next = "abc123.dns.nextdns.io"
-        assertFalse(requireNotNull(prefs.provider(next)).isDot)
-        assertTrue(prefs.setTransport(next.uppercase() + ".", DnsTransport.DOT))
-        assertEquals("tls://$next:853", Prefs(app).provider(next)?.url)
-        prefs.quickTileNextDnsProfile = "abc123"
-        assertTrue(prefs.resolve().isDot)
-        assertFalse(requireNotNull(prefs.provider("dns.quad9.net")).isDot)
-        assertTrue(prefs.setTransport(next, DnsTransport.DOH))
-        assertEquals("https://dns.nextdns.io/abc123", prefs.resolve().url)
-        assertFalse(prefs.setTransport(host, DnsTransport.DOH))
-        assertTrue(requireNotNull(prefs.provider(host)).isDot)
-        assertTrue(prefs.configure(host, endpoint, "192.0.2.1,192.0.2.2"))
-        assertTrue(prefs.setTransport(host, DnsTransport.DOT))
-        assertTrue(requireNotNull(prefs.provider(host)).isDot)
-        assertEquals(endpoint, prefs.httpsProvider(host)?.url)
-        assertTrue(prefs.setTransport(host, DnsTransport.DOH))
-        assertEquals(endpoint, Prefs(app).provider(host)?.url)
-        assertEquals(listOf("192.0.2.1", "192.0.2.2"), prefs.provider(host)?.bootstrap)
-        prefs.resetEndpoint(host)
-        assertTrue(requireNotNull(prefs.provider(host)).isDot)
+        app.getSharedPreferences("doh", Context.MODE_PRIVATE).edit()
+            .putString("transport:$next", "DOH").commit()
+        assertEquals(DnsTransport.DOT, prefs.transportChoice(next))
+        assertEquals("tls://$next:853", prefs.provider(next)?.url)
+        assertFalse(prefs.setTransport(next, DnsTransport.DOH))
+        assertFalse(prefs.chooseHostnameTransport(next, DnsTransport.DOH))
+        assertTrue(prefs.setTransport(next, DnsTransport.DOT))
+        assertNull(prefs.httpsProvider(next))
         assertFalse(prefs.setTransport("https://invalid.example", DnsTransport.DOT))
     }
 
-    @Test fun independentProfilesHaveSeparateIdentityAndNeverChangeNativeChoice() {
+    @Test fun independentHttpsActionsCanNeverChangeNativeChoice() {
         val prefs = Prefs(app)
         prefs.select(host)
-        assertTrue(prefs.setTransport(host, DnsTransport.DOT))
-        assertTrue(prefs.saveDohProfile(null, "Profile A", "https://resolver.example/a"))
-        val first = requireNotNull(prefs.selectedDohId())
-        assertTrue(prefs.saveDohProfile(null, "Profile B", "https://resolver.example/b"))
-        val second = requireNotNull(prefs.selectedDohId())
-        assertNotEquals(first, second)
-        assertEquals("https://resolver.example/b", Prefs(app).resolve().url)
-        assertTrue(prefs.provider(host)!!.isDot)
-        assertTrue(prefs.chooseDohProfile(first))
-        assertEquals("https://resolver.example/a", Prefs(app).filterProvider(null)?.url)
-        assertFalse(prefs.saveDohProfile(first, "bad", "http://resolver.example/a"))
-        assertEquals("https://resolver.example/a", prefs.resolve().url)
-        assertTrue(prefs.chooseDohProfile(null))
-        assertTrue(prefs.resolve().isDot)
-        assertEquals(2, prefs.dohProfiles().size)
-        assertTrue(prefs.chooseDohProfile(second))
-        assertTrue(prefs.deleteDohProfile(second))
+        assertFalse(prefs.saveDohProfile(null, "Profile A", "https://resolver.example/a"))
+        assertFalse(prefs.chooseDohProfile("legacy"))
         assertNull(prefs.selectedDohId())
-        assertEquals(first, prefs.dohProfiles().single().id)
+        assertNull(prefs.selectedDohProvider())
+        assertTrue(prefs.dohProfiles().isEmpty())
+        assertEquals("tls://dot.example:853", prefs.resolve().url)
     }
 
-    @Test fun existingDohProfileAutomaticallyMigratesWithoutLosingSelection() {
+    @Test fun existingDohProfileIsArchivedWithoutActivatingOrDeletingIt() {
         val prefs = Prefs(app)
         val old = CustomServer("legacy", "https://resolver.example/dns-query", "192.0.2.1", label = "Legacy")
-        app.getSharedPreferences("doh", Context.MODE_PRIVATE).edit()
-            .putString("doh_profiles", CustomServers.encode(listOf(old)))
-            .putString("selected_doh_profile", old.id).commit()
-        val migrated = prefs.dohProfiles().single()
-        assertEquals(old.id, migrated.id)
-        assertEquals(old.url, migrated.url)
-        assertEquals(old.name, migrated.name)
-        assertEquals("", migrated.bootstrap)
-        assertEquals(old.id, prefs.selectedDohId())
-        assertEquals(emptyList<String>(), prefs.selectedDohProvider()?.bootstrap)
-        assertTrue(prefs.saveDohProfile(old.id, "Renamed", old.url))
-        assertEquals(old.id, prefs.selectedDohId())
+        val store = app.getSharedPreferences("doh", Context.MODE_PRIVATE)
+        val raw = CustomServers.encode(listOf(old))
+        store.edit().putString("doh_profiles", raw).putString("selected_doh_profile", old.id).commit()
+        prefs.select(host)
+        assertTrue(prefs.dohProfiles().isEmpty())
+        assertNull(prefs.selectedDohId())
+        assertNull(prefs.selectedDohProvider())
+        assertFalse(prefs.chooseDohProfile(old.id))
+        assertTrue(prefs.resolve().isDot)
+        assertEquals(raw, store.getString("doh_profiles", ""))
+    }
+
+    @Test fun oldHttpsClientIsRejectedBeforeOpeningAnySocket() {
+        val candidate = requireNotNull(ResolverCatalog.standard("dns.quad9.net"))
+        val client = DohClient(app, candidate) { fail("DoH must not create a socket"); false }
+        try {
+            assertThrows(java.io.IOException::class.java) { client.query(DnsMessage.buildQuery("example.org")) }
+        } finally { client.shutdown() }
     }
 
     @Test fun invalidResolversStayDisabled() {
@@ -136,7 +112,7 @@ class ResolverTest {
         SparkleBridge.setEnabled(app, true)
         app.getSharedPreferences("sparkle_bridge", Context.MODE_PRIVATE).edit().putString("requested", target.value).apply()
         assertFalse(SparkleBridge.connected(app, "https://dns.nextdns.io/abc123"))
-        assertTrue(SparkleBridge.connected(app, "https://dns.quad9.net/dns-query"))
+        assertTrue(SparkleBridge.connected(app, "tls://dns.quad9.net:853"))
         assertTrue(Blocklist.isBlocked("sub.blocked.example"))
         assertTrue(SparkleBridge.restore(app))
         assertEquals("hostname", Settings.Global.getString(app.contentResolver, PRIVATE_DNS_MODE))

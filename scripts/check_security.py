@@ -52,7 +52,10 @@ check(len(paths) == 1 and paths[0].tag == 'cache-path' and paths[0].get('path') 
       'Installer can read outside verified-update')
 
 for path, terms in {
-    dns/'DohClient.kt': ['private val bootstrap = BootstrapDns(', '.dns(bootstrap)', 'expectedHost = url.host', 'encryptedLookup = { host -> bootstrapResolver(context, host, protectSocket) }', '.socketFactory(ProtectedSocketFactory(', '.followRedirects(false)', '.followSslRedirects(false)', '.proxy(Proxy.NO_PROXY)'],
+    dns/'DohClient.kt': ['if (!provider.isDot) throw IOException', 'DotTransport(provider.name, protectSocket', 'bootstrap.value.resolve(provider.name, budget)', 'if (!protect(socket)) throw IOException'],
+    dns/'DotTransport.kt': ['DotTransport("dns.quad9.net", protect, { ips }, diagnosticStage = "bootstrap-transport")', 'ProtectedSocketFactory(protect).createSocket()', 'endpointIdentificationAlgorithm = "HTTPS"', 'serverNames = listOf(SNIHostName(host))', 'fresh.startHandshake()', 'lock.tryLock(remaining(), TimeUnit.MILLISECONDS)'],
+    dns/'Prefs.kt': ['fun provider(host: String): DohProvider? = ResolverCatalog.dot(host)', 'fun selectedDohProvider(): DohProvider? = null', 'transport == DnsTransport.DOT'],
+    dns/'DohVpnService.kt': ['if (!candidate.isDot) return LiveResolverSwitch.UNSUPPORTED', 'if (!provider.isDot) {'],
     dns/'Ddns.kt': ['ListDns(context)', '.followRedirects(false)', '.followSslRedirects(false)', '.proxy(Proxy.NO_PROXY)', 'url.isHttps', 'https://www.duckdns.org/update'],
     dns/'ReleaseSource.kt': ['.dns(ListDns(', '.followRedirects(false)', 'https://api.github.com/repos/$repository/contents/'],
     dns/'Blocklist.kt': ['.dns(ListDns(', '.followSslRedirects(false)', '!address.isHttps'],
@@ -64,6 +67,7 @@ for path, terms in {
     for term in terms:
         check(term in source, 'Review required control in ' + str(path) + ' (' + term + ')')
     check('Dns.SYSTEM' not in source and 'InetAddress.getByName(' not in source, 'System fallback in ' + str(path))
+check('class OkHttpTransport' not in (dns/'DohClient.kt').read_text(), 'HTTP DNS transport reintroduced')
 if errors:
     raise SystemExit('\n'.join(errors))
 print('Checked manifest, backup boundaries, update trust, TLS, DNS and credential rules')

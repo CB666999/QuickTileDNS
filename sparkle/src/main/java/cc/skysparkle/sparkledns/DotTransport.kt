@@ -40,16 +40,19 @@ internal class DotConnectionSlots<T : Any>(slots: List<T>) {
  * No sharing of requests on a single stream, protocol downgrade or plain DNS.
  * A single wall-clock budget covers the slot, bootstrap, handshake and reply.
  */
+internal const val DOT_CONNECTION_LANES = 8
+
 internal class DotTransport(
     private val host: String,
     private val protect: (Socket) -> Boolean,
     private val addresses: (Long) -> List<InetAddress>,
-    private val port: Int = 853
+    private val port: Int = 853,
+    private val diagnosticStage: String = "transport",
 ) : Transport {
     override val lastProtocol = "DoT"
     @Volatile private var closed = false
     private val next = AtomicInteger()
-    private val lanes = List(4) { Lane() }
+    private val lanes = List(DOT_CONNECTION_LANES) { Lane() }
     private val slots = DotConnectionSlots(lanes)
 
     private inner class Lane {
@@ -106,14 +109,16 @@ internal class DotTransport(
     override fun query(message: ByteArray, timeoutMs: Long): ByteArray {
         if (closed || message.size !in 12..65535) throw IOException("Invalid DoT request")
         if (timeoutMs <= 0) throw SocketTimeoutException("DoT budget exhausted")
-        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        val started = System.nanoTime()
+        val deadline = started + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        var phase = "SLOT_WAIT"
         fun remaining(): Long {
             val left = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
             if (left <= 0) throw SocketTimeoutException("DoT budget exhausted")
             return left
         }
         fun socketTimeout() = remaining().coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-        return slots.withSlot(remaining()) { lane ->
+        return try { slots.withSlot(remaining()) { lane ->
             val token = Any()
             lane.begin(token)
             var success = false
@@ -127,13 +132,16 @@ internal class DotTransport(
             }
             try {
                 val tls = lane.connection(token) ?: run {
+                    phase = "BOOTSTRAP"
                     val ips = addresses(remaining())
                     lane.ensure(token)
                     if (ips.isEmpty()) throw IOException("No DoT bootstrap")
+                    phase = "TCP_CONNECT"
                     val raw = ProtectedSocketFactory(protect).createSocket()
                     lane.attach(token, raw)
                     raw.soTimeout = socketTimeout()
                     raw.connect(InetSocketAddress(ips[Math.floorMod(next.getAndIncrement(), ips.size)], port), socketTimeout())
+                    phase = "TLS_HANDSHAKE"
                     val fresh = (SSLSocketFactory.getDefault() as SSLSocketFactory)
                         .createSocket(raw, host, port, true) as SSLSocket
                     lane.attach(token, fresh)
@@ -147,11 +155,13 @@ internal class DotTransport(
                 }
                 lane.ensure(token)
                 tls.soTimeout = socketTimeout()
+                phase = "REQUEST"
                 val out = DataOutputStream(tls.outputStream)
                 out.writeShort(message.size)
                 out.write(message)
                 out.flush()
                 tls.soTimeout = socketTimeout()
+                phase = "RESPONSE"
                 val input = DataInputStream(tls.inputStream)
                 val length = input.readUnsignedShort()
                 if (length < 12) throw IOException("Short DoT response")
@@ -167,6 +177,16 @@ internal class DotTransport(
                 expiry.cancel(false)
                 lane.finish(token, success)
             }
+        } } catch (failure: IOException) {
+            val kind = when (failure) {
+                is javax.net.ssl.SSLException -> "TLS"
+                is java.net.UnknownHostException -> "BOOTSTRAP"
+                is InterruptedIOException -> "TIMEOUT"
+                else -> "IO"
+            }
+            DnsDiagnosis.detail("DoT", diagnosticStage, "$phase:$kind",
+                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started))
+            throw failure
         }
     }
 
@@ -186,15 +206,58 @@ internal class DotTransport(
     }
 }
 
-// Only the resolver's hostname reaches the bootstrap service. A failed
-// bootstrap cannot send the original DNS request to another resolver.
-internal fun bootstrapResolver(context: Context, host: String, protect: (Socket) -> Boolean,
-    budgetMs: Long = DOH_REQUEST_BUDGET_MS): List<InetAddress> {
-    val bootstrap = DohClient(context, requireNotNull(ResolverCatalog.standard("dns.quad9.net")), protect)
-    return try {
-        val request = DnsMessage.buildQuery(host)
-        listAddresses(request, bootstrap.query(request, budgetMs))
-    } finally {
-        bootstrap.shutdown()
+// Bootstrap only the selected resolver hostname through authenticated Quad9 DoT.
+// Literal IPv4 for Quad9 avoids recursion. A TTL-correct cache and one bounded
+// in-flight lookup per client prevent concurrent TLS lanes from doing the same
+// encrypted handshake repeatedly. Never forward a client question here.
+internal class DotBootstrap(
+    protect: (Socket) -> Boolean,
+    private val clock: () -> Long = android.os.SystemClock::elapsedRealtime,
+    private val lookupOverride: ((ByteArray, Long) -> ByteArray)? = null,
+) {
+    private val lock = java.util.concurrent.locks.ReentrantLock()
+    @Volatile private var cache = DnsCache(maxEntries = 16, maxBytes = 65536, clock = clock)
+    private val ips = listOf(
+        InetAddress.getByAddress(byteArrayOf(9, 9, 9, 9)),
+        InetAddress.getByAddress(byteArrayOf(149.toByte(), 112, 112, 112)),
+    )
+    private val resolver = DotTransport("dns.quad9.net", protect, { ips }, diagnosticStage = "bootstrap-transport")
+    @Volatile private var closed = false
+
+    fun resolve(host: String, budget: Long): List<InetAddress> {
+        if (closed || budget <= 0 || !ResolverCatalog.valid(host)) throw IOException("Invalid DoT bootstrap")
+        if (ResolverCatalog.key(host) == "dns.quad9.net") return ips
+        val started = clock()
+        val query = DnsMessage.buildQuery(host)
+        fun remaining() = (budget - (clock() - started)).coerceAtLeast(0)
+        cache.get(query)?.let { return listAddresses(query, it) }
+        val acquired = try {
+            lock.tryLock(remaining(), TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw InterruptedIOException("DoT bootstrap interrupted")
+        }
+        if (!acquired) throw SocketTimeoutException("DoT bootstrap busy")
+        try {
+            if (closed || remaining() <= 0) throw SocketTimeoutException("DoT bootstrap deadline")
+            val currentCache = cache
+            currentCache.get(query)?.let { return listAddresses(query, it) }
+            val answer = lookupOverride?.invoke(query, remaining()) ?: resolver.query(query, remaining())
+            val addresses = listAddresses(query, answer)
+            if (closed || remaining() <= 0) throw SocketTimeoutException("DoT bootstrap deadline")
+            if (currentCache === cache) currentCache.put(query, answer)
+            return addresses
+        } finally { lock.unlock() }
+    }
+
+    fun networkLost() {
+        cache = DnsCache(maxEntries = 16, maxBytes = 65536, clock = clock)
+        resolver.networkLost()
+    }
+
+    fun shutdown() {
+        closed = true
+        networkLost()
+        resolver.shutdown()
     }
 }

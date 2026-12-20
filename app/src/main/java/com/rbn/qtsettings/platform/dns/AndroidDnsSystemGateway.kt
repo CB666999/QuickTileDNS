@@ -52,21 +52,9 @@ class AndroidDnsSystemGateway(context: Context) : DnsSystemGateway {
     private fun applySelection(target: DnsTarget, stillCurrent: () -> Boolean = { true }): Boolean = synchronized(SparkleBridge) {
         val prefs = cc.skysparkle.sparkledns.Prefs(context)
         val profileId = (target as? DnsTarget.Hostname)?.dohProfileId
-        if (profileId != null) {
-            val profile = prefs.dohProfiles().firstOrNull { it.id == profileId } ?: return false
-            if (android.net.VpnService.prepare(context) != null ||
-                com.rbn.qtsettings.platform.automation.VpnDetectionUtils.isVpnActive(context)) return false
-            // A visible old resolver is not an active selection if its stop is pending.
-            if (SparkleBridge.independentRequestMatches(context, profileId, profile.url)) {
-                ++switchGeneration
-                return true
-            }
-        }
-        val hostTarget = (target as? DnsTarget.Hostname)?.takeIf { it.dohProfileId == null }
-        val customDoh = hostTarget != null && prefs.transportChoice(hostTarget.value) == cc.skysparkle.sparkledns.DnsTransport.DOH &&
-            com.rbn.qtsettings.data.DnsHostnamePolicy.defaultHostnames().none { it.hostname == hostTarget.value }
-        if (customDoh && (android.net.VpnService.prepare(context) != null ||
-            com.rbn.qtsettings.platform.automation.VpnDetectionUtils.isVpnActive(context))) return false
+        if (profileId != null) return false
+        val hostTarget = target as? DnsTarget.Hostname
+        if (hostTarget != null && prefs.provider(hostTarget.value) == null) return false
         val token = ++switchGeneration
         // Normal named selections from the app, tile and automation use the
         // same resolver-only transaction as explicit transport shortcuts.

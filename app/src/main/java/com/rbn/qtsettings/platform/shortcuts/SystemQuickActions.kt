@@ -71,11 +71,9 @@ object SystemQuickActions {
         if (!stillCurrent()) return fail("superseded")
         if (!actions.hasPermission()) return SystemQuickActionResult.PERMISSION_MISSING
         val prefs = Prefs(context)
-        val candidate = when (transport) {
-            DnsTransport.DOT -> ResolverCatalog.dot(hostname)
-            DnsTransport.DOH -> prefs.httpsProvider(hostname)
-        } ?: return SystemQuickActionResult.INVALID_DNS_HOSTNAME
-        val useVpn = transport == DnsTransport.DOH || SparkleBridge.enabled(context)
+        if (transport != DnsTransport.DOT) return fail("legacy-doh-disabled")
+        val candidate = ResolverCatalog.dot(hostname) ?: return fail("invalid-host")
+        val useVpn = SparkleBridge.enabled(context)
         if (useVpn && (VpnService.prepare(context) != null || VpnDetectionUtils.isVpnActive(context)))
             return fail("vpn-permission-or-foreign-vpn")
 
