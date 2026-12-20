@@ -698,6 +698,32 @@ class SparkleDnsInstrumentedTest {
             assertEquals("hostname", Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
             assertEquals(target.value, Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER))
             if (weekly) verifyRestoredDns(cm, target.value, "stop", "my.nextdns.io", stopStarted)
+            if (weekly && transport == DnsTransport.DOT) {
+                // Three additional actual DoT connect/disconnect cycles per emulator.
+                // Keep the original performance measurement and packet-capture requirements.
+                QueryLog.enableRecording(true)
+                repeat(3) { index ->
+                    SparkleBridge.setEnabled(app, true)
+                    assertEquals(SystemQuickActionResult.SUCCESS, SystemQuickActions.setActiveDns(app, target.value))
+                    awaitState("Repeated DoT VPN did not activate") {
+                        DohVpnService.active.value?.isDot == true &&
+                            cm.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+                    }
+                    assertTrue(DohVpnService.checkSystemRoute())
+                    assertEquals("off", Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
+                    assertAuditLocalBlock("qt-local-${java.util.UUID.randomUUID()}.$domain")
+                    SparkleBridge.setEnabled(app, false)
+                    val repeatStarted = SystemClock.elapsedRealtime()
+                    assertTrue(SparkleBridge.stop(app))
+                    awaitState("Repeated DoT VPN did not release") {
+                        !DohVpnService.startingOrActive &&
+                            cm.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == false
+                    }
+                    assertEquals("hostname", Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
+                    assertEquals(target.value, Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER))
+                    verifyRestoredDns(cm, target.value, "stop-repeat-${index + 1}", "my.nextdns.io", repeatStarted)
+                }
+            }
             // Simulate the client disappearing without its stop callback. The other
             // process must restore strict mode on unbind, without the periodic job.
             val token = java.util.UUID.randomUUID().toString()
@@ -807,13 +833,49 @@ class SparkleDnsInstrumentedTest {
                 " dnsServers=${links?.dnsServers?.size ?: 0}")
         }
         routeDiagnostic("routeReady")
-        // A restored strict DNS setting is not sufficient: Android must also
-        // validate the physical network before its resolver can answer.
-        // Keep the 30-second deadline and never fall back to unencrypted DNS.
-        while (SystemClock.elapsedRealtime() < deadline &&
-            cm.getNetworkCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) != true) {
-            assertEquals("Physical network changed after $phase", network, cm.activeNetwork)
-            SystemClock.sleep(200)
+        // Private DNS readiness and general Internet validation are distinct.
+        // If the latter is delayed, record a real explicitly bound DNS answer
+        // before validation (without relaxing the original validation gate).
+        // The capture still rejects cleartext queries for this name.
+        val earlyCancel = android.os.CancellationSignal()
+        val earlyResult = CompletableFuture<Pair<String, Long>>()
+        val unvalidated = cm.getNetworkCapabilities(network)
+            ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) != true
+        if (unvalidated) {
+            val currentLinks = requireNotNull(cm.getLinkProperties(network))
+            assertTrue(currentLinks.isPrivateDnsActive)
+            assertEquals(host, currentLinks.privateDnsServerName)
+            assertEquals("hostname", Settings.Global.getString(app.contentResolver, PRIVATE_DNS_MODE))
+            assertEquals(host, Settings.Global.getString(app.contentResolver, PRIVATE_DNS_SPECIFIER))
+            runCatching { DnsResolver.getInstance().query(
+                network, name, DnsResolver.TYPE_A,
+                DnsResolver.FLAG_NO_CACHE_LOOKUP or DnsResolver.FLAG_NO_CACHE_STORE,
+                Executor { it.run() }, earlyCancel, object : DnsResolver.Callback<List<InetAddress>> {
+                    override fun onAnswer(answer: List<InetAddress>, rcode: Int) {
+                        val ok = rcode == 0 && answer.any {
+                            it is Inet4Address && !it.isAnyLocalAddress && !it.isLoopbackAddress
+                        }
+                        earlyResult.complete((if (ok) "ok" else "no-answer") to (SystemClock.elapsedRealtime() - start))
+                    }
+                    override fun onError(error: DnsResolver.DnsException) {
+                        earlyResult.complete("error" to (SystemClock.elapsedRealtime() - start))
+                    }
+                }
+            ) }.onFailure { earlyResult.complete("error" to (SystemClock.elapsedRealtime() - start)) }
+        }
+        try {
+            // The original full validation and uncached A-answer gates remain.
+            while (SystemClock.elapsedRealtime() < deadline &&
+                cm.getNetworkCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) != true) {
+                assertEquals("Physical network changed after $phase", network, cm.activeNetwork)
+                SystemClock.sleep(200)
+            }
+        } finally {
+            if (unvalidated) {
+                val early = earlyResult.getNow(null)
+                android.util.Log.i("QtWeekly", "strictDns=$phase earlyDns=${early?.first ?: "pending"} elapsedMs=${early?.second ?: (SystemClock.elapsedRealtime() - start)}")
+            }
+            earlyCancel.cancel()
         }
         routeDiagnostic("validationReady")
         assertTrue("Physical network never validated strict DNS after $phase",

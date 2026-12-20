@@ -6,6 +6,10 @@ import cc.skysparkle.sparkledns.commitChecked
 import android.content.Intent
 import android.net.VpnService
 import android.net.ConnectivityManager
+import android.net.DnsResolver
+import android.net.Network
+import android.os.CancellationSignal
+import java.net.InetAddress
 import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.Looper
@@ -26,6 +30,8 @@ internal object SparkleBridge {
     private var pendingStopLease: Pair<String?, Boolean>? = null
     private val revalidationHandler by lazy { Handler(Looper.getMainLooper()) }
     private var nativeRevalidation: Runnable? = null
+    private var nativeRecoveryProbe: CancellationSignal? = null
+    private var nativeProbeTimeout: Runnable? = null
 
     fun resumeAfterBoot(context: Context) {
         val config = Prefs(context)
@@ -133,13 +139,98 @@ internal object SparkleBridge {
         return mode(context) == DNS_MODE_ON && !host(context).isNullOrBlank()
     }
 
-    // Closing a TUN returns before Android switches its default network. A
-    // synchronous, one-shot connectivity report can therefore miss the handover.
-    // Wait for the actual physical default, and at most three times request a
-    // fresh strict-DNS evaluation. Do not write Settings or issue DNS probes here.
+    // Closing the TUN can leave Android's physical network unvalidated even
+    // when its strict resolver is working. Limit the attempts; avoid DNS
+    // configuration changes or a false connectivity report.
     private fun cancelNativeRevalidation() {
         nativeRevalidation?.let { revalidationHandler.removeCallbacks(it) }
         nativeRevalidation = null
+        nativeProbeTimeout?.let { revalidationHandler.removeCallbacks(it) }
+        nativeProbeTimeout = null
+        nativeRecoveryProbe?.cancel()
+        nativeRecoveryProbe = null
+    }
+
+    private fun notifyNativeDns(app: Context) {
+        runCatching {
+            app.contentResolver.notifyChange(Settings.Global.getUriFor(PRIVATE_DNS_MODE), null, 0)
+        }.onFailure { android.util.Log.w("SparkleBridge", "strict DNS notification failed", it) }
+    }
+
+    /** Test connectivity using only the explicitly selected physical network
+     * and Android's existing strict Private DNS. A fresh public DNS response
+     * is evidence of connectivity; it is not permission to change providers.
+     * Never query while the user's strict selection or the physical route is
+     * missing. Never fall back to another DNS mode or unencrypted sockets. */
+    private fun verifyNativeConnectivity(app: Context, cm: ConnectivityManager,
+        network: Network, expectedHost: String, owner: Runnable, started: Long,
+    ) {
+        fun current(): Boolean {
+            val caps = cm.getNetworkCapabilities(network)
+            return nativeRevalidation === owner && !stopRequested && requestId(app) == null &&
+                !DohVpnService.startingOrActive && mode(app) == DNS_MODE_ON &&
+                host(app) == expectedHost && cm.activeNetwork == network &&
+                caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        }
+        fun strictActive(): Boolean {
+            val links = cm.getLinkProperties(network)
+            return links?.isPrivateDnsActive == true &&
+                links.privateDnsServerName.equals(expectedHost, ignoreCase = true)
+        }
+        if (!current()) return
+        if (!strictActive()) {
+            notifyNativeDns(app)
+            return
+        }
+        // No overlapping probes. The policy's second and third checks are
+        // farther apart than this probe's timeout.
+        if (nativeRecoveryProbe != null) return
+        val signal = CancellationSignal()
+        nativeRecoveryProbe = signal
+        fun finish(answered: Boolean) {
+            synchronized(SparkleBridge) {
+                if (nativeRecoveryProbe !== signal) return
+                nativeRecoveryProbe = null
+                nativeProbeTimeout?.let { revalidationHandler.removeCallbacks(it) }
+                nativeProbeTimeout = null
+                signal.cancel()
+                if (!current()) return
+                val elapsed = SystemClock.elapsedRealtime() - started
+                val usable = answered && strictActive()
+                val validated = cm.getNetworkCapabilities(network)
+                    ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+                // Only report working connectivity after a real strict-DNS response.
+                // If the resolver did not answer, refresh its evaluation instead.
+                if (usable && !validated) {
+                    runCatching { cm.reportNetworkConnectivity(network, true) }
+                        .onFailure { android.util.Log.w("SparkleBridge", "physical network revalidation request failed", it) }
+                } else if (!usable && !validated) {
+                    notifyNativeDns(app)
+                }
+                android.util.Log.i("QtHandover", "nativeProbe=${if (usable) "answer" else "unavailable"} validated=$validated elapsedMs=$elapsed")
+            }
+        }
+        val timeout = Runnable { finish(false) }
+        nativeProbeTimeout = timeout
+        if (!revalidationHandler.postDelayed(timeout, 1500L)) {
+            finish(false)
+            return
+        }
+        try {
+            DnsResolver.getInstance().query(
+                network, "qt-native-recovery-${java.util.UUID.randomUUID()}.example.org", DnsResolver.TYPE_A,
+                DnsResolver.FLAG_NO_CACHE_LOOKUP or DnsResolver.FLAG_NO_CACHE_STORE,
+                app.mainExecutor, signal,
+                object : DnsResolver.Callback<List<InetAddress>> {
+                    override fun onAnswer(answer: List<InetAddress>, rcode: Int) = finish(rcode == 0 || rcode == 3)
+                    override fun onError(error: DnsResolver.DnsException) = finish(false)
+                }
+            )
+        } catch (_: RuntimeException) {
+            finish(false)
+        }
     }
 
     private fun revalidateNativeNetwork(context: Context, expectedHost: String) {
@@ -166,23 +257,18 @@ internal object SparkleBridge {
                     val busy = stopRequested || requestId(app) != null || DohVpnService.startingOrActive
                     when (val decision = policy.next(now, sameSelection, busy, physical, ready)) {
                         NativeDnsRevalidation.Decision.REFRESH -> {
-                            // Android observes this URI to initiate strict Private DNS
-                            // evaluation, including resetting its retry backoff. Notify
-                            // without toggling mode, writing a hostname or bypassing DNS.
-                            // The second attempt instead asks NetworkMonitor to reevaluate.
-                            val notified = if (policy.attempts == 2) false else runCatching {
-                                app.contentResolver.notifyChange(Settings.Global.getUriFor(PRIVATE_DNS_MODE), null, 0)
-                            }.onFailure { android.util.Log.w("SparkleBridge", "strict DNS notification failed", it) }.isSuccess
-                            if (!notified && network != null) {
-                                runCatching { cm.reportNetworkConnectivity(network, true) }
-                                    .onFailure { android.util.Log.w("SparkleBridge", "physical network revalidation request failed", it) }
-                            }
+                            // Refresh without toggling mode or writing a hostname.
+                            notifyNativeDns(app)
                             android.util.Log.i("QtHandover", "nativeRevalidation=refresh attempts=${policy.attempts} elapsedMs=${now - started}")
+                        }
+                        NativeDnsRevalidation.Decision.VERIFY_CONNECTIVITY -> {
+                            android.util.Log.i("QtHandover", "nativeRevalidation=verify attempts=${policy.attempts} elapsedMs=${now - started}")
+                            if (network != null) verifyNativeConnectivity(app, cm, network, expectedHost, this, started)
                         }
                         NativeDnsRevalidation.Decision.WAIT -> Unit
                         else -> {
                             android.util.Log.i("QtHandover", "nativeRevalidation=${decision.name.lowercase()} attempts=${policy.attempts} elapsedMs=${now - started}")
-                            nativeRevalidation = null
+                            cancelNativeRevalidation()
                             return
                         }
                     }

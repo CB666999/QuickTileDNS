@@ -33,6 +33,17 @@ class DependencyTests(unittest.TestCase):
 
 
 class ProbeTests(unittest.TestCase):
+    def test_dot_explicit_stop_cycles_are_mandatory_and_report_outliers(self):
+        from check_probe import dot_stop_recovery
+        phases = ("stop", "stop-repeat-1", "stop-repeat-2", "stop-repeat-3")
+        lines = [f"strictDns={phase} uncachedA=ok elapsedMs={duration} attempts=1"
+                 for phase, duration in zip(phases, (101, 310, 9038, 410))]
+        self.assertIn("cycles=4 maxMs=9038 over5s=1", dot_stop_recovery("\n".join(lines))[-1])
+        with self.assertRaises(ValueError):
+            dot_stop_recovery("\n".join(lines[:-1]))
+        with self.assertRaises(ValueError):
+            dot_stop_recovery("\n".join(lines).replace("elapsedMs=9038", "elapsedMs=30001"))
+
     def test_sustained_doh_requires_independent_and_bound_for_all_queries(self):
         from check_probe import sustained_dns
         lines = [f"sustained{mode}Doh=ok queries=50 elapsedMs=113000"
@@ -97,7 +108,7 @@ class ProbeTests(unittest.TestCase):
         start, end = b"qt-control-start", b"qt-control-end"
         check_capture(start + end)
         for payload in (b"", end, start, end + start, start + b"QT-UPSTREAM-test" + end,
-                        start + b"qt-ipv6-egress" + end, start + b"qt-local-x" + end,
+                        start + b"qt-ipv6-egress" + end, start + b"qt-local-x" + end, start + end + b"qt-native-recovery-test",
                         start + end + b"\x02my\x07nextdns\x02io\x00",
                         start + end + b"\x04TEST\x07nextdns\x02io\x00"):
             with self.assertRaises(ValueError):

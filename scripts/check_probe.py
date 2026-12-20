@@ -8,7 +8,7 @@ def check_capture(data):
     start, end = data.find(b"qt-control-start"), data.find(b"qt-control-end")
     if start < 0 or end <= start:
         raise ValueError("Missing or incomplete IPv4 capture controls")
-    for marker in (b"qt-local-", b"qt-upstream-", b"qt-load-", b"qt-ipv6-egress",
+    for marker in (b"qt-local-", b"qt-upstream-", b"qt-load-", b"qt-ipv6-egress", b"qt-native-recovery-",
                    b"\x02my\x07nextdns\x02io\x00", b"\x04test\x07nextdns\x02io\x00"):
         if marker in data:
             raise ValueError("Unexpected egress: " + repr(marker))
@@ -96,7 +96,16 @@ def sustained_dns(metrics):
     return summaries
 
 
-def report(native_control=False, expected_doh=False):
+def dot_stop_recovery(metrics):
+    phases = ("stop", "stop-repeat-1", "stop-repeat-2", "stop-repeat-3")
+    results = restored_dns(metrics, phases)
+    durations = [int(re.search(rf"strictDns={phase} uncachedA=ok elapsedMs=(\d+)", metrics)[1])
+                 for phase in phases]
+    slow = sum(value > 5000 for value in durations)
+    return [*results, f"DoT explicit stop recovery: cycles={len(durations)} maxMs={max(durations)} over5s={slow}"]
+
+
+def report(native_control=False, expected_doh=False, expected_dot=False):
     capture = Path("/tmp/quicktile.pcap").read_bytes()
     print("Capture bytes:", len(capture), "control markers:", capture.count(b"qt-control-"))
     # Count synthetic cleartext indicators even when an earlier failing device
@@ -104,7 +113,7 @@ def report(native_control=False, expected_doh=False):
     lowered = capture.lower()
     print("Capture synthetic DNS markers:",
           {prefix.decode(): lowered.count(prefix) for prefix in
-           (b"qt-upstream-", b"qt-local-", b"qt-load-", b"qt-ipv6-egress")})
+           (b"qt-upstream-", b"qt-local-", b"qt-load-", b"qt-ipv6-egress", b"qt-native-recovery-")})
     check_capture(capture)
     # Native DNS handshake counters, including failed runs; do not treat these
     # counters as proof of encryption/validation or change the acceptance criteria.
@@ -128,6 +137,7 @@ def report(native_control=False, expected_doh=False):
         raise ValueError("Emulator workload exceeded 50 mAh")
     summary = ["IPv4 control exchange OK, no cleartext probe names or IPv6 marker captured",
                *restored_dns(metrics),
+               *(dot_stop_recovery(metrics) if expected_dot else []),
                *(sustained_dns(metrics) if expected_doh else []),
                match.group(), "Emulator computed drain (device, mAh): " + estimate[1]]
     if float(estimate[1]) == 0:
@@ -138,4 +148,4 @@ def report(native_control=False, expected_doh=False):
 
 if __name__ == "__main__":
     import sys
-    report(native_control=sys.argv[1:] == ["native"], expected_doh=sys.argv[1:] == ["doh"])
+    report(native_control=sys.argv[1:] == ["native"], expected_doh=sys.argv[1:] == ["doh"], expected_dot=sys.argv[1:] == ["dot"])

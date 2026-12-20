@@ -17,8 +17,7 @@ class NativeDnsRevalidationTest {
         assertEquals(Decision.WAIT, p.at(2_000, physical = false, validated = true))
         assertEquals(Decision.REFRESH, p.at(2_500))
         assertEquals(Decision.WAIT, p.at(2_600))
-        assertEquals(Decision.WAIT, p.at(5_000, validated = true))
-        assertEquals(Decision.READY, p.at(9_500, validated = true))
+        assertEquals(Decision.READY, p.at(5_000, validated = true))
         assertEquals(1, p.attempts)
     }
 
@@ -26,9 +25,10 @@ class NativeDnsRevalidationTest {
         val p = NativeDnsRevalidation(0)
         assertEquals(Decision.WAIT, p.at(749))
         assertEquals(Decision.REFRESH, p.at(750))
+        assertEquals(Decision.WAIT, p.at(2_749))
+        assertEquals(Decision.VERIFY_CONNECTIVITY, p.at(2_750))
         assertEquals(Decision.WAIT, p.at(7_749))
-        assertEquals(Decision.REFRESH, p.at(7_750))
-        assertEquals(Decision.REFRESH, p.at(14_750))
+        assertEquals(Decision.VERIFY_CONNECTIVITY, p.at(7_750))
         assertEquals(Decision.WAIT, p.at(22_999))
         assertEquals(Decision.EXPIRED, p.at(23_000))
         assertEquals(3, p.attempts)
@@ -48,6 +48,14 @@ class NativeDnsRevalidationTest {
         assertEquals(Decision.WAIT, p.at(1_250, validated = true))
         assertEquals(Decision.READY, p.at(7_750, validated = true))
         assertEquals(1, p.attempts)
+    }
+
+    @Test fun genuineValidationTransitionStopsFurtherAttemptsImmediately() {
+        val p = NativeDnsRevalidation(0)
+        assertEquals(Decision.REFRESH, p.at(750))
+        assertEquals(Decision.VERIFY_CONNECTIVITY, p.at(2_750))
+        assertEquals(Decision.READY, p.at(3_200, validated = true))
+        assertEquals(2, p.attempts)
     }
 
     @Test fun noPhysicalNetworkNeverRefreshes() {
