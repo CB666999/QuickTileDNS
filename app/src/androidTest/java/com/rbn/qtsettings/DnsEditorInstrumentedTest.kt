@@ -1,6 +1,10 @@
 package com.rbn.qtsettings
 
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.assertIsEnabled
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
@@ -70,15 +74,31 @@ class DnsEditorInstrumentedTest {
                     .onAction(DnsSettingsAction.Edit(null))
             }
             compose.onNodeWithText("DNS-over-HTTPS (DoH)").performScrollTo().performClick()
-            compose.onAllNodes(hasSetTextAction())[0].performTextReplacement("Independent DoH")
-            compose.onAllNodes(hasSetTextAction())[1].performTextReplacement("https://resolver.example/dns-query")
+            compose.onNodeWithText("DNS-over-HTTPS (DoH)").assertIsSelected()
+            compose.onNodeWithTag("dns-editor-hostname").assertDoesNotExist()
+            compose.onNodeWithTag("dns-editor-name").performScrollTo().performTextReplacement("Independent DoH")
+            compose.onNodeWithTag("dns-editor-doh-url").performScrollTo().performTextReplacement("https://resolver.example/dns-query")
+            compose.onNodeWithTag("dns-editor-name").assertTextContains("Independent DoH")
+            compose.onNodeWithTag("dns-editor-doh-url").assertTextContains("https://resolver.example/dns-query")
             compose.onAllNodes(hasSetTextAction()).assertCountEquals(2)
-            compose.onNodeWithText(context.getString(R.string.dialog_save)).performClick()
             compose.runOnIdle {
-                val profile = prefs.dohProfiles().single { it.id !in existing }
+                val draft = ViewModelProvider(compose.activity)[DnsSettingsViewModel::class.java].editor.value
+                assertTrue("DoH draft must be independent", draft.standalone)
+                assertEquals("Independent DoH", draft.name)
+                assertEquals("https://resolver.example/dns-query", draft.dohUrl)
+            }
+            compose.onNodeWithText(context.getString(R.string.dialog_save)).assertIsEnabled().performClick()
+            compose.runOnIdle {
+                val vm = ViewModelProvider(compose.activity)[DnsSettingsViewModel::class.java]
+                assertFalse("Save left the editor open: " + vm.editor.value.transportError, vm.editor.value.visible)
+                val added = prefs.dohProfiles().filter { it.id !in existing }
+                assertEquals("Exactly one profile must be persisted", 1, added.size)
+                val profile = added.single()
                 val rows = store.read().providers
                 assertEquals(before, rows.filter { it.target.dohProfileId != profile.id })
-                assertEquals("https://resolver.example/dns-query", rows.single { it.target.dohProfileId == profile.id }.target.value)
+                val matching = rows.filter { it.target.dohProfileId == profile.id }
+                assertEquals("Exactly one unified row must be published", 1, matching.size)
+                assertEquals("https://resolver.example/dns-query", matching.single().target.value)
                 assertEquals(profile.id, prefs.selectedDohId())
                 assertEquals("Independent DoH", prefs.selectedDohProvider()?.name)
                 assertEquals("https://resolver.example/dns-query", prefs.selectedDohProvider()?.url)

@@ -6,6 +6,14 @@ import android.os.SystemClock
 import com.rbn.qtsettings.platform.automation.VpnDetectionUtils
 import com.rbn.qtsettings.platform.automation.VpnReleaseGate
 import android.provider.Settings
+import cc.skysparkle.sparkledns.DnsTransport
+import cc.skysparkle.sparkledns.isDot
+import com.rbn.qtsettings.platform.shortcuts.SystemQuickActions
+import com.rbn.qtsettings.platform.shortcuts.SystemQuickActionResult
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import com.rbn.qtsettings.data.PrivateDnsTarget
 import com.rbn.qtsettings.feature.dns.data.toDomain
 import com.rbn.qtsettings.feature.dns.data.toPersisted
@@ -53,6 +61,22 @@ class AndroidDnsSystemGateway(context: Context) : DnsSystemGateway {
         if (customDoh && (android.net.VpnService.prepare(context) != null ||
             com.rbn.qtsettings.platform.automation.VpnDetectionUtils.isVpnActive(context))) return false
         val token = ++switchGeneration
+        // Normal named selections from the app, tile and automation use the
+        // same resolver-only transaction as explicit transport shortcuts.
+        if (hostTarget != null && SparkleBridge.liveSwitchCandidateId(context) != null) {
+            val provider = prefs.provider(hostTarget.value) ?: return false
+            val transport = if (provider.isDot) DnsTransport.DOT else DnsTransport.DOH
+            switchScope.launch {
+                val result = SystemQuickActions.setActiveDnsTransport(context, hostTarget.value, transport,
+                    allowInitialStart = false, stillCurrent = { token == switchGeneration })
+                if (token == switchGeneration && result != SystemQuickActionResult.SUCCESS) {
+                    android.util.Log.w("QtDnsSwitch", "stage=gateway-live-switch-failed transport=$transport")
+                    android.widget.Toast.makeText(context, com.rbn.qtsettings.R.string.toast_error_saving_settings,
+                        android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
+            return true
+        }
         // Off/Auto are explicit native selections, not another VPN resolver.
         // Commit them synchronously and discard the old recovery ownership so a
         // delayed VPN-release callback cannot restore the borrowed hostname.
@@ -130,7 +154,8 @@ class AndroidDnsSystemGateway(context: Context) : DnsSystemGateway {
     }
     private companion object {
         val handler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
-        var switchGeneration = 0L
+        val switchScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        @Volatile var switchGeneration = 0L
     }
     override fun generation() = AutoRevertCoordinator.dnsGeneration(context)
     override fun invalidateRevert() = AutoRevertCoordinator.invalidateDnsAutoRevert(context)

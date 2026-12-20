@@ -4,6 +4,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.ui.platform.testTag
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -51,14 +53,14 @@ fun DnsHostnameEditForm(
             value = state.name, onValueChange = onNameChange,
             label = stringResource(R.string.dns_hostname_name_label),
             errorText = state.nameError?.let { stringResource(it.resource()) },
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier.fillMaxWidth().testTag("dns-editor-name")
         )
-        if (!state.standalone) AppTextField(
+        if (!state.standalone) key("native-hostname") { AppTextField(
             value = state.hostname, onValueChange = onHostnameChange,
             label = stringResource(R.string.dns_hostname_value_label),
             errorText = state.hostnameError?.let { stringResource(it.resource()) },
-            modifier = Modifier.fillMaxWidth()
-        )
+            modifier = Modifier.fillMaxWidth().testTag("dns-editor-hostname")
+        ) }
         if (onTransportChange != null) {
             val status by DohVpnService.status.collectAsState()
             val active by DohVpnService.active.collectAsState()
@@ -75,8 +77,10 @@ fun DnsHostnameEditForm(
                 val standard = if (state.standalone) null else ResolverCatalog.standard(state.hostname)
                 if (standard != null) Text(standard.url, style = MaterialTheme.typography.bodySmall)
                 else {
-                    AppTextField(value = state.dohUrl, onValueChange = onDohUrlChange, enabled = editable,
-                        label = stringResource(R.string.dns_transport_url), modifier = Modifier.fillMaxWidth())
+                    key("doh-endpoint") {
+                        AppTextField(value = state.dohUrl, onValueChange = onDohUrlChange, enabled = editable,
+                            label = stringResource(R.string.dns_transport_url), modifier = Modifier.fillMaxWidth().testTag("dns-editor-doh-url"))
+                    }
                     Text(stringResource(R.string.doh_bootstrap_automatic),
                         style = MaterialTheme.typography.bodySmall)
                 }

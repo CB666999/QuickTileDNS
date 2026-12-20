@@ -91,6 +91,23 @@ class Prefs(context: Context) {
             .putString("transport:${ResolverCatalog.key(host)}", transport.name).commit()
     }
 
+    /** Commit the selected hostname and protocol together for a live TUN. */
+    fun chooseLiveHostnameTransport(host: String, transport: DnsTransport): Boolean {
+        val candidate = if (transport == DnsTransport.DOT) ResolverCatalog.dot(host) else httpsProvider(host)
+        if (candidate == null || selectedDohId() != null) return false
+        return sp.edit().putString("selected_resolver", host)
+            .putString("quicktile_nextdns_profile", ResolverCatalog.profile(host).orEmpty())
+            .putString("transport:${ResolverCatalog.key(host)}", transport.name).commit()
+    }
+
+    fun restoreLiveHostnameTransport(oldHost: String, changedHost: String, previous: DnsTransport?): Boolean =
+        sp.edit().putString("selected_resolver", oldHost)
+            .putString("quicktile_nextdns_profile", ResolverCatalog.profile(oldHost).orEmpty())
+            .apply {
+                val key = "transport:${ResolverCatalog.key(changedHost)}"
+                if (previous == null) remove(key) else putString(key, previous.name)
+            }.commit()
+
     fun clearTransportChoice(host: String) {
         sp.edit { remove("transport:${ResolverCatalog.key(host)}") }
     }
@@ -131,31 +148,45 @@ class Prefs(context: Context) {
 
     fun selectedDohId(): String? = sp.getString("selected_doh_profile", null)
 
-    fun saveDohProfile(id: String?, name: String, endpoint: String): Boolean {
+    fun saveDohProfile(id: String?, name: String, endpoint: String): Boolean =
+        saveDohProfileAndSelect(id, name, endpoint) != null
+
+    /** Return the actual persisted identity, not merely the result of a write. */
+    fun saveDohProfileAndSelect(id: String?, name: String, endpoint: String): String? = synchronized(profileLock) {
         val entries = dohProfiles()
-        if (id != null && entries.none { it.id == id }) return false
+        if (id != null && entries.none { it.id == id }) return@synchronized null
         val candidate = CustomServer(id ?: java.util.UUID.randomUUID().toString(),
             endpoint.trim(), label = name.trim())
-        val validated = ResolverCatalog.independent(candidate) ?: return false
-        // Store normalized values, including the TLS URL, not a synthetic DoT host.
+        val validated = ResolverCatalog.independent(candidate) ?: return@synchronized null
         val normalized = candidate.copy(url = validated.url, bootstrap = validated.bootstrap.joinToString(","))
-        if (normalized.label.any { it == '\t' || it == '\n' || it == '\r' }) return false
+        if (normalized.label.any { it == '\t' || it == '\n' || it == '\r' }) return@synchronized null
         val updated = if (id == null) entries + normalized else entries.map { if (it.id == id) normalized else it }
-        return sp.edit().putString("doh_profiles", CustomServers.encode(updated))
+        val previous = selectedDohId()
+        val saved = sp.edit().putString("doh_profiles", CustomServers.encode(updated))
             .putString("selected_doh_profile", normalized.id).commit()
+        if (saved && selectedDohId() == normalized.id &&
+            dohProfiles().any { it.id == normalized.id && it.url == normalized.url && it.label == normalized.label })
+            return@synchronized normalized.id
+        // A failed commit can still update the process-local SharedPreferences map.
+        sp.edit().putString("doh_profiles", CustomServers.encode(entries)).apply {
+            if (previous == null) remove("selected_doh_profile") else putString("selected_doh_profile", previous)
+        }.commit()
+        null
     }
 
-    fun chooseDohProfile(id: String?): Boolean {
-        if (id != null && dohProfiles().none { it.id == id }) return false
-        return sp.edit().apply {
+    fun chooseDohProfile(id: String?): Boolean = synchronized(profileLock) {
+        if (id != null && dohProfiles().none { it.id == id }) return@synchronized false
+        sp.edit().apply {
             if (id == null) remove("selected_doh_profile") else putString("selected_doh_profile", id)
         }.commit()
     }
 
-    fun deleteDohProfile(id: String): Boolean = sp.edit().apply {
-        putString("doh_profiles", CustomServers.encode(dohProfiles().filterNot { it.id == id }))
-        if (selectedDohId() == id) remove("selected_doh_profile")
-    }.commit()
+    fun deleteDohProfile(id: String): Boolean = synchronized(profileLock) {
+        sp.edit().apply {
+            putString("doh_profiles", CustomServers.encode(dohProfiles().filterNot { it.id == id }))
+            if (selectedDohId() == id) remove("selected_doh_profile")
+        }.commit()
+    }
 
     fun selectedDohProvider(): DohProvider? = selectedDohId()?.let { id ->
         dohProfiles().firstOrNull { it.id == id }?.let(ResolverCatalog::independent)
@@ -175,6 +206,7 @@ class Prefs(context: Context) {
     }
 
     private companion object {
+        val profileLock = Any()
         const val KEY_QUERY_RECORDING = "query_recording"
         const val KEY_UPDATE_INTERVAL = "update_interval"
         const val KEY_UPDATE_WIFI_ONLY = "update_wifi_only"

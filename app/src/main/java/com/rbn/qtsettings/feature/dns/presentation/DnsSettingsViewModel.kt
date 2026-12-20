@@ -177,11 +177,22 @@ class DnsSettingsViewModel(
                 setEditor(draft.copy(transportError = R.string.dns_transport_stop_vpn))
                 return
             }
-            if (resolverPrefs?.saveDohProfile(draft.standaloneId, name, draft.dohUrl) != true) {
+            val savedId = resolverPrefs?.saveDohProfileAndSelect(draft.standaloneId, name, draft.dohUrl)
+            if (savedId == null) {
+                android.util.Log.w("QtDnsEditor", "stage=profile-save-rejected")
                 setEditor(draft.copy(transportError = R.string.doh_profile_invalid))
                 return
             }
             store.refreshDohProfiles()
+            val profile = resolverPrefs?.dohProfiles()?.firstOrNull { it.id == savedId }
+            if (profile == null || store.read().providers.count {
+                    it.target.dohProfileId == savedId && it.target.value == profile.url
+                } != 1) {
+                android.util.Log.w("QtDnsEditor", "stage=profile-row-not-confirmed")
+                setEditor(draft.copy(standaloneId = savedId, transportError = R.string.toast_error_saving_settings))
+                return
+            }
+            android.util.Log.i("QtDnsEditor", "stage=profile-saved-and-row-confirmed")
             dismissEditor()
             refresh()
             return

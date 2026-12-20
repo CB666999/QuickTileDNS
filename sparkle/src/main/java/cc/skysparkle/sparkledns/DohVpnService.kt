@@ -20,6 +20,8 @@ import android.system.StructPollfd
 import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -116,6 +118,8 @@ private const val UPDATE_CHECK_MS = 3 * 60 * 60 * 1000L
 private val closer = Executors.newSingleThreadExecutor { r -> Thread(r, "doh-close").apply { isDaemon = true } }
 
 // Local IPv4 full tunnel. Ordinary TCP/UDP uses protected sockets; all port 53 stays local.
+enum class LiveResolverSwitch { UNSUPPORTED, FAILED, COMMITTED }
+
 class DohVpnService : VpnService() {
 
     companion object {
@@ -166,6 +170,72 @@ class DohVpnService : VpnService() {
             return true
         }
 
+        /**
+         * Prepare only the encrypted upstream on a protected socket, then
+         * publish it on the very same TUN. If preparation or selection fails,
+         * the already working resolver and network remain untouched.
+         */
+        suspend fun switchLiveResolver(
+            id: String, candidate: DohProvider, commitSelection: () -> Boolean
+        ): LiveResolverSwitch {
+            val prepared = withContext(Dispatchers.Main.immediate) {
+                val vpn = service ?: return@withContext null
+                val reader = vpn.session ?: return@withContext null
+                val old = active.value ?: return@withContext null
+                val cm = vpn.getSystemService(android.net.ConnectivityManager::class.java)
+                val route = localDnsRoute(cm) ?: return@withContext null
+                if (keepStrict() || vpn.sessionId != id || requestId() != id ||
+                    vpn.stopHandover != null || !reader.uses(old)) return@withContext null
+                LivePreparation(vpn, reader, old, route)
+            } ?: return LiveResolverSwitch.UNSUPPORTED
+
+            val client = DohClient(prepared.vpn, candidate) { socket ->
+                service === prepared.vpn && prepared.vpn.session === prepared.reader &&
+                    requestId() == id && prepared.vpn.protect(socket)
+            }
+            var installed = false
+            try {
+                val usable = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val reply = client.query(DnsMessage.buildQuery("example.org"))
+                        DnsMessage.rcode(reply) == 0 &&
+                            ((reply[6].toInt() and 255) != 0 || (reply[7].toInt() and 255) != 0)
+                    }.getOrDefault(false)
+                }
+                if (!usable) return LiveResolverSwitch.FAILED
+                return withContext(Dispatchers.Main.immediate) {
+                    val vpn = prepared.vpn
+                    val cm = vpn.getSystemService(android.net.ConnectivityManager::class.java)
+                    if (service !== vpn || vpn.session !== prepared.reader || vpn.sessionId != id ||
+                        requestId() != id || active.value != prepared.old || !prepared.reader.uses(prepared.old) ||
+                        keepStrict() || vpn.stopHandover != null || localDnsRoute(cm) != prepared.route)
+                        return@withContext LiveResolverSwitch.FAILED
+                    // Construct the new cache/executor before committing settings.
+                    val next = prepared.reader.prepareResolver(candidate, client)
+                    if (!runCatching(commitSelection).getOrDefault(false)) {
+                        next.retire()
+                        return@withContext LiveResolverSwitch.FAILED
+                    }
+                    vpn.clearMonitor()
+                    _active.value = null
+                    prepared.reader.installResolver(next)
+                    installed = true
+                    Log.i("QtRoute", "stage=resolver-swapped-in-place transport=${if (candidate.isDot) "DOT" else "DOH"}")
+                    vpn.updateStatus("DNS wird geprüft …")
+                    // Re-prove the local resolver path, without establishing a new
+                    // interface or changing Private DNS mode.
+                    vpn.beginRoute(prepared.reader, candidate, false, reused = true)
+                    LiveResolverSwitch.COMMITTED
+                }
+            } finally {
+                if (!installed) closer.execute { runCatching { client.shutdown() } }
+            }
+        }
+
+        private data class LivePreparation(
+            val vpn: DohVpnService, val reader: Session, val old: DohProvider, val route: LocalDnsRoute
+        )
+
         fun cacheUsage(): CacheUsage? = service?.session?.cache?.usage()
 
         fun checkConnection(): Boolean = service?.session?.probe() == true
@@ -179,7 +249,7 @@ class DohVpnService : VpnService() {
     private var routeProvider: DohProvider? = null
     private val dnsBackoff = DnsRecoveryBackoff()
     private var dnsRecoveryTask: Runnable? = null
-    private var dnsRecoveryInFlight: Session? = null
+    private var dnsRecoveryInFlight: Any? = null
     private var sessionId: String? = null
     @Volatile private var session: Session? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -286,11 +356,12 @@ class DohVpnService : VpnService() {
         val task = Runnable {
             dnsRecoveryTask = null
             if (session !== source || active.value == null || !source.needsUpstreamRecovery()) return@Runnable
-            dnsRecoveryInFlight = source
+            val token = Any()
+            dnsRecoveryInFlight = token
             Thread({
                 try { source.recoverUpstream() } finally {
                     mainHandler.post {
-                        if (dnsRecoveryInFlight === source) {
+                        if (dnsRecoveryInFlight === token) {
                             dnsRecoveryInFlight = null
                             if (session === source && active.value != null && source.needsUpstreamRecovery())
                                 scheduleDnsRecovery(source)
@@ -328,7 +399,7 @@ class DohVpnService : VpnService() {
             if (ok) proved else null
         }.getOrNull()
 
-    private fun beginRoute(next: Session, provider: DohProvider, strict: Boolean) {
+    private fun beginRoute(next: Session, provider: DohProvider, strict: Boolean, reused: Boolean = false) {
         routeProvider = provider
         val expected = sessionId ?: return
         val revision = routeRevision
@@ -360,7 +431,7 @@ class DohVpnService : VpnService() {
             routeDeadline = null
         }
         armRouteDeadline()
-        var prepared = false
+        var prepared = reused
         var waitingForLease = 0
         fun challenge(done: (Boolean) -> Unit) {
             Thread({
@@ -435,7 +506,8 @@ class DohVpnService : VpnService() {
         }
         recovery = watch
         // Do not advance the initial settle period on Android's immediate callback.
-        val settleUntil = SystemClock.elapsedRealtime() + PRIVATE_DNS_SETTLE_MS
+        val settle = if (reused) 0L else PRIVATE_DNS_SETTLE_MS
+        val settleUntil = SystemClock.elapsedRealtime() + settle
         var lastDefault = cm?.activeNetwork
         var lastRoute = localDnsRoute(cm)
         fun validated(network: android.net.Network?) = network?.let {
@@ -491,7 +563,7 @@ class DohVpnService : VpnService() {
             rejectRoute(strict)
             return
         }
-        watch.request(PRIVATE_DNS_SETTLE_MS)
+        watch.request(settle)
     }
 
     private fun startSession() {
@@ -577,11 +649,11 @@ class DohVpnService : VpnService() {
         }
 
         val next = try {
-            Session(tun, provider.name, provider.protocolName, DohClient(this, provider) { socket -> protect(socket) },
-                { socket -> protect(socket) }, { socket -> protect(socket) }, ::onSessionFailed) { source, ok, reason ->
+            Session(tun, provider, DohClient(this, provider) { socket -> protect(socket) },
+                { socket -> protect(socket) }, { socket -> protect(socket) }, ::onSessionFailed) { source, generation, ok, reason ->
                 mainHandler.post {
-                    if (source === session && active.value != null && source.healthIsCurrent(ok, reason)) {
-                        updateStatus(if (ok) "${provider.name} · ${provider.protocolName} verbunden"
+                    if (source === session && active.value == generation.provider && source.healthIsCurrent(generation, ok, reason)) {
+                        updateStatus(if (ok) "${generation.provider.name} · ${generation.provider.protocolName} verbunden"
                             else "${reason?.description ?: "DNS nicht erreichbar"} · kein DNS-Ersatz")
                         if (source.needsUpstreamRecovery()) scheduleDnsRecovery(source) else cancelDnsRecovery()
                     }
@@ -823,66 +895,94 @@ class DohVpnService : VpnService() {
 
 private class Session(
     private val tun: ParcelFileDescriptor,
-    private val resolverName: String,
-    private val protocol: String,
-    private val doh: DohClient,
+    provider: DohProvider,
+    doh: DohClient,
     protectUdp: (java.net.DatagramSocket) -> Boolean,
-    protectTcp: (java.net.Socket) -> Boolean,
+    private val protectTcp: (java.net.Socket) -> Boolean,
     private val onFailure: (Session) -> Unit,
-    private val report: (Session, Boolean, DnsFailure?) -> Unit,
+    private val report: (Session, Session.ResolverGeneration, Boolean, DnsFailure?) -> Unit,
 ) {
     private val alive = AtomicBoolean(true)
-    private val isDoh = protocol.equals("DoH", ignoreCase = true)
-    private val pool = createDnsExecutor(isDoh)
-    val cache = DnsCache()
     private val output = FileOutputStream(tun.fileDescriptor)
-    private val udp = Ipv4UdpForwarder(protectUdp, ::emit)
-    private val tcp = Ipv4TcpForwarder(protectTcp, ::emit) { _, _ -> null }
-    private val dnsTcp = Ipv4TcpForwarder(protectTcp, ::emit, maxFlows = 16) { _, query -> resolveDns(query, SystemClock.elapsedRealtime()) }
-    // DNS-over-TCP terminates locally in this TUN, not on the old physical
-    // bearer. Keep its flow alive across a physical handover.
+    private val udp = Ipv4UdpForwarder(protectUdp) { emit(it) }
+    private val tcp = Ipv4TcpForwarder(protectTcp, { emit(it) }) { _, _ -> null }
+
+    /** All resolver-specific state belongs to this generation. No response,
+     * cached value, worker, TCP DNS flow or health notification from a retired
+     * resolver may be published after the next generation is installed. */
+    inner class ResolverGeneration(val provider: DohProvider, val client: DohClient) {
+        val isDoh = !provider.isDot
+        val pool = createDnsExecutor(isDoh)
+        val cache = DnsCache()
+        val healthy = java.util.concurrent.atomic.AtomicReference<DnsHealth?>(null)
+        val failureTimes = java.util.concurrent.ConcurrentHashMap<DnsFailure, Long>()
+        val dnsTcp = Ipv4TcpForwarder(protectTcp, { emit(it, this) }, maxFlows = 16) { _, query ->
+            resolveDns(this, query, SystemClock.elapsedRealtime())
+        }
+        fun retire() {
+            pool.shutdownNow()
+            closer.execute {
+                runCatching { dnsTcp.close() }
+                runCatching { client.shutdown() }
+            }
+        }
+    }
+
+    @Volatile private var resolver = ResolverGeneration(provider, doh)
+    val cache: DnsCache get() = resolver.cache
+    fun uses(provider: DohProvider) = alive.get() && resolver.provider == provider
+    private fun current(generation: ResolverGeneration) = alive.get() && resolver === generation
+    fun prepareResolver(provider: DohProvider, client: DohClient) = ResolverGeneration(provider, client)
+    fun installResolver(next: ResolverGeneration) {
+        // Use the same lock as actual TUN emission: a retired generation can
+        // never write its DNS response after the swap has been committed.
+        val old = synchronized(output) {
+            val previous = resolver
+            resolver = next
+            previous
+        }
+        old.retire()
+    }
+
+    // Ordinary connections stay live across both resolver and physical handovers.
     fun resetForwarding() { tcp.reset(); udp.reset() }
 
-    // stop() closes the write end, which wakes the reader at once. Otherwise the reader would have
-    // to wake up on a timer to notice that the session ended, also while the device sleeps.
+    // stop() closes the write end, which wakes the reader at once.
     private val wakeup = ParcelFileDescriptor.createPipe()
     private val reader = Thread(::readLoop, "tun-reader")
-
-    private val healthy = java.util.concurrent.atomic.AtomicReference<DnsHealth?>(null)
     private val failureNotified = AtomicBoolean(false)
     private val writeFailures = TunWriteFailures()
 
-    fun healthIsCurrent(ok: Boolean, reason: DnsFailure?) = healthy.get() == DnsHealth(ok, reason)
+    fun healthIsCurrent(generation: ResolverGeneration, ok: Boolean, reason: DnsFailure?) =
+        current(generation) && generation.healthy.get() == DnsHealth(ok, reason)
 
-    fun needsUpstreamRecovery(): Boolean = alive.get() && when (healthy.get()?.reason) {
+    fun needsUpstreamRecovery(): Boolean = alive.get() && when (resolver.healthy.get()?.reason) {
         DnsFailure.UPSTREAM, DnsFailure.SERVER_FAILURE, DnsFailure.DEADLINE -> true
         else -> false
     }
 
     fun recoverUpstream() {
-        val expected = healthy.get() ?: return
-        if (!needsUpstreamRecovery() || pool.queue.isNotEmpty() ||
+        val generation = resolver
+        val expected = generation.healthy.get() ?: return
+        if (!current(generation) || !needsUpstreamRecovery() || generation.pool.queue.isNotEmpty() ||
             !Blocklist.ready.value || Blocklist.damaged.value) return
-        val result = probeResult()
-        // Do not overwrite a newer successful lookup, or resurrect an old
-        // session, with the result of a slow background health probe.
-        if (alive.get() && healthy.compareAndSet(expected, result)) {
+        val result = probeResult(generation)
+        if (current(generation) && generation.healthy.compareAndSet(expected, result)) {
             Log.i(TAG, "DNS automatic recovery ok=${result.ok}")
-            report(this, result.ok, result.reason)
+            report(this, generation, result.ok, result.reason)
         }
     }
-    private val failureTimes = java.util.concurrent.ConcurrentHashMap<DnsFailure, Long>()
-    private fun health(ok: Boolean, reason: DnsFailure? = null, forceReport: Boolean = false) {
+
+    private fun health(generation: ResolverGeneration, ok: Boolean, reason: DnsFailure? = null, forceReport: Boolean = false) {
         val state = DnsHealth(ok, reason)
-        if (!alive.get()) return
-        val changed = healthy.getAndSet(state) != state
-        if (changed || forceReport) report(this, ok, reason)
+        if (!current(generation)) return
+        val changed = generation.healthy.getAndSet(state) != state
+        if (changed || forceReport) report(this, generation, ok, reason)
         if (reason != null) {
             val now = SystemClock.elapsedRealtime()
-            // No domains, addresses, profile URLs or user data in diagnostics.
-            failureTimes.compute(reason) { _, last ->
+            generation.failureTimes.compute(reason) { _, last ->
                 if (last == null || now - last >= 10_000L) {
-                    Log.w(TAG, "DNS failure=$reason workers=${pool.activeCount} queued=${pool.queue.size}")
+                    Log.w(TAG, "DNS failure=$reason workers=${generation.pool.activeCount} queued=${generation.pool.queue.size}")
                     now
                 } else last
             }
@@ -893,6 +993,7 @@ private class Session(
 
     // Unique for every run. A prior success or a cached negative answer cannot pass a new check.
     fun checkResolver(network: android.net.Network): Boolean {
+        val generation = resolver
         val name = "qt-check-" + java.util.UUID.randomUUID() + ".example.org"
         val received = AtomicBoolean()
         val callbackResult = java.util.concurrent.atomic.AtomicReference("timeout")
@@ -919,19 +1020,19 @@ private class Session(
                     },
                 )
                 done.await(1200, java.util.concurrent.TimeUnit.MILLISECONDS)
-                return alive.get() && received.get()
+                return current(generation) && received.get()
             } finally { signal.cancel() }
         } catch (_: Exception) {
             callbackResult.set("exception")
             return false
         } finally {
             probes.remove(name)
-            Log.i("QtRoute", "stage=resolver-challenge transport=${if (isDoh) "DOH" else "DOT"} observed=${received.get()} callback=${callbackResult.get()}")
+            Log.i("QtRoute", "stage=resolver-challenge transport=${if (generation.isDoh) "DOH" else "DOT"} observed=${received.get()} callback=${callbackResult.get()}")
         }
     }
 
-    private fun probeResult(): DnsHealth = try {
-        val reply = doh.query(DnsMessage.buildQuery("example.org"))
+    private fun probeResult(generation: ResolverGeneration): DnsHealth = try {
+        val reply = generation.client.query(DnsMessage.buildQuery("example.org"))
         if (DnsMessage.rcode(reply) == 0) DnsHealth(true, null)
         else DnsHealth(false, DnsFailure.SERVER_FAILURE)
     } catch (failure: Exception) {
@@ -946,16 +1047,18 @@ private class Session(
 
     fun probe(forceReport: Boolean = false): Boolean {
         if (!alive.get()) return false
-        val result = probeResult()
-        health(result.ok, result.reason, forceReport)
-        return result.ok
+        val generation = resolver
+        val result = probeResult(generation)
+        health(generation, result.ok, result.reason, forceReport)
+        return current(generation) && result.ok
     }
 
     fun start() = reader.start()
 
     fun stop() {
         if (!alive.getAndSet(false)) return
-        pool.shutdownNow()
+        val generation = resolver
+        generation.retire()
         runCatching { wakeup[1].close() }
         // The pipe wakes the reader at once; let it leave before its descriptor is closed and
         // possibly reused by something else
@@ -965,12 +1068,7 @@ private class Session(
         closer.execute {
             udp.close()
             tcp.close()
-            dnsTcp.close()
-            try {
-                doh.shutdown()
-            } catch (e: Exception) {
-                Log.w(TAG, "DoH client shutdown failed", e)
-            }
+            // Resolver-specific sockets and workers were retired separately.
         }
     }
 
@@ -1017,7 +1115,7 @@ private class Session(
                     if (datagram != null) {
                         if (datagram.dstPort == 53) dispatch(datagram) else udp.forward(datagram)
                     } else Ipv4TcpPacket.parse(buf, n)?.let { segment ->
-                        if (segment.dport == 53) dnsTcp.forward(segment) else tcp.forward(segment)
+                        if (segment.dport == 53) resolver.dnsTcp.forward(segment) else tcp.forward(segment)
                     }
                     badPackets = 0
                 } catch (e: RejectedExecutionException) {
@@ -1054,20 +1152,27 @@ private class Session(
                 return
             }
         }
+        val generation = resolver
         val queued = SystemClock.elapsedRealtime()
         try {
-            pool.execute {
-                resolveDns(query.payload, queued)?.let { write(query, it) }
+            generation.pool.execute {
+                resolveDns(generation, query.payload, queued)?.let { write(query, it, generation) }
             }
         } catch (_: RejectedExecutionException) {
-            if (alive.get()) health(false, DnsFailure.QUEUE_FULL)
-            QueryLog.record(question, QueryStatus.FAILED, 0, -1, resolver = resolverName, protocol = protocol)
-            DnsMessage.servfail(query.payload)?.let { write(query, it) }
+            if (current(generation)) {
+                health(generation, false, DnsFailure.QUEUE_FULL)
+                QueryLog.record(question, QueryStatus.FAILED, 0, -1,
+                    resolver = generation.provider.name, protocol = generation.provider.protocolName)
+                DnsMessage.servfail(query.payload)?.let { write(query, it, generation) }
+            }
         }
     }
 
-    private fun resolveDns(message: ByteArray, queued: Long): ByteArray? {
-        if (!alive.get()) return null
+    private fun resolveDns(generation: ResolverGeneration, message: ByteArray, queued: Long): ByteArray? {
+        if (!current(generation)) return null
+        val resolverName = generation.provider.name
+        val protocol = generation.provider.protocolName
+        val isDoh = generation.isDoh
         val question = DnsMessage.question(message)
         val uid = -1
         val start = SystemClock.elapsedRealtime()
@@ -1082,7 +1187,7 @@ private class Session(
             else -> null
         }
         if (unavailable != null) {
-            health(false, unavailable)
+            health(generation, false, unavailable)
             QueryLog.record(question, QueryStatus.FAILED, (start - queued).toInt(), uid, resolver = resolverName, protocol = protocol)
             return DnsMessage.servfail(message)
         }
@@ -1091,7 +1196,7 @@ private class Session(
             return DnsMessage.errorReply(message, DnsMessage.RCODE_NXDOMAIN)
         }
         Blocklist.localResponseCode(question, uid)?.let { return DnsMessage.errorReply(message, it) }
-        cache.get(message)?.let {
+        generation.cache.get(message)?.let {
             QueryLog.record(question, QueryStatus.CACHED, 0, uid, DnsMessage.rcode(it), resolverName, protocol)
             return it
         }
@@ -1099,35 +1204,35 @@ private class Session(
         val answer = try {
             val budget = if (isDoh) remainingDohBudget(queued, SystemClock.elapsedRealtime()) else DOH_REQUEST_BUDGET_MS
             if (isDoh && budget == 0L) throw java.net.SocketTimeoutException("DNS budget exhausted")
-            doh.query(message, budget).also {
+            if (!current(generation)) return null
+            generation.client.query(message, budget).also {
                 if (DnsMessage.rcode(it) == DnsMessage.RCODE_SERVFAIL) status = QueryStatus.FAILED
-                health(status == QueryStatus.OK, if (status == QueryStatus.OK) null else DnsFailure.SERVER_FAILURE)
-                cache.put(message, it)
+                health(generation, status == QueryStatus.OK, if (status == QueryStatus.OK) null else DnsFailure.SERVER_FAILURE)
+                if (current(generation)) generation.cache.put(message, it)
             }
         } catch (failure: Exception) {
-            health(false, failureReason(failure))
+            health(generation, false, failureReason(failure))
             status = QueryStatus.FAILED
             DnsMessage.servfail(message)
         }
-        if (!alive.get()) return null
-        QueryLog.record(question, status, (SystemClock.elapsedRealtime() - queued).toInt(), uid, answer?.let(DnsMessage::rcode), resolverName, protocol)
+        if (!current(generation)) return null
+        QueryLog.record(question, status, (SystemClock.elapsedRealtime() - start).toInt(), uid, answer?.let(DnsMessage::rcode), resolverName, protocol)
         return answer?.let { DnsMessage.withId(it, message) }
     }
 
-    private fun write(query: UdpPacket, answer: ByteArray) {
+    private fun write(query: UdpPacket, answer: ByteArray, generation: ResolverGeneration? = null) {
         if (!alive.get()) return
-        // A truncated response makes a compliant resolver retry through local TCP-DNS.
         val payload = if (answer.size <= minOf(MTU - 28, DnsMessage.udpLimit(query.payload))) answer else
             DnsMessage.errorReply(query.payload, 0)?.apply { this[2] = (this[2].toInt() or 2).toByte() } ?: return
-        emit(Packet.buildReply(query, DnsMessage.withId(payload, query.payload)))
+        emit(Packet.buildReply(query, DnsMessage.withId(payload, query.payload)), generation)
     }
 
-    private fun emit(packet: ByteArray) {
+    private fun emit(packet: ByteArray, generation: ResolverGeneration? = null) {
         if (!alive.get()) return
         var failure: IOException? = null
         var restart = false
         synchronized(output) {
-            if (!alive.get()) return
+            if (!alive.get() || (generation != null && resolver !== generation)) return
             try {
                 output.write(packet)
                 writeFailures.success()

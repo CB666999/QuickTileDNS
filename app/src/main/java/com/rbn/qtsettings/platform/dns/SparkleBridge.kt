@@ -408,6 +408,75 @@ internal object SparkleBridge {
     }
 
     // Keep strict native DNS until the reader is up. Only borrow the mode, never erase the host.
+    /** Only a confirmed, named compatibility session can keep its TUN.
+     * Standalone/native-strict transitions continue through the existing
+     * explicit ownership/stop path. */
+    @Synchronized fun liveSwitchCandidateId(context: Context): String? =
+        activeRequestId(context)?.takeIf {
+            !keepStrict(context) && !restoreFailed.value && owns(context) &&
+                enabled(context) && mode(context) == DNS_MODE_OFF &&
+                standaloneMode(context) == null && Prefs(context).selectedDohId() == null &&
+                DohVpnService.startingOrActive
+        }
+
+    @Synchronized fun liveSwitchId(context: Context): String? =
+        liveSwitchCandidateId(context)?.takeIf { DohVpnService.active.value != null }
+
+    @Synchronized fun commitLiveSwitch(
+        context: Context, id: String, newHost: String,
+        transport: cc.skysparkle.sparkledns.DnsTransport, expectedUrl: String
+    ): Boolean {
+        if (liveSwitchId(context) != id) return false
+        val oldHost = requested(context) ?: return false
+        val oldUrl = prefs(context).getString("requestDohUrl", null) ?: return false
+        val config = Prefs(context)
+        val candidate = if (transport == cc.skysparkle.sparkledns.DnsTransport.DOT)
+            cc.skysparkle.sparkledns.ResolverCatalog.dot(newHost) else config.httpsProvider(newHost)
+        if (candidate?.url != expectedUrl || DohVpnService.active.value?.url != oldUrl) return false
+        val oldChoice = config.transportChoice(newHost)
+        // The recovery process must be able to restore strict DNS even if this
+        // process dies in the middle of changing the native hostname.
+        if (!RecoveryLease.armTransition(context, id, oldHost, newHost)) return false
+        val committed = runCatching {
+            config.chooseLiveHostnameTransport(newHost, transport) &&
+                (oldHost == newHost || Settings.Global.putString(context.contentResolver, PRIVATE_DNS_SPECIFIER, newHost)) &&
+                mode(context) == DNS_MODE_OFF && host(context) == newHost &&
+                prefs(context).commitChecked {
+                    putString("requested", newHost).putString("requestDohUrl", expectedUrl)
+                } && RecoveryLease.arm(context, id, newHost)
+        }.getOrDefault(false)
+        if (committed) {
+            cancelNativeRevalidation()
+            runCatching { RecoveryJob.schedule(context) }
+            return true
+        }
+
+        // Restore the old selection, but never overwrite an external DNS
+        // choice. Keep the two-host lease until the rollback is complete.
+        val restored = runCatching {
+            val currentHost = host(context)
+            val hostOk = mode(context) == DNS_MODE_OFF && (currentHost == oldHost ||
+                (currentHost == newHost && Settings.Global.putString(context.contentResolver, PRIVATE_DNS_SPECIFIER, oldHost)))
+            val prefsOk = config.restoreLiveHostnameTransport(oldHost, newHost, oldChoice)
+            val bridgeOk = prefs(context).commitChecked {
+                putString("requested", oldHost).putString("requestDohUrl", oldUrl)
+            }
+            hostOk && prefsOk && bridgeOk && RecoveryLease.arm(context, id, oldHost)
+        }.getOrDefault(false)
+        if (!restored) {
+            // Recover only an owned hostname before releasing a failed switch.
+            // If recovery itself fails, retain the lease for process-death/job recovery.
+            val safe = runCatching { RecoveryLease.recover(context, id) }.getOrDefault(false) ||
+                mode(context) == DNS_MODE_ON || host(context) !in listOf(oldHost, newHost)
+            if (safe) stop(context)
+            else {
+                restoreFailed.value = true
+                RecoveryJob.schedule(context)
+            }
+        }
+        return false
+    }
+
     @Synchronized fun connected(context: Context, url: String, requireLease: Boolean = false): Boolean {
         if (stopRequested) return false
         if (!enabled(context)) return false

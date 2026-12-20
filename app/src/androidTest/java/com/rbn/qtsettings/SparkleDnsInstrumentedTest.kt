@@ -214,6 +214,33 @@ class SparkleDnsInstrumentedTest {
         assumeTrue(Build.HARDWARE in setOf("ranchu", "goldfish"))
         assumeTrue(InstrumentationRegistry.getArguments().getString("extendedAudit") == "true")
         val hosts = listOf("dns.adguard-dns.com", "one.one.one.one", "abc123.dns.nextdns.io", "dns.quad9.net")
+        val cm = requireNotNull(app.getSystemService(ConnectivityManager::class.java))
+        var originalNetwork: android.net.Network? = null
+        var originalRequest: String? = null
+        fun assertSameTunnel(host: String) {
+            val network = requireNotNull(cm.activeNetwork)
+            val request = requireNotNull(SparkleBridge.activeRequestId(app))
+            if (originalNetwork == null) {
+                originalNetwork = network
+                originalRequest = request
+            } else {
+                assertEquals("Provider change must retain the VPN network", originalNetwork, network)
+                assertEquals("Provider change must retain the VPN request", originalRequest, request)
+            }
+            assertEquals("off", Settings.Global.getString(app.contentResolver, PRIVATE_DNS_MODE))
+            assertEquals(host, Settings.Global.getString(app.contentResolver, PRIVATE_DNS_SPECIFIER))
+        }
+        fun assertActualResolver(provider: cc.skysparkle.sparkledns.DohProvider) {
+            val domain = "qt-switch-" + java.util.UUID.randomUUID() + ".example.org"
+            // The unique name must reach the newly selected resolver through the existing TUN.
+            runCatching { java.net.InetAddress.getAllByName(domain) }
+            val entry = QueryLog.snapshot().firstOrNull {
+                it.domain == domain && it.status == cc.skysparkle.sparkledns.QueryStatus.OK
+            }
+            assertNotNull("Fresh system DNS query must reach the new encrypted resolver", entry)
+            assertEquals(provider.name, entry!!.resolver)
+            assertEquals(if (provider.isDot) "DoT" else "DoH", entry.protocol)
+        }
         val resolver = app.contentResolver
         val oldMode = Settings.Global.getString(resolver, PRIVATE_DNS_MODE)
         val oldHost = Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER)
@@ -251,6 +278,8 @@ class SparkleDnsInstrumentedTest {
                         assertEquals(expected.url, actual.url)
                         assertEquals(transport == DnsTransport.DOT, actual.isDot)
                         assertTrue("Actual VPN DNS route", DohVpnService.checkSystemRoute())
+                        assertSameTunnel(host)
+                        assertActualResolver(actual)
                         assertAuditLocalBlock("cycle-${round}-${index}-${transport.name.lowercase()}.$domain")
                         val client = cc.skysparkle.sparkledns.DohClient(app, actual)
                         try {
@@ -262,6 +291,15 @@ class SparkleDnsInstrumentedTest {
                     }
                 }
             }
+            // The ordinary UI/tile gateway must use the same live transaction.
+            val gateway = AndroidDnsSystemGateway(app)
+            val named = hosts[0]
+            val namedExpected = requireNotNull(prefs.provider(named))
+            assertTrue("Ordinary named selection accepted", gateway.apply(DnsTarget.Hostname(named)))
+            awaitState("Ordinary named selection confirmed") { DohVpnService.active.value?.url == namedExpected.url }
+            assertSameTunnel(named)
+            assertActualResolver(namedExpected)
+
             // The previous run failed specifically on the Cloudflare
             // DoH -> DoT transition. Repeat it three more times on the same
             // running app, without weakening any of the original 16 checks.
@@ -278,6 +316,8 @@ class SparkleDnsInstrumentedTest {
                     assertEquals(expected.url, actual.url)
                     assertEquals(transport == DnsTransport.DOT, actual.isDot)
                     assertTrue("Cloudflare verified VPN route", DohVpnService.checkSystemRoute())
+                    assertSameTunnel(cloudflare)
+                    assertActualResolver(actual)
                     assertAuditLocalBlock("cloudflare-repeat-$iteration-${transport.name.lowercase()}.$domain")
                     val client = cc.skysparkle.sparkledns.DohClient(app, actual)
                     try {
@@ -288,6 +328,10 @@ class SparkleDnsInstrumentedTest {
                     android.util.Log.i("QtAudit", "cloudflareRepeat=${iteration + 1} protocol=$transport routeAndDns=ok")
                 }
             }
+            assertTrue("Stop must restore the latest selected native hostname", SparkleBridge.stop(app))
+            awaitState("Latest native DNS not restored") { !DohVpnService.startingOrActive &&
+                Settings.Global.getString(resolver, PRIVATE_DNS_MODE) == "hostname" }
+            assertEquals(cloudflare, Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER))
             assertEquals(SystemQuickActionResult.SUCCESS, SystemQuickActions.setDnsMode(app, "off"))
             awaitState("Explicit Off did not release VPN") { !DohVpnService.startingOrActive }
             assertEquals("off", Settings.Global.getString(resolver, PRIVATE_DNS_MODE))

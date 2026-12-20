@@ -10,6 +10,7 @@ import cc.skysparkle.sparkledns.Blocklist
 import cc.skysparkle.sparkledns.DnsTransport
 import cc.skysparkle.sparkledns.DohVpnService
 import cc.skysparkle.sparkledns.Prefs
+import cc.skysparkle.sparkledns.isDot
 import cc.skysparkle.sparkledns.ResolverCatalog
 import com.rbn.qtsettings.platform.automation.VpnDetectionUtils
 import com.rbn.qtsettings.platform.dns.SparkleBridge
@@ -50,13 +51,15 @@ object SystemQuickActions {
      * DoH needs the VPN; DoT keeps the user's existing filter switch state.
      */
     internal suspend fun setActiveDnsTransport(
-        context: Context, hostname: String, transport: DnsTransport
+        context: Context, hostname: String, transport: DnsTransport,
+        allowInitialStart: Boolean = true, stillCurrent: () -> Boolean = { true }
     ): SystemQuickActionResult = transportSwitchMutex.withLock {
-        switchTransport(context, hostname, transport)
+        switchTransport(context, hostname, transport, allowInitialStart, stillCurrent)
     }
 
     private suspend fun switchTransport(
-        context: Context, hostname: String, transport: DnsTransport
+        context: Context, hostname: String, transport: DnsTransport,
+        allowInitialStart: Boolean, stillCurrent: () -> Boolean
     ): SystemQuickActionResult {
         fun fail(stage: String): SystemQuickActionResult {
             // Fixed categories only: no hostname, URL, profile ID or network address.
@@ -64,6 +67,7 @@ object SystemQuickActions {
             return SystemQuickActionResult.FAILED
         }
         val actions = dnsActions(context)
+        if (!stillCurrent()) return fail("superseded")
         if (!actions.hasPermission()) return SystemQuickActionResult.PERMISSION_MISSING
         val prefs = Prefs(context)
         val candidate = when (transport) {
@@ -74,6 +78,46 @@ object SystemQuickActions {
         if (useVpn && (VpnService.prepare(context) != null || VpnDetectionUtils.isVpnActive(context)))
             return fail("vpn-permission-or-foreign-vpn")
 
+        // A named, already confirmed compatibility-mode VPN does not need
+        // a new Android interface when only its encrypted resolver changes.
+        val candidateId = if (useVpn) SparkleBridge.liveSwitchCandidateId(context) else null
+        val liveId = if (candidateId != null) withTimeoutOrNull(30_000L) {
+            while (stillCurrent() && SparkleBridge.liveSwitchCandidateId(context) == candidateId) {
+                SparkleBridge.liveSwitchId(context)?.let { return@withTimeoutOrNull it }
+                delay(100)
+            }
+            null
+        } else null
+        if (candidateId != null && liveId == null) return fail("live-session-not-confirmed")
+        if (liveId != null) {
+            if (prefs.selectedDohId() == null && actions.read() == DnsTarget.Hostname(hostname) &&
+                DohVpnService.active.value?.url == candidate.url && prefs.transportChoice(hostname) == transport)
+                return SystemQuickActionResult.SUCCESS
+            val result = DohVpnService.switchLiveResolver(liveId, candidate) {
+                synchronized(SparkleBridge) {
+                    if (!stillCurrent()) false else {
+                        val committed = SparkleBridge.commitLiveSwitch(context, liveId, hostname, transport, candidate.url)
+                        if (committed && allowInitialStart)
+                            runCatching { com.rbn.qtsettings.platform.revert.AutoRevertCoordinator.invalidateDnsAutoRevert(context) }
+                        committed
+                    }
+                }
+            }
+            // An eligible live switch must not fall through to a TUN restart
+            // when the new upstream or route is unavailable.
+            if (result != cc.skysparkle.sparkledns.LiveResolverSwitch.COMMITTED)
+                return fail("live-switch-" + result.name.lowercase())
+            val confirmed = withTimeoutOrNull(30_000L) {
+                while (SparkleBridge.activeRequestId(context) == liveId) {
+                    if (DohVpnService.active.value?.url == candidate.url) return@withTimeoutOrNull true
+                    delay(100)
+                }
+                false
+            } == true
+            return if (confirmed) SystemQuickActionResult.SUCCESS else fail("live-route-confirmation")
+        }
+
+        if (!allowInitialStart) return fail("live-session-no-longer-current")
         var switchToken: Long? = null
         try {
             // Complete the previous VPN teardown before changing its resolver
@@ -143,6 +187,11 @@ object SystemQuickActions {
                 while (DohVpnService.active.value?.url != profile.url || prefs.selectedDohId() != profile.id) delay(100)
                 true
             } == true) SystemQuickActionResult.SUCCESS else SystemQuickActionResult.FAILED
+        }
+        if (SparkleBridge.liveSwitchCandidateId(context) != null) {
+            val expected = prefs.provider(target.value) ?: return SystemQuickActionResult.FAILED
+            return setActiveDnsTransport(context, target.value,
+                if (expected.isDot) DnsTransport.DOT else DnsTransport.DOH)
         }
         // A custom provider keeps its saved protocol. Predefined entries keep the original native
         // DNS / optional filter path, rather than exposing separate transport actions.
