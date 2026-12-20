@@ -51,6 +51,7 @@ collect_exit() {
         adb logcat -d -b crash > audit/emulator-crashes.txt || true
         adb logcat -d -s AndroidRuntime:E ConnectivityService:I NetworkMonitor:I > audit/emulator-network.txt || true
         cat audit/emulator-crashes.txt audit/emulator-network.txt 2>/dev/null || true
+        adb logcat -d -s QtDnsSwitch:W | grep -E 'stage=[a-z-]+ transport=(DOH|DOT)' || true
     fi
     return "$rc"
 }

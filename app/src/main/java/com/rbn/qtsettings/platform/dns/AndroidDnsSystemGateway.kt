@@ -1,6 +1,10 @@
 package com.rbn.qtsettings.platform.dns
 
 import android.content.Context
+import android.net.Network
+import android.os.SystemClock
+import com.rbn.qtsettings.platform.automation.VpnDetectionUtils
+import com.rbn.qtsettings.platform.automation.VpnReleaseGate
 import android.provider.Settings
 import com.rbn.qtsettings.data.PrivateDnsTarget
 import com.rbn.qtsettings.feature.dns.data.toDomain
@@ -56,22 +60,31 @@ class AndroidDnsSystemGateway(context: Context) : DnsSystemGateway {
         if (target is DnsTarget.Hostname && (profileId != null || prefs.selectedDohId() != null) &&
             (cc.skysparkle.sparkledns.DohVpnService.startingOrActive || SparkleBridge.requestId(context) != null)) {
             if (!SparkleBridge.stop(context)) return false
-            handler.postDelayed({ finishSwitch(target, token, 0) }, 100)
+            val release = VpnReleaseGate<Network>()
+            handler.postDelayed({ finishSwitch(target, token, 0, release) }, 100)
             return true
         }
         applyResolved(target)
     }
 
-    private fun finishSwitch(target: DnsTarget, token: Long, attempt: Int): Unit = synchronized(SparkleBridge) {
+    private fun finishSwitch(target: DnsTarget, token: Long, attempt: Int, release: VpnReleaseGate<Network>): Unit = synchronized(SparkleBridge) {
         if (token != switchGeneration || attempt >= 300 || SparkleBridge.restoreFailed.value || !hasPermission()) return@synchronized
         if ((target as? DnsTarget.Hostname)?.dohProfileId != null && !SparkleBridge.enabled(context)) return@synchronized
         // TUN closure is asynchronous in ConnectivityService. Do not commit the
         // next selection while Android still reports the old VPN as its default.
         // The same bounded generation-checked wait also prevents starting over
         // an unrelated VPN; the user's newer selection always cancels this wait.
-        if (cc.skysparkle.sparkledns.DohVpnService.startingOrActive || SparkleBridge.requestId(context) != null ||
-            com.rbn.qtsettings.platform.automation.VpnDetectionUtils.isVpnActive(context)) {
-            handler.postDelayed({ finishSwitch(target, token, attempt + 1) }, 100)
+        val pending = cc.skysparkle.sparkledns.DohVpnService.startingOrActive || SparkleBridge.requestId(context) != null
+        val hostTarget = target as? DnsTarget.Hostname
+        val willStartVpn = hostTarget?.dohProfileId != null ||
+            (hostTarget != null && SparkleBridge.enabled(context) &&
+                cc.skysparkle.sparkledns.Prefs(context).filterProvider(hostTarget.value) != null)
+        val released = if (willStartVpn) {
+            val physical = if (pending) null else VpnDetectionUtils.releasedPhysicalDefault(context)
+            release.observe(physical, SystemClock.elapsedRealtime())
+        } else !pending && !VpnDetectionUtils.isVpnActive(context)
+        if (!released) {
+            handler.postDelayed({ finishSwitch(target, token, attempt + 1, release) }, 100)
         } else applyResolved(target)
         Unit
     }

@@ -15,6 +15,23 @@ import com.rbn.qtsettings.utils.Constants.DNS_MODE_ON
 import com.rbn.qtsettings.utils.Constants.PRIVATE_DNS_MODE
 import com.rbn.qtsettings.utils.Constants.PRIVATE_DNS_SPECIFIER
 
+/** A VPN close is asynchronous: a missing default network is not proof of release.
+ * Require the same confirmed physical network to remain visible before restarting.
+ */
+internal class VpnReleaseGate<T : Any>(private val settleMs: Long = 500L) {
+    private var candidate: T? = null
+    private var since = 0L
+
+    fun observe(network: T?, now: Long): Boolean {
+        if (network == null || candidate != network) {
+            candidate = network
+            since = now
+            return false
+        }
+        return now - since >= settleMs
+    }
+}
+
 object VpnDetectionUtils {
     private const val TAG = "VpnDetectionUtils"
 
@@ -37,6 +54,19 @@ object VpnDetectionUtils {
             false
         }
     }
+
+    /** Used only after a requested VPN stop. Do not treat an absent or stale
+     * default (or a still-published VPN) as a usable physical network.
+     */
+    internal fun releasedPhysicalDefault(context: Context): Network? = runCatching {
+        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return@runCatching null
+        val network = cm.activeNetwork ?: return@runCatching null
+        val caps = cm.getNetworkCapabilities(network) ?: return@runCatching null
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ||
+            !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+            cm.allNetworks.any { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true } ||
+            cm.activeNetwork != network) null else network
+    }.getOrNull()
 
     fun getCurrentPrivateDnsMode(context: Context): String {
         if (SparkleBridge.owns(context)) return DNS_MODE_ON

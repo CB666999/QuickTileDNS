@@ -2,6 +2,10 @@ package com.rbn.qtsettings.platform.shortcuts
 
 import android.content.Context
 import android.net.VpnService
+import android.net.Network
+import android.os.SystemClock
+import android.util.Log
+import com.rbn.qtsettings.platform.automation.VpnReleaseGate
 import cc.skysparkle.sparkledns.Blocklist
 import cc.skysparkle.sparkledns.DnsTransport
 import cc.skysparkle.sparkledns.DohVpnService
@@ -45,6 +49,11 @@ object SystemQuickActions {
     internal suspend fun setActiveDnsTransport(
         context: Context, hostname: String, transport: DnsTransport
     ): SystemQuickActionResult {
+        fun fail(stage: String): SystemQuickActionResult {
+            // Fixed categories only: no hostname, URL, profile ID or network address.
+            Log.w("QtDnsSwitch", "stage=$stage transport=$transport")
+            return SystemQuickActionResult.FAILED
+        }
         val actions = dnsActions(context)
         if (!actions.hasPermission()) return SystemQuickActionResult.PERMISSION_MISSING
         val prefs = Prefs(context)
@@ -54,7 +63,7 @@ object SystemQuickActions {
         } ?: return SystemQuickActionResult.INVALID_DNS_HOSTNAME
         val useVpn = transport == DnsTransport.DOH || SparkleBridge.enabled(context)
         if (useVpn && (VpnService.prepare(context) != null || VpnDetectionUtils.isVpnActive(context)))
-            return SystemQuickActionResult.FAILED
+            return fail("vpn-permission-or-foreign-vpn")
 
         // The existing service restores native strict DNS and releases the TUN before
         // a new transport may be committed. Do not edit the live session's preferences.
@@ -63,26 +72,37 @@ object SystemQuickActions {
                 DohVpnService.active.value?.url == candidate.url && prefs.transportChoice(hostname) == transport) {
                 return SystemQuickActionResult.SUCCESS
             }
-            if (!SparkleBridge.stop(context)) return SystemQuickActionResult.FAILED
+            if (!SparkleBridge.stop(context)) return fail("stop")
+            val release = VpnReleaseGate<Network>()
             val stopped = withTimeoutOrNull(30_000L) {
-                while (DohVpnService.startingOrActive || SparkleBridge.requestId(context) != null ||
-                    VpnDetectionUtils.isVpnActive(context)) delay(100)
+                while (true) {
+                    if (SparkleBridge.restoreFailed.value) return@withTimeoutOrNull false
+                    val pending = DohVpnService.startingOrActive || SparkleBridge.requestId(context) != null
+                    if (!useVpn && !pending && !VpnDetectionUtils.isVpnActive(context)) break
+                    val physical = if (pending) null else VpnDetectionUtils.releasedPhysicalDefault(context)
+                    if (release.observe(physical, SystemClock.elapsedRealtime())) break
+                    delay(100)
+                }
                 true
             } == true
-            if (!stopped || SparkleBridge.restoreFailed.value) return SystemQuickActionResult.FAILED
+            if (!stopped || SparkleBridge.restoreFailed.value) return fail("release-or-native-restore")
         }
-        if (!prefs.chooseHostnameTransport(hostname, transport)) return SystemQuickActionResult.FAILED
+        if (!prefs.chooseHostnameTransport(hostname, transport)) return fail("save-transport")
         if (transport == DnsTransport.DOH) {
             SparkleBridge.setEnabled(context, true)
             Blocklist.setEnabled(context, true)
         }
         val result = setActiveDns(context, hostname)
-        if (result != SystemQuickActionResult.SUCCESS || !useVpn) return result
+        if (result != SystemQuickActionResult.SUCCESS) {
+            Log.w("QtDnsSwitch", "stage=apply-provider transport=$transport result=$result")
+            return result
+        }
+        if (!useVpn) return result
         // A queued service start is not a confirmed encrypted connection.
         return if (withTimeoutOrNull(30_000L) {
             while (DohVpnService.active.value?.url != candidate.url) delay(100)
             true
-        } == true) SystemQuickActionResult.SUCCESS else SystemQuickActionResult.FAILED
+        } == true) SystemQuickActionResult.SUCCESS else fail("route-confirmation")
     }
 
     internal suspend fun setActiveProvider(context: Context, target: DnsTarget.Hostname, predefined: Boolean = false): SystemQuickActionResult {
