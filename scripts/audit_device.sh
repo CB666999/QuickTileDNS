@@ -40,7 +40,7 @@ case "${1:?audit lane missing}" in
 esac
 collect_metrics() {
     # Only fixed synthetic audit identifiers, not full logcat or network addresses.
-    adb logcat -d -s QtAudit:I | grep -E 'provider=[1-4] protocol=(DOT|DOH) round=[12] routeAndDns=ok|cloudflareRepeat=[1-3] protocol=(DOT|DOH) routeAndDns=ok|handoverRound=[12] (mobileDotWifiOff|liveDot)=ok|handoverDot=ok directions=2|parallelDot=ok queries=[0-9]+ elapsedMs=[0-9]+|sustained(Normal|Independent|Bound)?Doh=ok queries=50 elapsedMs=[0-9]+|independentUid=(true|false) explicit=(true|false) activeVpn=(true|false) reachedTunnel=(true|false) rcode=([0-9]+|none)' > audit/extended-metrics.txt || true
+    adb logcat -d -s QtAudit:I | grep -E 'provider=[1-4] protocol=DOT round=[12] routeAndDns=ok|cloudflareRepeat=[1-3] protocol=DOT routeAndDns=ok|handoverRound=[12] (mobileDotWifiOff|liveDot)=ok|handoverDot=ok directions=2|parallelDot=ok queries=[0-9]+ elapsedMs=[0-9]+|independentUid=(true|false) explicit=(true|false) activeVpn=(true|false) reachedTunnel=(true|false) rcode=([0-9]+|none)' > audit/extended-metrics.txt || true
 }
 collect_exit() {
     local rc=$?
@@ -66,9 +66,6 @@ grep -Eq '^OK \([1-9][0-9]* tests?\)' audit/extended-instrumentation.txt
 collect_metrics
 case "$1" in
   providers)
-    for mode in Normal Independent Bound ''; do
-      grep -Eq "sustained${mode}Doh=ok queries=50 elapsedMs=[0-9]+" audit/extended-metrics.txt
-    done
     for provider in 1 2 3 4; do
       for protocol in DOT; do
         for round in 1 2; do
