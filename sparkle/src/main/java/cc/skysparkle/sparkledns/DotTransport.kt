@@ -218,13 +218,9 @@ internal class DotBootstrap(
     private val clock: () -> Long = android.os.SystemClock::elapsedRealtime,
     private val lookupOverride: ((ByteArray, Long) -> ByteArray)? = null,
 ) {
-    private val lock = java.util.concurrent.locks.ReentrantLock()
+    private val lock = java.util.concurrent.locks.ReentrantLock(true)
     private val cache = DnsCache(maxEntries = 16, maxBytes = 65536, clock = clock)
     private val networkEpoch = java.util.concurrent.atomic.AtomicLong()
-    private data class RecentFailure(val host: String, val epoch: Long, val until: Long)
-    // Guarded by lock. A rapid failure is shared by all waiters, not repeated
-    // by each queued DNS question and its transport retry.
-    private var recentFailure: RecentFailure? = null
     private val ips = listOf(
         InetAddress.getByAddress(byteArrayOf(9, 9, 9, 9)),
         InetAddress.getByAddress(byteArrayOf(149.toByte(), 112, 112, 112)),
@@ -235,9 +231,9 @@ internal class DotBootstrap(
     fun resolve(host: String, budget: Long): List<InetAddress> {
         if (closed || budget <= 0 || !ResolverCatalog.valid(host)) throw IOException("Invalid DoT bootstrap")
         if (ResolverCatalog.key(host) == "dns.quad9.net") return ips
-        val started = clock()
+        val started = System.nanoTime()
         val query = DnsMessage.buildQuery(host)
-        fun remaining() = (budget - (clock() - started)).coerceAtLeast(0)
+        fun remaining() = (budget - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)).coerceAtLeast(0)
         cache.get(query)?.let { return listAddresses(query, it) }
         val acquired = try {
             lock.tryLock(remaining(), TimeUnit.MILLISECONDS)
@@ -249,26 +245,44 @@ internal class DotBootstrap(
         try {
             if (closed || remaining() <= 0) throw SocketTimeoutException("DoT bootstrap deadline")
             cache.get(query)?.let { return listAddresses(query, it) }
-            val epoch = networkEpoch.get()
-            val name = ResolverCatalog.key(host)
-            if (recentFailure?.let { it.host == name && it.epoch == epoch && clock() < it.until } == true)
-                throw java.net.UnknownHostException("Shared encrypted bootstrap failure")
-            try {
-                val answer = lookupOverride?.invoke(query, remaining()) ?: resolver.query(query, remaining())
-                val addresses = listAddresses(query, answer)
-                if (closed || remaining() <= 0 || networkEpoch.get() != epoch)
-                    throw SocketTimeoutException("DoT bootstrap expired or network changed")
-                recentFailure = null
-                cache.put(query, answer)
-                return addresses
-            } catch (failure: IOException) {
-                if (!closed && networkEpoch.get() == epoch) {
-                    recentFailure = RecentFailure(name, epoch, clock() + 350L)
+            // The leader retries transient failures within the caller's original
+            // deadline. Other lanes await the same result rather than immediately
+            // returning SERVFAIL for every question after one failed handshake.
+            var lastFailure: IOException? = null
+            while (!closed && remaining() > 0) {
+                val epoch = networkEpoch.get()
+                val answer = try {
+                    val attemptBudget = minOf(remaining(), 1300L)
+                    lookupOverride?.invoke(query, attemptBudget) ?: resolver.query(query, attemptBudget)
+                } catch (failure: IOException) {
+                    if (failure is javax.net.ssl.SSLException || Thread.currentThread().isInterrupted)
+                        throw failure
+                    lastFailure = failure
+                    null
                 }
-                // Do not immediately re-enter bootstrap through every data-lane
-                // retry. The next lookup after the short shared gate may retry.
-                if (failure is javax.net.ssl.SSLException) throw failure
-                throw java.net.UnknownHostException("Encrypted bootstrap unavailable").apply { initCause(failure) }
+                if (answer != null && !closed && remaining() > 0 && networkEpoch.get() == epoch) {
+                    if (DnsMessage.rcode(answer) == DnsMessage.RCODE_SERVFAIL) {
+                        lastFailure = IOException("Encrypted bootstrap returned SERVFAIL")
+                    } else {
+                        // An authenticated negative answer is not a transport failure.
+                        val addresses = listAddresses(query, answer)
+                        cache.put(query, answer)
+                        return addresses
+                    }
+                }
+                val pause = minOf(120L, remaining())
+                if (closed || pause <= 0) break
+                try {
+                    Thread.sleep(pause)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw InterruptedIOException("DoT bootstrap interrupted")
+                }
+            }
+            // Timeout stays retryable by the outer DoT transport if its overall
+            // request budget still has time. Never fall back to plaintext DNS.
+            throw SocketTimeoutException("Encrypted bootstrap recovery deadline").apply {
+                lastFailure?.let { initCause(it) }
             }
         } finally { lock.unlock() }
     }

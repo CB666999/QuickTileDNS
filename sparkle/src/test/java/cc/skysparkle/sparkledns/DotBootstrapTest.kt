@@ -51,31 +51,81 @@ class DotBootstrapTest {
         }
     }
 
-    @Test fun failedBootstrapIsSharedAcrossMeasuredBurstAndRecoveryIsImmediateOnNewBearer() {
+    @Test fun transientBootstrapFailureRecoversAllConcurrentRequests() {
         val calls = AtomicInteger()
         val now = AtomicLong(1000)
+        val workers = Executors.newFixedThreadPool(24)
+        val start = CountDownLatch(1)
+        val bootstrap = DotBootstrap({ false }, now::get) { query, budget ->
+            assertTrue(budget in 1L..1300L)
+            if (calls.incrementAndGet() <= 2) throw java.io.IOException("No route")
+            answer(query)
+        }
+        try {
+            val requests = List(164) {
+                workers.submit<String> {
+                    check(start.await(5, TimeUnit.SECONDS))
+                    bootstrap.resolve("resolver.example", 4500).single().hostAddress!!
+                }
+            }
+            start.countDown()
+            requests.forEach { assertEquals("192.0.2.1", it.get(5, TimeUnit.SECONDS)) }
+            assertEquals("Two failed attempts and one shared successful attempt", 3, calls.get())
+        } finally {
+            start.countDown()
+            workers.shutdownNow()
+            bootstrap.shutdown()
+        }
+    }
+
+    @Test fun permanentOutageRemainsBoundedAndNextRequestCanRecover() {
+        val calls = AtomicInteger()
         var available = false
-        val bootstrap = DotBootstrap({ false }, now::get) { query, _ ->
+        val bootstrap = DotBootstrap({ false }, { 1000 }) { query, _ ->
             calls.incrementAndGet()
             if (!available) throw java.io.IOException("No route")
             answer(query)
         }
         try {
-            repeat(164) {
-                assertThrows(java.net.UnknownHostException::class.java) {
-                    bootstrap.resolve("resolver.example", 4500)
-                }
+            val started = System.nanoTime()
+            assertThrows(SocketTimeoutException::class.java) {
+                bootstrap.resolve("resolver.example", 500)
             }
-            assertEquals("One real attempt, not hundreds of failed connections", 1, calls.get())
-            now.addAndGet(351)
-            assertThrows(java.net.UnknownHostException::class.java) {
+            assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) < 1500)
+            assertTrue(calls.get() in 2..6)
+            available = true
+            assertEquals("192.0.2.1", bootstrap.resolve("resolver.example", 4500).single().hostAddress)
+        } finally { bootstrap.shutdown() }
+    }
+
+    @Test fun bearerChangeDuringBootstrapDiscardsOldResultAndRecovers() {
+        val calls = AtomicInteger()
+        lateinit var bootstrap: DotBootstrap
+        bootstrap = DotBootstrap({ false }, { 1000 }) { query, _ ->
+            if (calls.incrementAndGet() == 1) {
+                bootstrap.networkLost()
+                answer(query).apply { this[lastIndex] = 2 }
+            } else answer(query)
+        }
+        try {
+            assertEquals("192.0.2.1", bootstrap.resolve("resolver.example", 4500).single().hostAddress)
+            assertEquals(2, calls.get())
+            assertEquals("192.0.2.1", bootstrap.resolve("resolver.example", 4500).single().hostAddress)
+            assertEquals(2, calls.get())
+        } finally { bootstrap.shutdown() }
+    }
+
+    @Test fun certificateFailureIsNotRetriedOrDowngraded() {
+        val calls = AtomicInteger()
+        val bootstrap = DotBootstrap({ false }, { 1000 }) { _, _ ->
+            calls.incrementAndGet()
+            throw javax.net.ssl.SSLHandshakeException("Untrusted certificate")
+        }
+        try {
+            assertThrows(javax.net.ssl.SSLHandshakeException::class.java) {
                 bootstrap.resolve("resolver.example", 4500)
             }
-            assertEquals(2, calls.get())
-            available = true
-            bootstrap.networkLost()
-            assertEquals("192.0.2.1", bootstrap.resolve("resolver.example", 4500).single().hostAddress)
-            assertEquals(3, calls.get())
+            assertEquals(1, calls.get())
         } finally { bootstrap.shutdown() }
     }
 
