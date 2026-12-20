@@ -163,9 +163,24 @@ class SparkleDnsInstrumentedTest {
             assertEquals("Duplicate START replaced request", request, SparkleBridge.activeRequestId(app))
             assertTrue(DohVpnService.checkSystemRoute())
             assertAuditLocalBlock("first.$domain")
-            assertEquals(SystemQuickActionResult.SUCCESS, kotlinx.coroutines.runBlocking {
-                SystemQuickActions.setActiveProvider(app, native, predefined = true)
-            })
+            // Starting a filtered native hostname from the existing Off state
+            // must not briefly enable global strict DNS on the new VPN.
+            val nativeModes = java.util.Collections.synchronizedList(mutableListOf<String?>())
+            val modeObserver = object : android.database.ContentObserver(android.os.Handler(android.os.Looper.getMainLooper())) {
+                override fun onChange(selfChange: Boolean) {
+                    nativeModes.add(Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
+                }
+            }
+            resolver.registerContentObserver(Settings.Global.getUriFor(PRIVATE_DNS_MODE), false, modeObserver)
+            try {
+                assertEquals("Standalone DoH to filtered DoT", SystemQuickActionResult.SUCCESS,
+                    kotlinx.coroutines.runBlocking { SystemQuickActions.setActiveProvider(app, native, predefined = true) })
+                assertEquals("off", Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
+                assertEquals(native.value, Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER))
+                assertFalse("Filtered DoT startup briefly enabled strict native DNS", nativeModes.contains("hostname"))
+            } finally {
+                resolver.unregisterContentObserver(modeObserver)
+            }
             assertNull(prefs.selectedDohId())
             assertTrue(requireNotNull(DohVpnService.active.value).isDot)
             assertTrue(DohVpnService.checkSystemRoute())
@@ -472,6 +487,9 @@ class SparkleDnsInstrumentedTest {
                 auditIndependentUid(listOf(false), DohVpnService.active.value?.name)?.let { throw it }
                 android.util.Log.i("QtAudit", "handoverRound=${round + 1} liveDoh=ok")
                 apply(wifi)
+                assertNull("Off automation must clear the old selection synchronously", prefs.selectedDohId())
+                assertEquals("Off automation must commit mode synchronously", "off",
+                    Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
                 awaitState("Wi-Fi Off rule did not release VPN") { !DohVpnService.startingOrActive }
                 assertEquals("off", Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
                 assertNull(Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER))
@@ -542,6 +560,7 @@ class SparkleDnsInstrumentedTest {
     // isolated from release code and arbitrary external lookups.
     private fun auditIndependentUid(explicitModes: List<Boolean> = listOf(false, true),
         expectedProvider: String? = null, expectedProtocol: String = "DoH"): AssertionError? {
+        assertTrue("Independent DNS audit requires query recording", QueryLog.recording)
         val testPackage = instrumentation.context.packageName
         var failure: AssertionError? = null
         for (explicit in explicitModes) {
@@ -674,6 +693,7 @@ class SparkleDnsInstrumentedTest {
     /** Uncached parallel DNS through the actual TUN; not through a test-owned
      * DoT client. Each result must be recorded under the selected encrypted provider. */
     private fun assertConcurrentDotQueries(cm: ConnectivityManager, count: Int = 12) {
+        assertTrue("Parallel DoT audit requires query recording", QueryLog.recording)
         val provider = requireNotNull(DohVpnService.active.value)
         assertTrue(provider.isDot)
         val network = requireNotNull(cm.activeNetwork)
@@ -1209,6 +1229,10 @@ class SparkleDnsInstrumentedTest {
         assertTrue("PSS unavailable or exceeded memory guard", base > 0 && peak < 384 * 1024 && peak - base < 96 * 1024)
         assertTrue("CPU budget exceeded", used < 10000)
         if (requireNotNull(DohVpnService.active.value).isDot) {
+            // The one-off wire diagnostic above turned recording off. Restore
+            // it for the independent-UID and parallel assertions; otherwise
+            // a real successful encrypted DNS answer appears to have bypassed.
+            QueryLog.enableRecording(true)
             // Three bursts separated by ordinary traffic, over the same
             // real encrypted tunnel and packet capture.
             val cm = requireNotNull(app.getSystemService(ConnectivityManager::class.java))
@@ -1224,6 +1248,7 @@ class SparkleDnsInstrumentedTest {
                 assertEquals("Long-running DoT changed the VPN", vpnNetwork, cm.activeNetwork)
             }
             android.util.Log.i("QtWeekly", "sustainedDot=ok intervals=50 parallelQueries=36 elapsedMs=${SystemClock.elapsedRealtime() - started}")
+            QueryLog.enableRecording(false)
         }
         java.net.Socket().use { socket ->
             socket.soTimeout = 5000

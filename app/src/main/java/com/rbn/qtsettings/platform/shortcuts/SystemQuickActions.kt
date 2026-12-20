@@ -54,6 +54,7 @@ object SystemQuickActions {
         context: Context, hostname: String, transport: DnsTransport,
         allowInitialStart: Boolean = true, stillCurrent: () -> Boolean = { true }
     ): SystemQuickActionResult = transportSwitchMutex.withLock {
+        if (allowInitialStart) AndroidDnsSystemGateway.cancelPendingSelection()
         switchTransport(context, hostname, transport, allowInitialStart, stillCurrent)
     }
 
