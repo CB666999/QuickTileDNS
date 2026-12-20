@@ -30,10 +30,9 @@ private const val DOH_FIRST_ATTEMPT_MS = 3200L
 // Select the encrypted transport once. No system resolver or protocol downgrade.
 class DohClient(context: Context, provider: DohProvider, protectSocket: (Socket) -> Boolean = { DohVpnService.protectUpdate(it) }) {
     private val appContext = context.applicationContext
-    private val isDot = provider.isDot
     private val transport = lazy<Transport> {
-        if (provider.isDot) DotTransport(provider.name, protectSocket, {
-            bootstrapResolver(appContext, provider.name, protectSocket)
+        if (provider.isDot) DotTransport(provider.name, protectSocket, { budget ->
+            bootstrapResolver(appContext, provider.name, protectSocket, budget)
         }) else OkHttpTransport(appContext, provider, protectSocket)
     }
     private val closed = AtomicBoolean(false)
@@ -52,13 +51,17 @@ class DohClient(context: Context, provider: DohProvider, protectSocket: (Socket)
             release()
             throw IOException("Client closed")
         }
-        val body = if (isDot) queryEncryptedWithRetry(active, message, closed::get) else
-            queryDohWithBudget(active, message, budgetMs - (SystemClock.elapsedRealtime() - started),
-                SystemClock::elapsedRealtime, closed::get)
+        // Both encrypted protocols share the same end-to-end DNS deadline.
+        val body = queryDohWithBudget(active, message, budgetMs - (SystemClock.elapsedRealtime() - started),
+            SystemClock::elapsedRealtime, closed::get)
         if (!DnsMessage.isResponse(body) || message.size < 12 ||
             DnsMessage.question(body) != DnsMessage.question(message)
         ) throw IOException("Invalid DNS response")
         return DnsMessage.withId(body, message)
+    }
+
+    fun onPhysicalNetworkLost() {
+        if (!closed.get() && transport.isInitialized()) transport.value.networkLost()
     }
 
     fun shutdown() {
@@ -78,6 +81,7 @@ internal interface Transport {
     fun query(message: ByteArray, timeoutMs: Long): ByteArray = query(message)
     /** Discard unusable idle connections without changing the configured resolver. */
     fun prepareRetry() = Unit
+    fun networkLost() = Unit
     fun shutdown()
 }
 
@@ -95,7 +99,7 @@ internal fun queryEncryptedWithRetry(active: Transport, message: ByteArray, clos
     }
 }
 
-/** Bound an ordinary DoH lookup and its single retry by one monotonic budget.
+/** Bound an ordinary encrypted lookup and its single retry by one monotonic budget.
  * A late answer must not start another full-length request.
  */
 internal fun queryDohWithBudget(

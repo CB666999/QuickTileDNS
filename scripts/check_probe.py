@@ -96,6 +96,13 @@ def sustained_dns(metrics):
     return summaries
 
 
+def sustained_dot(metrics):
+    match = re.search(r"sustainedDot=ok intervals=50 parallelQueries=36 elapsedMs=(\d+)\b", metrics)
+    if not match or int(match[1]) < 98000:
+        raise ValueError("Missing sustained DoT and concurrent upstream verification")
+    return [f"Sustained DoT: 50 intervals, 36 parallel queries, {match[1]} ms"]
+
+
 def dot_stop_recovery(metrics):
     phases = ("stop", "stop-repeat-1", "stop-repeat-2", "stop-repeat-3")
     results = restored_dns(metrics, phases)
@@ -137,7 +144,7 @@ def report(native_control=False, expected_doh=False, expected_dot=False):
         raise ValueError("Emulator workload exceeded 50 mAh")
     summary = ["IPv4 control exchange OK, no cleartext probe names or IPv6 marker captured",
                *restored_dns(metrics),
-               *(dot_stop_recovery(metrics) if expected_dot else []),
+               *((dot_stop_recovery(metrics) + sustained_dot(metrics)) if expected_dot else []),
                *(sustained_dns(metrics) if expected_doh else []),
                match.group(), "Emulator computed drain (device, mAh): " + estimate[1]]
     if float(estimate[1]) == 0:

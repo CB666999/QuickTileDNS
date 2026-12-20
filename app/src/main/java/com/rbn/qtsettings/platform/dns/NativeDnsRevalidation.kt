@@ -20,7 +20,7 @@ internal class NativeDnsRevalidation(private val startedAt: Long) {
         if (!sameStrictSelection || newSession) return Decision.CANCELLED
         if (physicalDefault && strictValidated && nativeAnswered) return Decision.READY
         if (now - startedAt >= 23_000L) return Decision.EXPIRED
-        if (!physicalDefault || probeInFlight || now - startedAt < 750L || attempts >= 3)
+        if (!physicalDefault || probeInFlight || attempts >= 3)
             return Decision.WAIT
         // Allow a native attempt plus a bounded independent TLS check to finish.
         // Never stack probes or postpone recovery indefinitely.

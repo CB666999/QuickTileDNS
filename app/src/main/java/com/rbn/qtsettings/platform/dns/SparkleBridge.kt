@@ -30,14 +30,17 @@ internal object SparkleBridge {
     private var pendingStopLease: Pair<String?, Boolean>? = null
     private val revalidationHandler by lazy { Handler(Looper.getMainLooper()) }
     private var nativeRevalidation: Runnable? = null
+    private var nativeNetworkObserver: Pair<ConnectivityManager, ConnectivityManager.NetworkCallback>? = null
     private var transportSwitchGeneration = 0L
     private var transportSwitch: Pair<Long, String?>? = null
     private var nativeRecoveryAttempt: NativeRecoveryAttempt? = null
 
     private class NativeRecoveryAttempt(val network: Network) {
+        val evidence = NativeProbeEvidence()
         var signal: CancellationSignal? = null
         var direct: NativeDotProbe? = null
-        var timeout: Runnable? = null
+        var nativeTimeout: Runnable? = null
+        var directTimeout: Runnable? = null
     }
 
     fun resumeAfterBoot(context: Context) {
@@ -151,8 +154,10 @@ internal object SparkleBridge {
     private fun cancelNativeAttempt(attempt: NativeRecoveryAttempt) {
         if (nativeRecoveryAttempt !== attempt) return
         nativeRecoveryAttempt = null
-        attempt.timeout?.let { revalidationHandler.removeCallbacks(it) }
-        attempt.timeout = null
+        attempt.nativeTimeout?.let { revalidationHandler.removeCallbacks(it) }
+        attempt.directTimeout?.let { revalidationHandler.removeCallbacks(it) }
+        attempt.nativeTimeout = null
+        attempt.directTimeout = null
         attempt.signal?.cancel()
         attempt.signal = null
         attempt.direct?.cancel()
@@ -162,6 +167,10 @@ internal object SparkleBridge {
     private fun cancelNativeRevalidation() {
         nativeRevalidation?.let { revalidationHandler.removeCallbacks(it) }
         nativeRevalidation = null
+        nativeNetworkObserver?.let { (manager, callback) ->
+            runCatching { manager.unregisterNetworkCallback(callback) }
+        }
+        nativeNetworkObserver = null
         nativeRecoveryAttempt?.let(::cancelNativeAttempt)
     }
 
@@ -228,32 +237,59 @@ internal object SparkleBridge {
                 .onFailure { android.util.Log.w("SparkleBridge", "physical network revalidation request failed", it) }
         }
 
+        fun resolve(decision: NativeProbeEvidence.Decision) {
+            if (!owned()) {
+                cancelNativeAttempt(attempt)
+                return
+            }
+            when (decision) {
+                NativeProbeEvidence.Decision.WAIT -> return
+                NativeProbeEvidence.Decision.NATIVE_READY -> {
+                    nativeAnswered()
+                    if (!validated()) reportConnectivity(true)
+                }
+                NativeProbeEvidence.Decision.STRICT_REFRESH -> {
+                    // Independent authenticated TLS proved the physical route
+                    // while Android's actual DNS path failed. Refresh *only*
+                    // the existing strict configuration on that same network.
+                    // Never first declare a working connection disconnected,
+                    // which invalidates an otherwise usable network.
+                    notifyNativeDns(app)
+                    if (!validated()) reportConnectivity(true)
+                    android.util.Log.i("QtHandover", "nativeRecovery=refresh-strict elapsedMs=${SystemClock.elapsedRealtime() - started}")
+                }
+                NativeProbeEvidence.Decision.BOTH_FAILED -> {
+                    // DNS failure, even on both paths, does not prove that the
+                    // bearer itself is disconnected. Avoid a false negative
+                    // network hint; keep strict DNS and let Android retry.
+                    if (!strictActive()) notifyNativeDns(app)
+                    android.util.Log.i("QtHandover", "nativeRecovery=both-unavailable elapsedMs=${SystemClock.elapsedRealtime() - started}")
+                }
+            }
+            cancelNativeAttempt(attempt)
+        }
+
         fun directFinished(result: NativeDotProbe.Result) {
             synchronized(SparkleBridge) {
+                if (nativeRecoveryAttempt !== attempt || attempt.direct == null) return
+                attempt.directTimeout?.let { revalidationHandler.removeCallbacks(it) }
+                attempt.directTimeout = null
+                attempt.direct?.cancel()
+                attempt.direct = null
                 if (!owned()) {
                     cancelNativeAttempt(attempt)
                     return
                 }
-                val isValidated = validated()
                 val answered = result == NativeDotProbe.Result.ANSWER
-                // A direct, authenticated DoT response on this exact physical
-                // network proves Internet connectivity without the native
-                // resolver having to work first. It is not proof of native DNS.
-                if (answered && !isValidated) reportConnectivity(true)
-                else if (!answered || !strictActive()) notifyNativeDns(app)
                 android.util.Log.i("QtHandover",
-                    "nativeDotProbe=${if (answered) "answer" else "unavailable"} reason=${result.name.lowercase()} validated=$isValidated elapsedMs=${SystemClock.elapsedRealtime() - started}")
-                cancelNativeAttempt(attempt)
+                    "nativeDotProbe=${if (answered) "answer" else "unavailable"} reason=${result.name.lowercase()} validated=${validated()} elapsedMs=${SystemClock.elapsedRealtime() - started}")
+                resolve(attempt.evidence.directResult(answered))
             }
         }
 
         fun direct() {
             if (!owned()) {
                 cancelNativeAttempt(attempt)
-                return
-            }
-            if (cc.skysparkle.sparkledns.ResolverCatalog.dot(expectedHost) == null) {
-                directFinished(NativeDotProbe.Result.ERROR)
                 return
             }
             val probe = NativeDotProbe(app, network, expectedHost, {
@@ -263,56 +299,49 @@ internal object SparkleBridge {
             })
             attempt.direct = probe
             val timeout = Runnable { directFinished(NativeDotProbe.Result.TIMEOUT) }
-            attempt.timeout = timeout
+            attempt.directTimeout = timeout
             if (revalidationHandler.postDelayed(timeout, 4_000L)) probe.start()
             else directFinished(NativeDotProbe.Result.ERROR)
         }
 
-        fun nativeFinished(answered: Boolean, lookupFailed: Boolean) {
+        fun nativeFinished(answered: Boolean) {
             synchronized(SparkleBridge) {
                 if (nativeRecoveryAttempt !== attempt || attempt.signal == null) return
                 val signal = attempt.signal
                 attempt.signal = null
-                attempt.timeout?.let { revalidationHandler.removeCallbacks(it) }
-                attempt.timeout = null
+                attempt.nativeTimeout?.let { revalidationHandler.removeCallbacks(it) }
+                attempt.nativeTimeout = null
                 signal?.cancel()
                 if (!owned()) {
                     cancelNativeAttempt(attempt)
                     return
                 }
                 val usable = answered && strictActive()
-                val isValidated = validated()
                 android.util.Log.i("QtHandover",
-                    "nativeProbe=${if (usable) "answer" else "unavailable"} validated=$isValidated elapsedMs=${SystemClock.elapsedRealtime() - started}")
-                if (usable) {
-                    nativeAnswered()
-                    // No Settings notification or revalidation when the actual
-                    // native resolver is healthy; it can disturb a working route.
-                    if (!isValidated) reportConnectivity(true)
-                    cancelNativeAttempt(attempt)
-                } else {
-                    // Android may still claim VALIDATED even when its strict
-                    // resolver failed or missed its lookup deadline. Report that failure,
-                    // not a fabricated success. A direct TLS proof can then
-                    // request revalidation even if native DNS is unavailable.
-                    if (lookupFailed && isValidated) reportConnectivity(false)
-                    direct()
-                }
+                    "nativeProbe=${if (usable) "answer" else "unavailable"} validated=${validated()} elapsedMs=${SystemClock.elapsedRealtime() - started}")
+                resolve(attempt.evidence.nativeResult(usable))
             }
         }
 
-        // A system resolver lookup is allowed only on the already-active
-        // strict route. The independent DoT probe does not depend on this flag.
+        // Two independent proofs run concurrently. A successful native query
+        // cancels the TLS diagnostic immediately; the TLS proof can never
+        // substitute for actual Android strict DNS validation.
+        if (cc.skysparkle.sparkledns.ResolverCatalog.dot(expectedHost) == null) {
+            cancelNativeAttempt(attempt)
+            return
+        }
+        direct()
+        if (!owned()) return
         if (!strictActive()) {
-            direct()
+            resolve(attempt.evidence.nativeResult(false))
             return
         }
         val signal = CancellationSignal()
         attempt.signal = signal
-        val timeout = Runnable { nativeFinished(false, true) }
-        attempt.timeout = timeout
+        val timeout = Runnable { nativeFinished(false) }
+        attempt.nativeTimeout = timeout
         if (!revalidationHandler.postDelayed(timeout, 1500L)) {
-            nativeFinished(false, false)
+            nativeFinished(false)
             return
         }
         try {
@@ -322,12 +351,12 @@ internal object SparkleBridge {
                 app.mainExecutor, signal,
                 object : DnsResolver.Callback<List<InetAddress>> {
                     override fun onAnswer(answer: List<InetAddress>, rcode: Int) =
-                        nativeFinished(rcode == 0 || rcode == 3, rcode != 0 && rcode != 3)
-                    override fun onError(error: DnsResolver.DnsException) = nativeFinished(false, true)
+                        nativeFinished(rcode == 0 || rcode == 3)
+                    override fun onError(error: DnsResolver.DnsException) = nativeFinished(false)
                 }
             )
         } catch (_: RuntimeException) {
-            nativeFinished(false, false)
+            nativeFinished(false)
         }
     }
 
@@ -377,7 +406,25 @@ internal object SparkleBridge {
             }
         }
         nativeRevalidation = task
-        if (!revalidationHandler.postDelayed(task, 750L)) nativeRevalidation = null
+        // React to the actual return of the physical default and to Android's
+        // strict-DNS link/validation changes. Periodic checks remain only as a
+        // bounded safety net for devices that miss callbacks.
+        val observer = object : ConnectivityManager.NetworkCallback() {
+            private fun wake() {
+                synchronized(SparkleBridge) {
+                    if (nativeRevalidation !== task) return
+                    revalidationHandler.removeCallbacks(task)
+                    revalidationHandler.post(task)
+                }
+            }
+            override fun onAvailable(network: Network) = wake()
+            override fun onLost(network: Network) = wake()
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = wake()
+            override fun onLinkPropertiesChanged(network: Network, links: android.net.LinkProperties) = wake()
+        }
+        if (runCatching { cm.registerDefaultNetworkCallback(observer, revalidationHandler) }.isSuccess)
+            nativeNetworkObserver = cm to observer
+        if (!revalidationHandler.post(task)) cancelNativeRevalidation()
     }
 
     @Synchronized fun released(context: Context, id: String?) {

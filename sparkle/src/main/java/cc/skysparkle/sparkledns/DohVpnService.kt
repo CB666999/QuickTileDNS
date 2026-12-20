@@ -73,7 +73,6 @@ private const val PRIVATE_DNS_SETTLE_MS = 1800L
 private const val ROUTE_CONFIRMATION_TIMEOUT_MS = 30_000L
 
 // Android's resolver retries after 5 s, so an older lookup no longer has anyone waiting for it
-private const val QUEUE_TIMEOUT_MS = 5000L
 internal const val DOH_QUEUE_CAPACITY = 64
 internal fun createDnsExecutor(isDoh: Boolean) = java.util.concurrent.ThreadPoolExecutor(
     WORKERS, WORKERS, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
@@ -945,7 +944,12 @@ private class Session(
     }
 
     // Ordinary connections stay live across both resolver and physical handovers.
-    fun resetForwarding() { tcp.reset(); udp.reset() }
+    fun resetForwarding() {
+        tcp.reset(); udp.reset()
+        // A proven physical loss invalidates persistent DoT sockets, while
+        // keeping the verified TUN and the selected encrypted resolver.
+        resolver.client.onPhysicalNetworkLost()
+    }
 
     // stop() closes the write end, which wakes the reader at once.
     private val wakeup = ParcelFileDescriptor.createPipe()
@@ -1172,7 +1176,6 @@ private class Session(
         if (!current(generation)) return null
         val resolverName = generation.provider.name
         val protocol = generation.provider.protocolName
-        val isDoh = generation.isDoh
         val question = DnsMessage.question(message)
         val uid = -1
         val start = SystemClock.elapsedRealtime()
@@ -1182,8 +1185,7 @@ private class Session(
         }
         val unavailable = when {
             !Blocklist.ready.value || Blocklist.damaged.value -> DnsFailure.FILTER_UNAVAILABLE
-            isDoh && remainingDohBudget(queued, start) == 0L -> DnsFailure.DEADLINE
-            !isDoh && start - queued > QUEUE_TIMEOUT_MS -> DnsFailure.DEADLINE
+            remainingDohBudget(queued, start) == 0L -> DnsFailure.DEADLINE
             else -> null
         }
         if (unavailable != null) {
@@ -1202,8 +1204,8 @@ private class Session(
         }
         var status = QueryStatus.OK
         val answer = try {
-            val budget = if (isDoh) remainingDohBudget(queued, SystemClock.elapsedRealtime()) else DOH_REQUEST_BUDGET_MS
-            if (isDoh && budget == 0L) throw java.net.SocketTimeoutException("DNS budget exhausted")
+            val budget = remainingDohBudget(queued, SystemClock.elapsedRealtime())
+            if (budget == 0L) throw java.net.SocketTimeoutException("DNS budget exhausted")
             if (!current(generation)) return null
             generation.client.query(message, budget).also {
                 if (DnsMessage.rcode(it) == DnsMessage.RCODE_SERVFAIL) status = QueryStatus.FAILED

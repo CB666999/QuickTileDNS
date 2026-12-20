@@ -44,6 +44,16 @@ class ProbeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             dot_stop_recovery("\n".join(lines).replace("elapsedMs=9038", "elapsedMs=30001"))
 
+    def test_sustained_dot_requires_duration_and_all_parallel_queries(self):
+        from check_probe import sustained_dot
+        self.assertIn("50 intervals, 36 parallel queries", sustained_dot(
+            "sustainedDot=ok intervals=50 parallelQueries=36 elapsedMs=99000")[0])
+        for bad in ("", "sustainedDot=ok intervals=49 parallelQueries=36 elapsedMs=99000",
+                    "sustainedDot=ok intervals=50 parallelQueries=35 elapsedMs=99000",
+                    "sustainedDot=ok intervals=50 parallelQueries=36 elapsedMs=97999"):
+            with self.assertRaises(ValueError):
+                sustained_dot(bad)
+
     def test_sustained_doh_requires_independent_and_bound_for_all_queries(self):
         from check_probe import sustained_dns
         lines = [f"sustained{mode}Doh=ok queries=50 elapsedMs=113000"

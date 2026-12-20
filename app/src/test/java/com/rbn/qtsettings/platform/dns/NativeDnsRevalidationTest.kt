@@ -11,6 +11,14 @@ class NativeDnsRevalidationTest {
         same: Boolean = true, newSession: Boolean = false
     ) = next(time, same, newSession, physical, validated, nativeAnswered, inFlight)
 
+    @Test fun probeStartsOnActualPhysicalRouteWithoutFixedSettleDelay() {
+        val p = NativeDnsRevalidation(0)
+        assertEquals(Decision.WAIT, p.at(0, physical = false))
+        assertEquals(Decision.PROBE, p.at(101, physical = true))
+        assertEquals(Decision.WAIT, p.at(102, inFlight = true))
+        assertEquals(Decision.READY, p.at(180, validated = true, nativeAnswered = true))
+    }
+
     @Test fun delayedDefaultRouteThenStrictRecovery() {
         val p = NativeDnsRevalidation(0)
         assertEquals(Decision.WAIT, p.at(100, physical = false))
@@ -24,7 +32,7 @@ class NativeDnsRevalidationTest {
 
     @Test fun failedProbeIsRetriedWithoutUnboundedPolling() {
         val p = NativeDnsRevalidation(0)
-        assertEquals(Decision.WAIT, p.at(749))
+        assertEquals(Decision.WAIT, p.at(749, physical = false))
         assertEquals(Decision.PROBE, p.at(750))
         assertEquals(Decision.WAIT, p.at(6_749))
         assertEquals(Decision.PROBE, p.at(6_750))
