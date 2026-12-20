@@ -1031,6 +1031,44 @@ class SparkleDnsInstrumentedTest {
         fail("No uncached strict DNS answer after $phase within 30 seconds (attempts=$attempt)")
     }
 
+    /** Reproduce the 164-query mobile leak-test burst, including distinct
+     * uncached questions and retransmissions. Every reply must reach its own
+     * original transaction ID without SERVFAIL or a replacement VPN. */
+    private fun assertMeasuredDotBurst(dns: InetAddress) {
+        val count = 164
+        val nonce = java.util.UUID.randomUUID().toString()
+        val started = SystemClock.elapsedRealtime()
+        DatagramSocket().use { socket ->
+            socket.receiveBufferSize = 512 * 1024
+            socket.soTimeout = 8_000
+            socket.connect(dns, 53)
+            val remaining = (0 until count).toMutableSet()
+            val expected = HashMap<Int, DnsMessage.Question>()
+            repeat(count) { index ->
+                val label = if (index % 4 == 0) "shared" else index.toString()
+                val packet = DnsMessage.buildQuery("qt-upstream-burst-$label-$nonce.example.org")
+                packet[0] = (index ushr 8).toByte()
+                packet[1] = index.toByte()
+                expected[index] = requireNotNull(DnsMessage.question(packet))
+                socket.send(DatagramPacket(packet, packet.size))
+            }
+            while (remaining.isNotEmpty()) {
+                val left = (8_000L - (SystemClock.elapsedRealtime() - started)).coerceAtLeast(1L)
+                socket.soTimeout = left.toInt()
+                val reply = DatagramPacket(ByteArray(4096), 4096)
+                socket.receive(reply)
+                assertTrue("Short burst reply", reply.length >= 12)
+                val bytes = reply.data.copyOf(reply.length)
+                val id = ((bytes[0].toInt() and 255) shl 8) or (bytes[1].toInt() and 255)
+                assertTrue("Unexpected or duplicate burst reply ID $id", remaining.remove(id))
+                assertEquals(expected[id], DnsMessage.question(bytes))
+                assertTrue("DoT burst failed ID $id rcode=${DnsMessage.rcode(bytes)}",
+                    DnsMessage.rcode(bytes) in listOf(0, 3))
+            }
+        }
+        android.util.Log.i("QtWeekly", "measuredDotBurst=ok queries=$count elapsedMs=${SystemClock.elapsedRealtime() - started}")
+    }
+
     private fun weeklyProbe(dns: InetAddress, domain: String, sustainedNetwork: ConnectivityManager? = null): AssertionError? {
         // Real emulator-to-host traffic proves that IPv4 works and the capture is live.
         java.net.Socket().use { socket ->
@@ -1131,6 +1169,7 @@ class SparkleDnsInstrumentedTest {
             // it for the independent-UID and parallel assertions; otherwise
             // a real successful encrypted DNS answer appears to have bypassed.
             QueryLog.enableRecording(true)
+            assertMeasuredDotBurst(dns)
             // Three bursts separated by ordinary traffic, over the same
             // real encrypted tunnel and packet capture.
             val cm = requireNotNull(app.getSystemService(ConnectivityManager::class.java))

@@ -40,7 +40,7 @@ internal class DotConnectionSlots<T : Any>(slots: List<T>) {
  * No sharing of requests on a single stream, protocol downgrade or plain DNS.
  * A single wall-clock budget covers the slot, bootstrap, handshake and reply.
  */
-internal const val DOT_CONNECTION_LANES = 8
+internal const val DOT_CONNECTION_LANES = 24
 
 internal class DotTransport(
     private val host: String,

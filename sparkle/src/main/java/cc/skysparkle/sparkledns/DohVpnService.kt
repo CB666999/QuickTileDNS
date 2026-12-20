@@ -74,13 +74,14 @@ private const val ROUTE_CONFIRMATION_TIMEOUT_MS = 30_000L
 
 // Android's resolver retries after 5 s, so an older lookup no longer has anyone waiting for it
 internal const val DOH_QUEUE_CAPACITY = 64
+internal const val DOT_QUEUE_CAPACITY = 160
 internal fun createDnsExecutor(isDoh: Boolean) = java.util.concurrent.ThreadPoolExecutor(
     if (isDoh) WORKERS else DOT_CONNECTION_LANES, if (isDoh) WORKERS else DOT_CONNECTION_LANES,
     0L, java.util.concurrent.TimeUnit.MILLISECONDS,
-    java.util.concurrent.ArrayBlockingQueue<Runnable>(DOH_QUEUE_CAPACITY)
+    java.util.concurrent.ArrayBlockingQueue<Runnable>(if (isDoh) DOH_QUEUE_CAPACITY else DOT_QUEUE_CAPACITY)
 )
 // Local DNS decisions never wait behind slow HTTPS/TLS requests.
-internal const val LOCAL_DNS_QUEUE_CAPACITY = 128
+internal const val LOCAL_DNS_QUEUE_CAPACITY = 256
 internal fun createLocalDnsExecutor() = java.util.concurrent.ThreadPoolExecutor(
     2, 2, 30L, java.util.concurrent.TimeUnit.SECONDS,
     java.util.concurrent.ArrayBlockingQueue<Runnable>(LOCAL_DNS_QUEUE_CAPACITY)
@@ -949,6 +950,7 @@ private class Session(
         val pool = createDnsExecutor(isDoh)
         val localPool = createLocalDnsExecutor()
         val cache = DnsCache()
+        val pendingUdp = DnsInflight<PendingUdp>()
         val healthy = OrderedResolverHealth<DnsHealth>()
         val probeGate = ResolverProbeGate()
         val failureTimes = java.util.concurrent.ConcurrentHashMap<DnsFailure, Long>()
@@ -958,6 +960,7 @@ private class Session(
         fun retire() {
             localPool.shutdownNow()
             pool.shutdownNow()
+            pendingUdp.clear()
             closer.execute {
                 runCatching { dnsTcp.close() }
                 runCatching { client.shutdown() }
@@ -1237,13 +1240,53 @@ private class Session(
                 } else {
                     if (remainingDohBudget(queued, SystemClock.elapsedRealtime()) == 0L) {
                         rejected("QUEUE_DEADLINE")
-                    } else try {
-                        generation.pool.execute {
-                            // Recheck local policy after waiting: rules and cache can
-                            // change while the upstream workers are occupied.
-                            resolveDns(generation, query.payload, queued)?.let { write(query, it, generation) }
+                    } else {
+                        // Only the first identical ordinary DNS question occupies a
+                        // worker/queue slot. Followers retain their own packet/ID.
+                        val batch = generation.pendingUdp.join(ordinaryDnsWireKey(query.payload), PendingUdp(query, queued))
+                            ?: return@execute
+                        fun complete(answer: ByteArray?, upstream: Boolean = false) {
+                            val followers = generation.pendingUdp.complete(batch)
+                            if (!current(generation)) return
+                            answer?.let { write(query, it, generation) }
+                            for (follower in followers) {
+                                if (!current(generation)) break
+                                val message = follower.packet.payload
+                                val localNow = localReply(generation, message, follower.queued)
+                                if (localNow != null) {
+                                    localNow.answer?.let { write(follower.packet, it, generation) }
+                                } else if (answer != null && upstream &&
+                                    remainingDohBudget(follower.queued, SystemClock.elapsedRealtime()) > 0) {
+                                    val elapsed = SystemClock.elapsedRealtime() - follower.queued
+                                    val rcode = DnsMessage.rcode(answer)
+                                    val status = if (rcode == DnsMessage.RCODE_SERVFAIL) QueryStatus.FAILED else QueryStatus.OK
+                                    DnsDiagnosis.detail(generation.provider.protocolName, "local-dns", "COALESCED", elapsed)
+                                    QueryLog.record(DnsMessage.question(message), status,
+                                        elapsed.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), -1, rcode,
+                                        generation.provider.name, generation.provider.protocolName)
+                                    write(follower.packet, answer, generation)
+                                } else {
+                                    localFailure(generation, message, follower.queued,
+                                        if (remainingDohBudget(follower.queued, SystemClock.elapsedRealtime()) == 0L)
+                                            "COALESCED_DEADLINE" else "COALESCED_UNAVAILABLE")
+                                        ?.let { write(follower.packet, it, generation) }
+                                }
+                            }
                         }
-                    } catch (_: RejectedExecutionException) { rejected("UPSTREAM_QUEUE_FULL") }
+                        try {
+                            generation.pool.execute {
+                                var answer: ByteArray? = null
+                                var upstream = false
+                                try {
+                                    // Recheck local policy after waiting, including
+                                    // updated filters and the generation's cache.
+                                    answer = resolveDns(generation, query.payload, queued) { upstream = true }
+                                } finally { complete(answer, upstream) }
+                            }
+                        } catch (_: RejectedExecutionException) {
+                            complete(localFailure(generation, query.payload, queued, "UPSTREAM_QUEUE_FULL"))
+                        }
+                    }
                 }
             }
         } catch (_: RejectedExecutionException) { rejected("LOCAL_QUEUE_FULL") }
@@ -1262,6 +1305,7 @@ private class Session(
         return DnsMessage.servfail(message)
     }
 
+    data class PendingUdp(val packet: UdpPacket, val queued: Long)
     private data class LocalReply(val answer: ByteArray?)
 
     /** Null means an upstream lookup is necessary; LocalReply(null) means drop. */
@@ -1288,7 +1332,8 @@ private class Session(
         return null
     }
 
-    private fun resolveDns(generation: ResolverGeneration, message: ByteArray, queued: Long): ByteArray? {
+    private fun resolveDns(generation: ResolverGeneration, message: ByteArray, queued: Long,
+        fromUpstream: () -> Unit = {}): ByteArray? {
         if (!current(generation)) return null
         localReply(generation, message, queued)?.let { return it.answer }
         val question = DnsMessage.question(message)
@@ -1303,6 +1348,7 @@ private class Session(
         var status = QueryStatus.OK
         val answer = try {
             generation.client.query(message, budget).also {
+                fromUpstream()
                 if (DnsMessage.rcode(it) == DnsMessage.RCODE_SERVFAIL) {
                     status = QueryStatus.FAILED
                     DnsDiagnosis.detail(protocol, "upstream-dns", "SERVER_FAILURE", SystemClock.elapsedRealtime() - start)
