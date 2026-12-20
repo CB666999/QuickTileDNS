@@ -65,10 +65,28 @@ private enum class DnsFailure(val description: String) {
     DEADLINE("DNS-Zeitlimit erreicht"),
     FILTER_UNAVAILABLE("Filterlisten nicht verfügbar"),
     UPSTREAM("Verschlüsselter DNS-Server nicht erreichbar"),
-    SERVER_FAILURE("DNS-Serverfehler")
+    SERVER_FAILURE("DNS-Serverfehler"),
+    TLS_FAILURE("DNS-TLS-Prüfung fehlgeschlagen")
 }
 
 private data class DnsHealth(val ok: Boolean, val reason: DnsFailure?)
+
+internal class DnsRecoveryBackoff {
+    private var next = 5000L
+    fun delay(): Long = next.also { next = (next * 2).coerceAtMost(60_000L) }
+    fun reset() { next = 5000L }
+}
+
+// Called under the output lock. A single transient write failure is tolerated;
+// repeated failures indicate a live-looking TUN that is no longer returning replies.
+internal class TunWriteFailures(private val limit: Int = 3) {
+    private var failures = 0
+    fun success() { failures = 0 }
+    fun failed(): Boolean {
+        failures = (failures + 1).coerceAtMost(limit)
+        return failures >= limit
+    }
+}
 // Overdue blocklists: first look shortly after connecting, then every few hours
 private const val FIRST_UPDATE_CHECK_MS = 60_000L
 private const val UPDATE_CHECK_MS = 3 * 60 * 60 * 1000L
@@ -140,6 +158,9 @@ class DohVpnService : VpnService() {
     private var recovery: RouteRecovery? = null
     private var routeDeadline: Runnable? = null
     private var routeProvider: DohProvider? = null
+    private val dnsBackoff = DnsRecoveryBackoff()
+    private var dnsRecoveryTask: Runnable? = null
+    private var dnsRecoveryInFlight: Session? = null
     private var sessionId: String? = null
     @Volatile private var session: Session? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -206,6 +227,8 @@ class DohVpnService : VpnService() {
 
     private fun clearMonitor() {
         routeRevision++
+        cancelDnsRecovery()
+        dnsRecoveryInFlight = null
         readerRetry?.let { mainHandler.removeCallbacks(it) }
         readerRetry = null
         routeDeadline?.let { mainHandler.removeCallbacks(it) }
@@ -227,6 +250,38 @@ class DohVpnService : VpnService() {
         strictMonitor = null
         physicalMonitor?.let { runCatching { getSystemService(android.net.ConnectivityManager::class.java)?.unregisterNetworkCallback(it) } }
         physicalMonitor = null
+    }
+
+    private fun cancelDnsRecovery() {
+        dnsRecoveryTask?.let { mainHandler.removeCallbacks(it) }
+        dnsRecoveryTask = null
+        dnsBackoff.reset()
+    }
+
+    /** Recover upstream-only failures without replacing the TUN or changing the
+     * selected encryption/protocol. One outstanding probe and bounded backoff.
+     * Do not turn queue saturation or unavailable filters into extra network load. */
+    private fun scheduleDnsRecovery(source: Session) {
+        if (dnsRecoveryTask != null || dnsRecoveryInFlight != null ||
+            session !== source || active.value == null || !source.needsUpstreamRecovery()) return
+        val task = Runnable {
+            dnsRecoveryTask = null
+            if (session !== source || active.value == null || !source.needsUpstreamRecovery()) return@Runnable
+            dnsRecoveryInFlight = source
+            Thread({
+                try { source.recoverUpstream() } finally {
+                    mainHandler.post {
+                        if (dnsRecoveryInFlight === source) {
+                            dnsRecoveryInFlight = null
+                            if (session === source && active.value != null && source.needsUpstreamRecovery())
+                                scheduleDnsRecovery(source)
+                        }
+                    }
+                }
+            }, "sparkle-dns-recovery").start()
+        }
+        dnsRecoveryTask = task
+        mainHandler.postDelayed(task, dnsBackoff.delay())
     }
 
     private fun rejectRoute(strict: Boolean) {
@@ -332,6 +387,7 @@ class DohVpnService : VpnService() {
         ) { ok ->
             if (!ok) {
                 _active.value = null
+                cancelDnsRecovery()
                 _routeConflict.value = strict
                 armRouteDeadline()
                 updateStatus(if (strict) "VPN aktiv · Filterweg unbestätigt · Kompatibilitätsmodus prüfen"
@@ -477,9 +533,10 @@ class DohVpnService : VpnService() {
             Session(tun, provider.name, provider.protocolName, DohClient(this, provider) { socket -> protect(socket) },
                 { socket -> protect(socket) }, { socket -> protect(socket) }, ::onSessionFailed) { source, ok, reason ->
                 mainHandler.post {
-                    if (source === session && active.value != null) {
+                    if (source === session && active.value != null && source.healthIsCurrent(ok, reason)) {
                         updateStatus(if (ok) "${provider.name} · ${provider.protocolName} verbunden"
                             else "${reason?.description ?: "DNS nicht erreichbar"} · kein DNS-Ersatz")
+                        if (source.needsUpstreamRecovery()) scheduleDnsRecovery(source) else cancelDnsRecovery()
                     }
                 }
             }
@@ -699,7 +756,9 @@ private class Session(
     private val udp = Ipv4UdpForwarder(protectUdp, ::emit)
     private val tcp = Ipv4TcpForwarder(protectTcp, ::emit) { _, _ -> null }
     private val dnsTcp = Ipv4TcpForwarder(protectTcp, ::emit, maxFlows = 16) { _, query -> resolveDns(query, SystemClock.elapsedRealtime()) }
-    fun resetForwarding() { tcp.reset(); dnsTcp.reset(); udp.reset() }
+    // DNS-over-TCP terminates locally in this TUN, not on the old physical
+    // bearer. Keep its flow alive across a physical handover.
+    fun resetForwarding() { tcp.reset(); udp.reset() }
 
     // stop() closes the write end, which wakes the reader at once. Otherwise the reader would have
     // to wake up on a timer to notice that the session ended, also while the device sleeps.
@@ -707,6 +766,28 @@ private class Session(
     private val reader = Thread(::readLoop, "tun-reader")
 
     private val healthy = java.util.concurrent.atomic.AtomicReference<DnsHealth?>(null)
+    private val failureNotified = AtomicBoolean(false)
+    private val writeFailures = TunWriteFailures()
+
+    fun healthIsCurrent(ok: Boolean, reason: DnsFailure?) = healthy.get() == DnsHealth(ok, reason)
+
+    fun needsUpstreamRecovery(): Boolean = alive.get() && when (healthy.get()?.reason) {
+        DnsFailure.UPSTREAM, DnsFailure.SERVER_FAILURE, DnsFailure.DEADLINE -> true
+        else -> false
+    }
+
+    fun recoverUpstream() {
+        val expected = healthy.get() ?: return
+        if (!needsUpstreamRecovery() || pool.queue.isNotEmpty() ||
+            !Blocklist.ready.value || Blocklist.damaged.value) return
+        val result = probeResult()
+        // Do not overwrite a newer successful lookup, or resurrect an old
+        // session, with the result of a slow background health probe.
+        if (alive.get() && healthy.compareAndSet(expected, result)) {
+            Log.i(TAG, "DNS automatic recovery ok=${result.ok}")
+            report(this, result.ok, result.reason)
+        }
+    }
     private val failureTimes = java.util.concurrent.ConcurrentHashMap<DnsFailure, Long>()
     private fun health(ok: Boolean, reason: DnsFailure? = null, forceReport: Boolean = false) {
         val state = DnsHealth(ok, reason)
@@ -755,14 +836,25 @@ private class Session(
         } finally { probes.remove(name) }
     }
 
+    private fun probeResult(): DnsHealth = try {
+        val reply = doh.query(DnsMessage.buildQuery("example.org"))
+        if (DnsMessage.rcode(reply) == 0) DnsHealth(true, null)
+        else DnsHealth(false, DnsFailure.SERVER_FAILURE)
+    } catch (failure: Exception) {
+        DnsHealth(false, failureReason(failure))
+    }
+
+    private fun failureReason(failure: Exception) = when (failure) {
+        is javax.net.ssl.SSLException -> DnsFailure.TLS_FAILURE
+        is java.io.InterruptedIOException -> DnsFailure.DEADLINE
+        else -> DnsFailure.UPSTREAM
+    }
+
     fun probe(forceReport: Boolean = false): Boolean {
         if (!alive.get()) return false
-        val ok = runCatching {
-            val reply = doh.query(DnsMessage.buildQuery("example.org"))
-            DnsMessage.rcode(reply) == 0
-        }.getOrDefault(false)
-        health(ok, if (ok) null else DnsFailure.UPSTREAM, forceReport)
-        return ok
+        val result = probeResult()
+        health(result.ok, result.reason, forceReport)
+        return result.ok
     }
 
     fun start() = reader.start()
@@ -853,8 +945,8 @@ private class Session(
 
     // stop() closes the tunnel, which also ends the loop; only an unexpected end is a failure
     private fun readerFailed(cause: Throwable?) {
-        if (!alive.get()) return
-        Log.e(TAG, "Tunnel reader stopped", cause)
+        if (!alive.get() || !failureNotified.compareAndSet(false, true)) return
+        Log.e(TAG, "Tunnel I/O unavailable", cause)
         onFailure(this)
     }
 
@@ -919,8 +1011,7 @@ private class Session(
                 cache.put(message, it)
             }
         } catch (failure: Exception) {
-            val reason = if (failure is java.io.InterruptedIOException) DnsFailure.DEADLINE else DnsFailure.UPSTREAM
-            health(false, reason)
+            health(false, failureReason(failure))
             status = QueryStatus.FAILED
             DnsMessage.servfail(message)
         }
@@ -939,11 +1030,24 @@ private class Session(
 
     private fun emit(packet: ByteArray) {
         if (!alive.get()) return
-        try {
-            synchronized(output) { output.write(packet) }
-        } catch (e: IOException) {
-            // Expected while the session is being stopped
-            if (alive.get()) Log.w(TAG, "Cannot write an answer to the tunnel", e)
+        var failure: IOException? = null
+        var restart = false
+        synchronized(output) {
+            if (!alive.get()) return
+            try {
+                output.write(packet)
+                writeFailures.success()
+            } catch (e: IOException) {
+                if (alive.get()) {
+                    failure = e
+                    restart = writeFailures.failed()
+                }
+            }
+        }
+        // Never start teardown while holding the TUN output lock.
+        failure?.let {
+            if (restart) readerFailed(it)
+            else Log.w(TAG, "Cannot write an answer to the tunnel", it)
         }
     }
 }

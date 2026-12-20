@@ -27,6 +27,9 @@ for root in (app, sparkle):
             check(item.get(android+'exported') == 'false', 'Private component exposed ' + name)
     for path in (root/'java').rglob('*.kt'):
         code = path.read_text()
+        # The VPN-owning UID must never issue an unbound raw resolver request.
+        check('DnsResolver' not in code or not re.search(r'\.\s*(?:rawQuery|query)\s*\(\s*null\s*,', code),
+              'Review unbound raw DNS request in ' + str(path))
         for pattern in (r'github_pat_[A-Za-z0-9_]{20}', r'ghp_[A-Za-z0-9]{30}', r'BEGIN .*PRIVATE KEY',
                         r'\.hostnameVerifier\s*[{(]', r'\.setDefaultSSLSocketFactory\('):
             check(not re.search(pattern, code), 'Review credential or TLS policy in ' + str(path))

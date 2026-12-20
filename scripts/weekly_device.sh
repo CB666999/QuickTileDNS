@@ -53,7 +53,7 @@ cleanup() {
   adb logcat -d -s DnsResolver:I resolv:I SkysparkleDNS:I >audit/transport.txt
   adb logcat -d -s QtWeekly:I >audit/metrics.txt
   # Only synthetic recovery metrics, not raw resolver logs or packet captures.
-  grep -E 'strictDns=(baseline|stop|client-loss) |sustained(Normal)?Doh=ok queries=50 elapsedMs=[0-9]+' audit/metrics.txt || true
+  grep -E 'strictDns=(baseline|stop|client-loss) |sustained(Normal|Independent|Bound)?Doh=ok queries=50 elapsedMs=[0-9]+' audit/metrics.txt || true
   # Only fixed handover event names, a boolean and elapsed milliseconds.
   adb logcat -d -s QtHandover:I | grep -E 'nativeSettingStrict=(true|false) elapsedMs=[0-9]+|tunCloseReturned elapsedMs=[0-9]+|nativeRevalidation=(refresh|ready|cancelled|expired) attempts=[0-9]+ elapsedMs=[0-9]+' || true
   adb shell dumpsys meminfo "$package" >audit/meminfo.txt

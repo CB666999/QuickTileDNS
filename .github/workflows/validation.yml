@@ -292,7 +292,7 @@ jobs:
         if: always()
         working-directory: baseline
         run: |
-          grep -E 'sustained(Normal)?Doh=ok queries=50 elapsedMs=[0-9]+' audit/metrics.txt || true
+          grep -E 'sustained(Normal|Independent|Bound)?Doh=ok queries=50 elapsedMs=[0-9]+' audit/metrics.txt || true
           python3 ../scripts/check_probe.py doh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()

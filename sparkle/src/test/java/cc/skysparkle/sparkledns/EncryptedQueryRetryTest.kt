@@ -49,6 +49,21 @@ class EncryptedQueryRetryTest {
         assertEquals(1, transport.calls)
         assertEquals(1, transport.resets)
     }
+    @Test fun staleConcurrentFailureCannotRetireReplacementPool() {
+        class Pool
+        val evicted = mutableListOf<Pool>()
+        val generations = ConnectionGenerations({ Pool() }, { pool -> evicted.add(pool); Unit })
+        val first = generations.acquire()
+        generations.rotateIfCurrent(first)
+        val fresh = generations.acquire()
+        repeat(15) { generations.rotateIfCurrent(first) }
+        assertSame(fresh, generations.acquire())
+        assertEquals(listOf(first), evicted)
+        generations.rotateIfCurrent(fresh)
+        assertNotSame(fresh, generations.acquire())
+        assertEquals(listOf(first, fresh), evicted)
+    }
+
     @Test fun rotatedGenerationIsNeverReacquiredEvenWhileOldCallIsRunning() {
         class Pool
         val evicted = mutableListOf<Pool>()

@@ -86,7 +86,17 @@ def restored_dns(metrics, phases=("baseline", "stop", "client-loss")):
     return results
 
 
-def report(native_control=False):
+def sustained_dns(metrics):
+    summaries = []
+    for mode in ("Normal", "Independent", "Bound", ""):
+        match = re.search(rf"sustained{mode}Doh=ok queries=50 elapsedMs=(\d+)\b", metrics)
+        if not match or int(match[1]) < 98000:
+            raise ValueError(f"Missing sustained DoH verification: {mode or 'all'}")
+        summaries.append(f"Sustained DoH {mode or 'all'}: 50 queries, {match[1]} ms")
+    return summaries
+
+
+def report(native_control=False, expected_doh=False):
     capture = Path("/tmp/quicktile.pcap").read_bytes()
     print("Capture bytes:", len(capture), "control markers:", capture.count(b"qt-control-"))
     # Count synthetic cleartext indicators even when an earlier failing device
@@ -118,6 +128,7 @@ def report(native_control=False):
         raise ValueError("Emulator workload exceeded 50 mAh")
     summary = ["IPv4 control exchange OK, no cleartext probe names or IPv6 marker captured",
                *restored_dns(metrics),
+               *(sustained_dns(metrics) if expected_doh else []),
                match.group(), "Emulator computed drain (device, mAh): " + estimate[1]]
     if float(estimate[1]) == 0:
         summary.append("No measurable emulator energy estimate. Use process CPU and wake-lock data as proxies.")
@@ -127,4 +138,4 @@ def report(native_control=False):
 
 if __name__ == "__main__":
     import sys
-    report(native_control=sys.argv[1:] == ["native"])
+    report(native_control=sys.argv[1:] == ["native"], expected_doh=sys.argv[1:] == ["doh"])

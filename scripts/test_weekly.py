@@ -33,6 +33,20 @@ class DependencyTests(unittest.TestCase):
 
 
 class ProbeTests(unittest.TestCase):
+    def test_sustained_doh_requires_independent_and_bound_for_all_queries(self):
+        from check_probe import sustained_dns
+        lines = [f"sustained{mode}Doh=ok queries=50 elapsedMs=113000"
+                 for mode in ("Normal", "Independent", "Bound", "")]
+        self.assertEqual(len(sustained_dns("\n".join(lines))), 4)
+        for index in range(len(lines)):
+            with self.assertRaises(ValueError):
+                sustained_dns("\n".join(lines[:index] + lines[index + 1:]))
+        for metric in ("queries=49", "elapsedMs=97999"):
+            invalid = lines.copy()
+            invalid[1] = invalid[1].replace("queries=50" if metric.startswith("queries") else "elapsedMs=113000", metric)
+            with self.assertRaises(ValueError):
+                sustained_dns("\n".join(invalid))
+
     def test_strict_dns_must_answer_after_both_recovery_paths(self):
         from check_probe import restored_dns
         base = "strictDns=baseline uncachedA=ok elapsedMs=90 attempts=1"

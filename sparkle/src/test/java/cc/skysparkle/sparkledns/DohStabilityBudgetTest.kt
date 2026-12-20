@@ -94,6 +94,27 @@ class DohStabilityBudgetTest {
         }
     }
 
+    @Test fun recoveryBackoffIsBoundedAndResetsAfterSuccess() {
+        val backoff = DnsRecoveryBackoff()
+        assertEquals(listOf(5000L, 10000L, 20000L, 40000L, 60000L, 60000L),
+            List(6) { backoff.delay() })
+        backoff.reset()
+        assertEquals(5000L, backoff.delay())
+    }
+
+    @Test fun tunWriteFailureRequiresConsecutiveFailuresAndSuccessResetsCount() {
+        val gate = TunWriteFailures()
+        assertFalse(gate.failed())
+        assertFalse(gate.failed())
+        gate.success()
+        assertFalse(gate.failed())
+        assertFalse(gate.failed())
+        assertTrue(gate.failed())
+        assertTrue(gate.failed())
+        gate.success()
+        assertFalse(gate.failed())
+    }
+
     @Test fun onlyVerifiedFilterSnapshotWithExactEnabledSetCanSurviveRefreshFailure() {
         val previous = setOf("a", "b")
         assertTrue(mayRetainFilterSnapshot(true, false, previous, previous))

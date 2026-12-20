@@ -378,6 +378,7 @@ class SparkleDnsInstrumentedTest {
                 }
                 assertTrue(DohVpnService.checkSystemRoute())
                 assertAuditLocalBlock("mobile-$round.$domain")
+                val liveVpn = requireNotNull(cm.activeNetwork)
                 assertNull(Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER))
                 // Move to Wi-Fi while the tunnel is still running, then apply
                 // the Wi-Fi Off rule. Confirm there is no stale VPN route.
@@ -387,6 +388,15 @@ class SparkleDnsInstrumentedTest {
                 releaseCellular()
                 shell("svc data disable")
                 awaitPhysical(NetworkCapabilities.TRANSPORT_WIFI, NetworkCapabilities.TRANSPORT_CELLULAR)
+                // Check the still-running tunnel across the actual bearer switch,
+                // before changing the Wi-Fi rule to Off.
+                awaitState("DoH route not recovered on Wi-Fi") {
+                    cm.activeNetwork == liveVpn && DohVpnService.active.value != null &&
+                        DohVpnService.checkSystemRoute()
+                }
+                assertAuditLocalBlock("wifi-live-$round.$domain")
+                auditIndependentUid(listOf(false), DohVpnService.active.value?.name)?.let { throw it }
+                android.util.Log.i("QtAudit", "handoverRound=${round + 1} liveDoh=ok")
                 apply(wifi)
                 awaitState("Wi-Fi Off rule did not release VPN") { !DohVpnService.startingOrActive }
                 assertEquals("off", Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
@@ -414,10 +424,11 @@ class SparkleDnsInstrumentedTest {
     // The test APK receiver runs in its own application UID, not the VPN owner's
     // instrumentation UID. Shell-only permission and synthetic names keep this diagnostic
     // isolated from release code and arbitrary external lookups.
-    private fun auditIndependentUid(): AssertionError? {
+    private fun auditIndependentUid(explicitModes: List<Boolean> = listOf(false, true),
+        expectedProvider: String? = null): AssertionError? {
         val testPackage = instrumentation.context.packageName
         var failure: AssertionError? = null
-        for (explicit in listOf(false, true)) {
+        for (explicit in explicitModes) {
             val name = "qt-upstream-${java.util.UUID.randomUUID()}.example.org"
             val command = "am broadcast -n $testPackage/com.rbn.qtsettings.IndependentDnsAuditReceiver " +
                 "--es domain $name --ez explicit $explicit"
@@ -431,7 +442,7 @@ class SparkleDnsInstrumentedTest {
             val activeVpn = result.contains("activeVpn=true")
             fun reachedTunnel(): Boolean = QueryLog.snapshot().any {
                 it.domain == name && it.type == DnsResolver.TYPE_A && it.status == QueryStatus.OK &&
-                    it.protocol.equals("DoH", true)
+                    it.protocol.equals("DoH", true) && (expectedProvider == null || it.resolver == expectedProvider)
             }
             val deadline = SystemClock.elapsedRealtime() + 2000
             while (independent && activeVpn && !reachedTunnel() &&
@@ -446,8 +457,11 @@ class SparkleDnsInstrumentedTest {
         return failure
     }
 
-    /** Exercise both Android resolver APIs for longer than the reported 73-second issue.
-     * A raw API failure remains a hard gate, but must not prevent measuring normal DNS stability.
+    /** Exercise ordinary DNS, the VPN owner's explicitly bound resolver, and the same
+     * raw API with default routing from an independent application UID. The owner
+     * is privileged to bypass its own VPN; a null Network in that process gave
+     * cleartext egress even on 2.5.16. Never send that unbound owner query in
+     * production. Independent default routing is mandatory and covered by PCAP.
      * Each name is unique and synthetic; no profile details or DNS data are published.
      */
     private fun sustainedDohAudit(cm: ConnectivityManager, localDomain: String): AssertionError? {
@@ -469,13 +483,12 @@ class SparkleDnsInstrumentedTest {
             "type=${it.type},status=${it.status},rcode=${it.rcode}," +
                 "providerMatches=${it.resolver == provider.name},doh=${it.protocol.equals("DoH", true)}"
         }.ifEmpty { "no tunnel log entry" }
-        fun queryOn(network: android.net.Network?, domain: String,
-            flags: Int = DnsResolver.FLAG_NO_CACHE_LOOKUP or DnsResolver.FLAG_NO_CACHE_STORE): Int {
+        fun queryOn(network: android.net.Network, domain: String): Int {
             val result = CompletableFuture<Int>()
             val cancel = android.os.CancellationSignal()
             try {
                 DnsResolver.getInstance().query(
-                    network, domain, DnsResolver.TYPE_A, flags,
+                    network, domain, DnsResolver.TYPE_A, DnsResolver.FLAG_NO_CACHE_LOOKUP or DnsResolver.FLAG_NO_CACHE_STORE,
                     Executor { it.run() }, cancel, object : DnsResolver.Callback<List<InetAddress>> {
                         override fun onAnswer(answer: List<InetAddress>, rcode: Int) { result.complete(rcode) }
                         override fun onError(error: DnsResolver.DnsException) { result.completeExceptionally(error) }
@@ -500,47 +513,44 @@ class SparkleDnsInstrumentedTest {
         QueryLog.enableRecording(true)
         val start = SystemClock.elapsedRealtime()
         var rawFailure: AssertionError? = null
+        var independentPasses = 0
+        var boundPasses = 0
         for (index in 0 until 50) {
             val scheduled = start + index * 2000L
             val remaining = scheduled - SystemClock.elapsedRealtime()
             if (remaining > 0) SystemClock.sleep(remaining)
             assertRoute()
             checkNormal()
-            // Once already proven to leak, do not keep sending additional raw probes outside
-            // the VPN. Retain the first hard failure and finish the ordinary 98-second audit.
-            if (rawFailure == null || index == 49) {
-                val rawName = name()
-                val raw = runCatching { queryOn(null, rawName) }
-                try {
-                    assertTrue("Unexpected raw DNS response $index", raw.getOrNull()?.let { it in listOf(0, 3) } == true)
-                    awaitState("Raw system DNS query $index did not reach selected encrypted resolver") {
-                        reachedDoh(rawName)
-                    }
-                } catch (failure: AssertionError) {
-                    val boundName = name()
-                    val boundRcode = runCatching { queryOn(network, boundName) }.getOrNull()
-                    val emptyFlagName = name()
-                    val emptyFlagRcode = runCatching { queryOn(null, emptyFlagName, 0) }.getOrNull()
-                    val processBound = cm.boundNetworkForProcess
-                    val diagnostic = "rawIndex=$index defaultRcode=${raw.getOrNull()} defaultLog=${summary(rawName)}; " +
-                        "defaultNoFlagsRcode=$emptyFlagRcode defaultNoFlagsLog=${summary(emptyFlagName)}; " +
-                        "processBound=${processBound != null}, processBoundVpn=${processBound == network}; " +
-                        "boundRcode=$boundRcode boundLog=${summary(boundName)}; " +
-                        "activeVpn=${cm.activeNetwork == network}, routeProbe=${DohVpnService.checkSystemRoute()}"
-                    android.util.Log.e("QtAudit", diagnostic)
-                    if (rawFailure == null) rawFailure = AssertionError(diagnostic, failure)
-                }
+            val boundName = name()
+            val bound = runCatching { queryOn(network, boundName) }
+            try {
+                assertTrue("Unexpected explicitly bound DNS response $index", bound.getOrNull()?.let { it in listOf(0, 3) } == true)
+                awaitState("Bound DNS query $index did not reach selected encrypted resolver") { reachedDoh(boundName) }
+                boundPasses++
+            } catch (failure: AssertionError) {
+                val diagnostic = "boundIndex=$index rcode=${bound.getOrNull()} log=${summary(boundName)}"
+                android.util.Log.e("QtAudit", diagnostic)
+                if (rawFailure == null) rawFailure = AssertionError(diagnostic, failure)
+            }
+            // Each default-network query comes from a distinct application UID.
+            // Stop additional raw probes after an actual failure, but finish ordinary
+            // and explicit-network DNS checks to preserve the diagnostic evidence.
+            if (rawFailure == null) {
+                val failure = auditIndependentUid(listOf(false), provider.name)
+                if (failure == null) independentPasses++ else rawFailure = failure
             }
             assertRoute()
             if (index % 10 == 0) assertAuditLocalBlock("sustained-$index.$localDomain")
         }
         val elapsed = SystemClock.elapsedRealtime() - start
         assertTrue("Sustained DNS test was too short", elapsed >= 98_000)
-        android.util.Log.i("QtAudit", "sustainedNormalDoh=ok queries=50 elapsedMs=$elapsed")
-        android.util.Log.i("QtWeekly", "sustainedNormalDoh=ok queries=50 elapsedMs=$elapsed")
-        if (rawFailure == null) {
-            android.util.Log.i("QtAudit", "sustainedDoh=ok queries=50 elapsedMs=$elapsed")
-            android.util.Log.i("QtWeekly", "sustainedDoh=ok queries=50 elapsedMs=$elapsed")
+        for (tag in listOf("QtAudit", "QtWeekly")) {
+            android.util.Log.i(tag, "sustainedNormalDoh=ok queries=50 elapsedMs=$elapsed")
+            android.util.Log.i(tag, "sustainedIndependentDoh=${if (independentPasses == 50) "ok" else "failed"} queries=$independentPasses elapsedMs=$elapsed")
+            android.util.Log.i(tag, "sustainedBoundDoh=${if (boundPasses == 50) "ok" else "failed"} queries=$boundPasses elapsedMs=$elapsed")
+            if (rawFailure == null && independentPasses == 50 && boundPasses == 50) {
+                android.util.Log.i(tag, "sustainedDoh=ok queries=50 elapsedMs=$elapsed")
+            }
         }
         return rawFailure
     }

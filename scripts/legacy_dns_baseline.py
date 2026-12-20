@@ -5,7 +5,7 @@ path = Path("app/src/androidTest/java/com/rbn/qtsettings/SparkleDnsInstrumentedT
 legacy = Path("baseline") / path
 current = path.read_text()
 old = legacy.read_text()
-start = current.index("    /** Exercise both Android resolver APIs")
+start = current.index("    private fun auditIndependentUid(")
 end = current.index("    @Test fun emulatorFullRoutingLocalDnsAndRestore()", start)
 helpers = current[start:end]
 anchor = "    @Test fun emulatorFullRoutingLocalDnsAndRestore()"
@@ -23,4 +23,14 @@ old = old.replace(signature, "    private fun weeklyProbe(dns: InetAddress, doma
 old = old.replace(control, "        val sustainedFailure = sustainedNetwork?.let { sustainedDohAudit(it, domain) }\n" + control)
 old = old.replace(finish, finish.replace("\n    }\n}", "\n        return sustainedFailure\n    }\n}"))
 legacy.write_text(old)
-print("Legacy 2.5.16: only instrumented test source modified")
+# The separate application UID receiver belongs only to the test APK.
+from shutil import copyfile
+for path in (
+    Path("app/src/androidTest/AndroidManifest.xml"),
+    Path("app/src/androidTest/java/com/rbn/qtsettings/IndependentDnsAuditReceiver.java"),
+):
+    destination = Path("baseline") / path
+    assert not destination.exists(), f"Unexpected legacy test source: {destination}"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    copyfile(path, destination)
+print("Legacy 2.5.16: only test sources modified")

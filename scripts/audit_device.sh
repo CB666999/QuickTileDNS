@@ -40,11 +40,12 @@ case "${1:?audit lane missing}" in
 esac
 collect_metrics() {
     # Only fixed synthetic audit identifiers, not full logcat or network addresses.
-    adb logcat -d -s QtAudit:I | grep -E 'provider=[1-4] protocol=(DOT|DOH) round=[12] routeAndDns=ok|handoverRound=[12] mobileDohWifiOff=ok|sustained(Normal)?Doh=ok queries=50 elapsedMs=[0-9]+|independentUid=(true|false) explicit=(true|false) activeVpn=(true|false) reachedTunnel=(true|false) rcode=([0-9]+|none)' > audit/extended-metrics.txt || true
+    adb logcat -d -s QtAudit:I | grep -E 'provider=[1-4] protocol=(DOT|DOH) round=[12] routeAndDns=ok|handoverRound=[12] (mobileDohWifiOff|liveDoh)=ok|sustained(Normal|Independent|Bound)?Doh=ok queries=50 elapsedMs=[0-9]+|independentUid=(true|false) explicit=(true|false) activeVpn=(true|false) reachedTunnel=(true|false) rcode=([0-9]+|none)' > audit/extended-metrics.txt || true
 }
 collect_exit() {
     local rc=$?
     collect_metrics
+    cat audit/extended-metrics.txt || true
     if (( rc != 0 )); then
         # These are disposable emulators; record system crashes and routing state
         # before the runner destroys the device. Never convert failures to passes.
@@ -61,7 +62,9 @@ grep -Eq '^OK \([1-9][0-9]* tests?\)' audit/extended-instrumentation.txt
 collect_metrics
 case "$1" in
   providers)
-    grep -Eq 'sustainedDoh=ok queries=50 elapsedMs=[0-9]+' audit/extended-metrics.txt
+    for mode in Normal Independent Bound ''; do
+      grep -Eq "sustained${mode}Doh=ok queries=50 elapsedMs=[0-9]+" audit/extended-metrics.txt
+    done
     for provider in 1 2 3 4; do
       for protocol in DOT DOH; do
         for round in 1 2; do
@@ -73,6 +76,7 @@ case "$1" in
   handover)
     for round in 1 2; do
       grep -Fq "handoverRound=$round mobileDohWifiOff=ok" audit/extended-metrics.txt
+      grep -Fq "handoverRound=$round liveDoh=ok" audit/extended-metrics.txt
     done
     ;;
 esac

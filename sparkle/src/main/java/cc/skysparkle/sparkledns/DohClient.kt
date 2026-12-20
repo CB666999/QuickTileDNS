@@ -141,6 +141,12 @@ internal class ConnectionGenerations<T : Any>(
         evictIdle(old)
     }
 
+    /** Concurrent failed calls from the same retired pool must not continually
+     * replace a fresh, healthy pool while other lookups are reconnecting. */
+    @Synchronized fun rotateIfCurrent(used: T) {
+        if (used === current) rotate()
+    }
+
     @Synchronized fun finished(used: T) {
         if (used !== current) evictIdle(used)
     }
@@ -206,7 +212,8 @@ private class OkHttpTransport(context: Context, private val provider: DohProvide
         connectivity != null && runCatching { connectivity.registerDefaultNetworkCallback(networkCallback) }.isSuccess
 
     private val physicalCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) { generations.rotate() }
+        // Registration replays existing networks, and availability of another
+        // physical transport does not invalidate working authenticated sockets.
         override fun onLost(network: Network) { generations.rotate() }
     }
     private val watchingPhysical = connectivity != null && runCatching {
@@ -244,14 +251,22 @@ private class OkHttpTransport(context: Context, private val provider: DohProvide
                 if (source.buffer.size > MAX_DNS_SIZE) throw IOException("Response too large")
                 return source.buffer.readByteArray()
             }
+        } catch (failure: IOException) {
+            // Rotate the particular generation that failed, at most once.
+            // Other in-flight requests can complete, but their stale failures
+            // cannot churn the newly created pool. TLS and bootstrap errors
+            // still propagate without an immediate retry or downgrade.
+            if (failure !is javax.net.ssl.SSLException && failure !is UnknownHostException) {
+                generations.rotateIfCurrent(generation)
+            }
+            throw failure
         } finally {
             generations.finished(generation)
         }
     }
 
-    override fun prepareRetry() {
-        generations.rotate()
-    }
+    // query() already retired the failed generation before the retry.
+    override fun prepareRetry() = Unit
 
     override fun shutdown() {
         if (watchingNetwork) runCatching { connectivity?.unregisterNetworkCallback(networkCallback) }
