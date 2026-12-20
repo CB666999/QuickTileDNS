@@ -460,7 +460,7 @@ class DohVpnService : VpnService() {
                 // UDP connect selects the source address without transmitting a packet.
                 val routed = hasLocalRoute() && runCatching {
                     DatagramSocket().use { socket ->
-                        socket.connect(InetAddress.getByName(DNS_ADDRESS), 53)
+                        socket.connect(InetAddress.getByAddress(byteArrayOf(10, 111, 222.toByte(), 2)), 53)
                         socket.localAddress.hostAddress == TUN_ADDRESS
                     }
                 }.getOrDefault(false)
