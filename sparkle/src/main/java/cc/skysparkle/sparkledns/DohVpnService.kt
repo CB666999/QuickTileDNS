@@ -361,7 +361,10 @@ class DohVpnService : VpnService() {
             cm?.registerDefaultNetworkCallback(callback, mainHandler)
             strictMonitor = callback
             val physical = object : android.net.ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: android.net.Network) { if (current()) next.resetForwarding() }
+                // Registration replays every already-available physical network, and a
+                // secondary transport becoming available does not invalidate established
+                // sockets. Only a physical loss requires recycling the forwarding state.
+                // New protected connections can use the current route without a global reset.
                 override fun onLost(network: android.net.Network) { if (current()) next.resetForwarding() }
             }
             cm?.registerNetworkCallback(android.net.NetworkRequest.Builder()

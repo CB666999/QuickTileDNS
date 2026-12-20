@@ -176,8 +176,10 @@ class SparkleDnsInstrumentedTest {
             assertEquals(named, AndroidDnsSystemGateway(app).read())
             assertTrue(DohVpnService.checkSystemRoute())
             assertAuditLocalBlock("third.$domain")
-            val sustainedFailure = if (InstrumentationRegistry.getArguments().getString("extendedAudit") == "true")
-                sustainedDohAudit(cm, domain) else null
+            val sustainedFailure = if (InstrumentationRegistry.getArguments().getString("extendedAudit") == "true") {
+                auditIndependentUid()
+                sustainedDohAudit(cm, domain)
+            } else null
             assertEquals(SystemQuickActionResult.SUCCESS, SystemQuickActions.setDnsMode(app, "off"))
             assertEquals("Off must be committed before returning success", "off",
                 Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
@@ -381,6 +383,29 @@ class SparkleDnsInstrumentedTest {
             shell("svc data enable")
             shell("svc wifi enable")
             shell("appops set ${app.packageName} ACTIVATE_VPN default")
+        }
+    }
+
+    // The test APK receiver runs in its own application UID, not the VPN owner's
+    // instrumentation UID. Shell-only permission and synthetic names keep this diagnostic
+    // isolated from release code and arbitrary external lookups.
+    private fun auditIndependentUid() {
+        val testPackage = instrumentation.context.packageName
+        for (explicit in listOf(false, true)) {
+            val name = "qt-upstream-${java.util.UUID.randomUUID()}.example.org"
+            val command = "am broadcast -n $testPackage/com.rbn.qtsettings.IndependentDnsAuditReceiver " +
+                "--es domain $name --ez explicit $explicit"
+            val result = runCatching {
+                ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand(command))
+                    .bufferedReader().use { it.readText().trim().replace('\n', ' ') }
+            }.getOrElse { "receiver unavailable: ${it.javaClass.simpleName}" }
+            val uid = Regex("uid=(\\d+)").find(result)?.groupValues?.get(1)?.toIntOrNull()
+            val independent = uid != null && uid != android.os.Process.myUid()
+            val reachedTunnel = QueryLog.snapshot().any {
+                it.domain == name && it.type == DnsResolver.TYPE_A && it.status == QueryStatus.OK &&
+                    it.protocol.equals("DoH", true)
+            }
+            android.util.Log.i("QtAudit", "independentUid=$independent explicit=$explicit reachedTunnel=$reachedTunnel result=$result")
         }
     }
 
