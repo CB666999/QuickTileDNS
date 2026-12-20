@@ -91,11 +91,13 @@ class SparkleDnsInstrumentedTest {
             val localDomain = "qt-local-lane-${java.util.UUID.randomUUID()}.example.org"
             Blocklist.ensureLoaded(app)
             val recordingBeforeBurst = QueryLog.recording
+            val filteringBeforeBurst = Blocklist.enabled.value
             try {
+                Blocklist.setEnabled(app, true)
                 assertTrue(Blocklist.addCustom(app, localDomain))
                 QueryLog.enableRecording(true)
                 val route = requireNotNull(cm.activeNetwork)
-                val localDns = InetAddress.getByAddress(byteArrayOf(10, 111, 222, 2))
+                val localDns = InetAddress.getByAddress(byteArrayOf(10, 111, 222.toByte(), 2))
                 DatagramSocket().use { socket ->
                     socket.connect(localDns, 53)
                     repeat(32) {
@@ -107,6 +109,7 @@ class SparkleDnsInstrumentedTest {
                 }
             } finally {
                 Blocklist.removeCustom(app, localDomain)
+                Blocklist.setEnabled(app, filteringBeforeBurst)
                 QueryLog.enableRecording(recordingBeforeBurst)
             }
             assertEquals("off", Settings.Global.getString(resolver, PRIVATE_DNS_MODE))
