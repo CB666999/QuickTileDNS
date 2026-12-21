@@ -53,6 +53,42 @@ class DotLaneRecoveryTest {
         }
     }
 
+    @Test fun bootstrapRetiresAtItsOwnIdleLimitWithoutChangingNormalLanes() {
+        var now = 0L
+        val bootstrap = DotLane({ false }, DOT_BOOTSTRAP_MAX_IDLE_MS) { now }
+        val normal = DotLane({ false }) { now }
+        val sockets = listOf(tls(), tls())
+        try {
+            for ((lane, socket) in listOf(bootstrap, normal).zip(sockets)) {
+                val token = Any()
+                lane.begin(token)
+                lane.attach(token, socket)
+                lane.finish(token, true)
+            }
+            val warm = Any()
+            now = DOT_BOOTSTRAP_MAX_IDLE_MS - 1
+            bootstrap.begin(warm)
+            assertSame(sockets[0], bootstrap.select(warm, false).cached)
+            // Simulate the same lease waiting on the socket without a successful reply.
+            now++
+            val retired = bootstrap.select(warm, false)
+            assertEquals("IDLE_EXPIRED", retired.reason)
+            assertSame(sockets[0], retired.retired)
+            assertNull(retired.cached)
+            retired.retired!!.close()
+            bootstrap.ensure(warm)
+            bootstrap.finish(warm, false)
+            val token = Any()
+            normal.begin(token)
+            assertSame(sockets[1], normal.select(token, false).cached)
+            normal.finish(token, true)
+        } finally {
+            bootstrap.detach()?.close()
+            normal.detach()?.close()
+            sockets.forEach { it.close() }
+        }
+    }
+
     @Test fun retryOnDifferentIdleLaneForcesFreshSocketWithoutClosingOtherActiveLane() {
         val first = DotLane({ false }) { 1000L }
         val second = DotLane({ false }) { 1000L }

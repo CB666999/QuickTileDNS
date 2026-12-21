@@ -1296,6 +1296,8 @@ private class Session(
                                     val rcode = DnsMessage.rcode(answer)
                                     val status = if (rcode == DnsMessage.RCODE_SERVFAIL) QueryStatus.FAILED else QueryStatus.OK
                                     DnsDiagnosis.detail(generation.provider.protocolName, "local-dns", "COALESCED", elapsed)
+                                    if (status == QueryStatus.FAILED)
+                                        DnsDiagnosis.servfail(generation.provider.protocolName, "COALESCED", DnsMessage.question(message), answer)
                                     QueryLog.record(DnsMessage.question(message), status,
                                         elapsed.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), -1, rcode,
                                         generation.provider.name, generation.provider.protocolName)
@@ -1378,6 +1380,7 @@ private class Session(
         }
         generation.serverFailures.get(message)?.let {
             DnsDiagnosis.detail(protocol, "upstream-dns", "SERVFAIL_CACHE_HIT")
+            DnsDiagnosis.servfail(protocol, "CACHE", question, it)
             QueryLog.record(question, QueryStatus.FAILED, 0, -1, DnsMessage.RCODE_SERVFAIL,
                 generation.provider.name, protocol)
             return LocalReply(it)
@@ -1405,6 +1408,7 @@ private class Session(
                 if (DnsMessage.rcode(it) == DnsMessage.RCODE_SERVFAIL) {
                     status = QueryStatus.FAILED
                     DnsDiagnosis.detail(protocol, "upstream-dns", "SERVER_FAILURE", SystemClock.elapsedRealtime() - start)
+                    DnsDiagnosis.servfail(protocol, "UPSTREAM", question, it)
                     if (current(generation)) {
                         generation.serverFailures.put(message, it)
                         checkServerFailure(generation)

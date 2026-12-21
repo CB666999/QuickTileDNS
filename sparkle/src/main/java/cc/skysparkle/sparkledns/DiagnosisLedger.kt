@@ -11,11 +11,14 @@ internal class DiagnosisLedger(val startedAt: Long, val durationMs: Long, val wa
     data class Snapshot(val elapsed: Long, val dot: Counts, val doh: Counts, val events: List<Event>,
         val dropped: Long, val probeOk: Long, val probeFailed: Long, val probeSkipped: Long,
         val firstBattery: Int?, val lastBattery: Int?, val longestFailure: Long, val failureOpen: Boolean,
-        val samples: Long, val maxSampleGap: Long, val details: Map<String, Long>)
+        val samples: Long, val maxSampleGap: Long, val details: Map<String, Long>,
+        val servfailReplies: Map<String, Long>)
 
     private val counts = mutableMapOf("DoT" to Counts(), "DoH" to Counts())
     private val events = ArrayDeque<Event>()
     private val details = linkedMapOf<String, Long>()
+    // Fixed source and cause labels, independent of the general detail cap.
+    private val servfailReplies = linkedMapOf<String, Long>()
     private var dropped = 0L
     private var probeOk = 0L
     private var probeFailed = 0L
@@ -62,6 +65,12 @@ internal class DiagnosisLedger(val startedAt: Long, val durationMs: Long, val wa
         val bucket = if (key in details || details.size < 256) key else "other"
         details[bucket] = (details[bucket] ?: 0L) + 1
         append(now, kind, "$protocol:$code", duration)
+    }
+
+    @Synchronized fun servfail(now: Long, protocol: String, source: String, cause: String) {
+        if (!accepts(now)) return
+        val key = "$protocol:$source:$cause"
+        servfailReplies[key] = (servfailReplies[key] ?: 0L) + 1
     }
 
     @Synchronized fun health(now: Long, protocol: String, reason: String?) {
@@ -120,6 +129,6 @@ internal class DiagnosisLedger(val startedAt: Long, val durationMs: Long, val wa
         val openSpan = failureSince?.let { (startedAt + elapsed - it).coerceAtLeast(0) } ?: 0L
         return Snapshot(elapsed, counts.getValue("DoT"), counts.getValue("DoH"), events.toList(),
             dropped, probeOk, probeFailed, probeSkipped, firstBattery, lastBattery,
-            maxOf(longestFailure, openSpan), failureSince != null, samples, maxSampleGap, details.toMap())
+            maxOf(longestFailure, openSpan), failureSince != null, samples, maxSampleGap, details.toMap(), servfailReplies.toMap())
     }
 }

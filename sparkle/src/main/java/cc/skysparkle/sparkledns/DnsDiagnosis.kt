@@ -33,6 +33,7 @@ internal fun diagnosisFailureGroup(name: String): String {
     fun within(domain: String) = host == domain || host.endsWith(".$domain")
     return diagnosisServiceGroup(name) ?: when {
         within("dnsleaktest.org") || within("dnsleaktest.com") -> "LEAK_TEST"
+        within("dnscheck.tools") -> "DNSCHECK_TEST"
         within("nextdns.io") -> "NEXTDNS"
         else -> "OTHER"
     }
@@ -181,6 +182,9 @@ object DnsDiagnosis {
     internal fun detail(protocol: String, kind: String, code: String, duration: Long? = null) {
         session?.let { it.detail(now(), protocol, kind, code, duration) }
     }
+    internal fun servfail(protocol: String, source: String, question: DnsMessage.Question?, response: ByteArray) {
+        session?.let { it.servfail(now(), protocol, source, servfailCause(question?.name.orEmpty(), response)) }
+    }
     internal fun health(protocol: String, reason: String?) {
         session?.let { it.health(now(), protocol, reason) }
     }
@@ -222,7 +226,7 @@ object DnsDiagnosis {
             events.put(JSONObject().put("offset_ms", it.offsetMs).put("kind", it.kind)
                 .put("detail", it.detail).put("duration_ms", it.durationMs ?: JSONObject.NULL))
         }
-        return JSONObject().put("schema", 2).put("app_version", "2.6.11")
+        return JSONObject().put("schema", 2).put("app_version", "2.6.12")
             .put("state", status).put("complete", status == "completed")
             .put("started_epoch_ms", ledger.wallStart).put("planned_ms", ledger.durationMs).put("elapsed_ms", data.elapsed)
             .put("dot", counts(data.dot)).put("doh", counts(data.doh))
@@ -231,8 +235,9 @@ object DnsDiagnosis {
             .put("longest_observed_resolver_failure_ms", data.longestFailure).put("resolver_failure_open", data.failureOpen)
             .put("battery_start_percent", data.firstBattery ?: JSONObject.NULL).put("battery_last_percent", data.lastBattery ?: JSONObject.NULL)
             .put("environment_samples", data.samples).put("max_sample_gap_ms", data.maxSampleGap)
-            .put("events_dropped", data.dropped).put("details", JSONObject(data.details)).put("events", events)
-            .put("limitations", "VPN resolver observations, not independent leak/IPv6 proof. Native DNS measured only during existing revalidation. Probe tests encrypted upstream, not complete Android DNS path. Android may suspend monitoring. Battery is whole-device charge. Resolver timing includes local queue wait; details distinguish local errors and transport phases.").toString(2)
+            .put("events_dropped", data.dropped).put("details", JSONObject(data.details))
+            .put("servfail_replies", JSONObject(data.servfailReplies)).put("events", events)
+            .put("limitations", "VPN resolver observations, not independent leak/IPv6 proof. Native DNS measured only during existing revalidation. Probe tests encrypted upstream, not complete Android DNS path. Android may suspend monitoring. Battery is whole-device charge. Resolver timing includes local queue wait; details distinguish local errors and transport phases. Failed counts include actual negative SERVFAIL replies, including intentional DNSSEC tests; servfail_replies separates upstream, cached and coalesced replies by test intent and reported EDE reason. No EDE means the precise cause is unknown.").toString(2)
     }
 
     /** TXT export is a readable summary followed by the same chronological evidence as JSON. */
@@ -243,7 +248,7 @@ object DnsDiagnosis {
             for (key in listOf("state", "planned_ms", "elapsed_ms", "dot", "doh", "encrypted_probes_ok",
                 "encrypted_probes_failed", "encrypted_probes_skipped", "longest_observed_resolver_failure_ms",
                 "resolver_failure_open", "battery_start_percent", "battery_last_percent", "environment_samples",
-                "max_sample_gap_ms", "events_dropped", "details", "limitations")) appendLine("$key: ${r.opt(key)}")
+                "max_sample_gap_ms", "events_dropped", "details", "servfail_replies", "limitations")) appendLine("$key: ${r.opt(key)}")
             appendLine("Ereignisse (Millisekunden seit Testbeginn):")
             val entries = r.getJSONArray("events")
             for (i in 0 until entries.length()) {

@@ -58,6 +58,9 @@ internal const val DOT_CONNECTION_LANES = 24
 // Conservative idle reuse limit. Check lazily on the next query; no wakeup,
 // keepalive or extra DNS traffic merely to keep old connections alive.
 internal const val DOT_MAX_IDLE_MS = 30_000L
+// Bootstrap endpoints closed otherwise healthy sockets after ~19–26 seconds.
+// A separate conservative limit preserves the normal resolver's warm lanes.
+internal const val DOT_BOOTSTRAP_MAX_IDLE_MS = 10_000L
 
 internal data class DotLaneSelection(
     val cached: SSLSocket? = null,
@@ -72,6 +75,7 @@ internal data class DotLaneSelection(
  * Deadline and network-loss callbacks may invalidate it concurrently. */
 internal class DotLane(
     private val closed: () -> Boolean,
+    private val idleLimitMs: Long = DOT_MAX_IDLE_MS,
     private val clock: () -> Long = android.os.SystemClock::elapsedRealtime,
 ) {
     private var socket: Socket? = null
@@ -102,7 +106,7 @@ internal class DotLane(
             forceFresh -> "RETRY_FRESH"
             old !is SSLSocket || old.isClosed || old.isInputShutdown || old.isOutputShutdown -> "NOT_REUSABLE"
             idle == null -> "NOT_REUSABLE"
-            idle >= DOT_MAX_IDLE_MS -> "IDLE_EXPIRED"
+            idle >= idleLimitMs -> "IDLE_EXPIRED"
             else -> null
         }
         if (reason == null) return DotLaneSelection(cached = old as SSLSocket, idleMs = idle, ageMs = age)
@@ -187,11 +191,12 @@ internal class DotTransport(
     private val port: Int = 853,
     private val diagnosticStage: String = "transport",
     laneCount: Int = DOT_CONNECTION_LANES,
+    idleLimitMs: Long = DOT_MAX_IDLE_MS,
 ) : Transport {
     override val lastProtocol = "DoT"
     @Volatile private var closed = false
     private val next = AtomicInteger()
-    private val lanes = List(laneCount) { DotLane({ closed }) }
+    private val lanes = List(laneCount) { DotLane({ closed }, idleLimitMs) }
     private val slots = DotConnectionSlots(lanes)
     private val handover = Any()
 
@@ -351,7 +356,8 @@ internal class DotBootstrap(
         InetAddress.getByAddress(byteArrayOf(9, 9, 9, 9)),
         InetAddress.getByAddress(byteArrayOf(149.toByte(), 112, 112, 112)),
     )
-    private val resolver = DotTransport("dns.quad9.net", protect, { ips }, diagnosticStage = "bootstrap-transport", laneCount = 1)
+    private val resolver = DotTransport("dns.quad9.net", protect, { ips }, diagnosticStage = "bootstrap-transport", laneCount = 1,
+        idleLimitMs = DOT_BOOTSTRAP_MAX_IDLE_MS)
     @Volatile private var closed = false
 
     fun resolve(host: String, budget: Long): List<InetAddress> {
