@@ -2,7 +2,7 @@
 
 Experimental Android app combining the QuickTile Private DNS tile with local DNS filtering and the SparkleDNS VPN service. Android 10 or later.
 
-This project began as a clean source snapshot of the experimental 2.5.8 IPv4 full-tunnel implementation. Version 2.6.8 restores the earlier Sparkle DNS-only routing model. It does not contain the previous repository's history, APKs, signing keys or private update channel. The existing Android application ID is retained for compatibility; installing a test APK over an existing app still requires a matching signing certificate.
+This project began as a clean source snapshot of the experimental 2.5.8 IPv4 full-tunnel implementation. Version 2.6.9 retains the earlier Sparkle DNS-only routing model. It does not contain the previous repository's history, APKs, signing keys or private update channel. The existing Android application ID is retained for compatibility; installing a test APK over an existing app still requires a matching signing certificate.
 
 ## Functions
 
@@ -10,9 +10,9 @@ This project began as a clean source snapshot of the experimental 2.5.8 IPv4 ful
 - NextDNS (enter your own profile hostname), Quad9 and other supported resolvers.
 - DNS-over-TLS (DoT) only, with certificate validation and no unencrypted transport fallback. Native Android Private DNS is retained when the local filter VPN is stopped.
 - Local filter lists, allowlist and DNS query history, without a separate filtering server.
-- Sparkle-style DNS-only VPN: only the virtual DNS host (10.111.222.2/32) is routed through it. Local UDP and TCP DNS are supported; ordinary IPv4 HTTPS and other Internet traffic use Android's own networking.
+- Sparkle-style DNS-only VPN: the virtual DNS host (10.111.222.2/32) and known dedicated public resolver IPv4 host routes are routed through it. Local UDP and TCP DNS are supported; ordinary IPv4 HTTPS and other Internet traffic use Android's own networking.
 - The VPN does not enable IPv6. Device checks verify the IPv6 restriction in the tested environment; do not infer universal IPv6 leak protection from emulator results alone.
-- DNS-only scope: apps and browsers that explicitly use an external IPv4 DNS resolver (including DoT/DoH) can bypass local DNS filtering. This is not a full Internet VPN or an app firewall.
+- DNS-only scope: known dedicated public resolver addresses and known encrypted-DNS hostnames are guarded, but apps using unknown external IPv4 resolver addresses or HTTPS endpoints can still bypass local DNS filtering. This is not a full Internet VPN or an app firewall.
 - No kill switch. The VPN releases its routes on manual stop or permanent failure and attempts to restore the prior native DNS selection. Android/user settings may independently affect connectivity.
 - DDNS is optional; no domain or token is preconfigured.
 - The private updater is inactive by default. A distributor can opt in with `-PupdateRepository=owner/repository`; use only a trusted build/release channel. Tokens are bound to that repository and stored using Android Keystore.

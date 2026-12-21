@@ -39,8 +39,10 @@ private const val MTU = 4096
 // Sparkle's DNS-only VPN needs the virtual DNS host route, not a default route.
 private fun dnsOnlyRoute(links: android.net.LinkProperties?) =
     links != null && links.dnsServers.singleOrNull()?.hostAddress == DNS_ADDRESS &&
-        links.routes.any { it.destination.address.hostAddress == DNS_ADDRESS &&
-            it.destination.prefixLength == 32 && it.type == android.net.RouteInfo.RTN_UNICAST } &&
+        (listOf(DNS_ADDRESS) + DnsEgressPolicy.dedicatedResolverRoutes).all { address ->
+            links.routes.any { it.destination.address.hostAddress == address &&
+                it.destination.prefixLength == 32 && it.type == android.net.RouteInfo.RTN_UNICAST }
+        } &&
         links.routes.none { it.isDefaultRoute && it.destination.address is java.net.Inet4Address &&
             it.type == android.net.RouteInfo.RTN_UNICAST }
 // The link stamp deliberately omits unrelated properties (e.g. MTU or
@@ -670,6 +672,9 @@ class DohVpnService : VpnService() {
             // Restore Sparkle's original DNS-only routing. Ordinary IPv4 stays
             // with Android; no IPv6 family, address or route is added.
             .allowFamily(OsConstants.AF_INET)
+        // Only dedicated public DNS addresses, never shared CDN subnets or a
+        // default route. Protected upstream DoT/bootstrap sockets bypass TUN.
+        DnsEgressPolicy.dedicatedResolverRoutes.forEach { builder.addRoute(it, 32) }
         builder.setMetered(false)
 
         // The new interface replaces the old one in place, so DNS never leaks during a server switch
@@ -1180,12 +1185,12 @@ private class Session(
                 try {
                     val datagram = Packet.parseUdp(buf, n)
                     if (datagram != null) {
-                        if (datagram.dstIp == DNS_IPV4) {
+                        if (datagram.dstIp == DNS_IPV4 || DnsEgressPolicy.isDedicatedResolver(datagram.dstIp)) {
                             if (datagram.dstPort == 53 && datagram.payload.isNotEmpty()) dispatch(datagram)
                             else Packet.udpPortUnreachable(buf, n)?.let { emit(it) }
                         }
                     } else Ipv4TcpPacket.parse(buf, n)?.let { segment ->
-                        if (segment.dst == DNS_IPV4) {
+                        if (segment.dst == DNS_IPV4 || DnsEgressPolicy.isDedicatedResolver(segment.dst)) {
                             // Keep TCP DNS support, but never start a general TCP proxy.
                             val dnsTcp = resolver.dnsTcp
                             if (segment.dport == 53) dnsTcp.forward(segment) else dnsTcp.abort(segment)
@@ -1324,6 +1329,18 @@ private class Session(
         probes[question.name]?.let {
             it.set(true)
             return LocalReply(DnsMessage.errorReply(message, DnsMessage.RCODE_NXDOMAIN))
+        }
+        // A browser may resolve its own DoH endpoint through the system first.
+        // Block known encrypted-DNS endpoint names before cache/filter lookup,
+        // without blocking ordinary Google or other shared HTTPS services.
+        if (DnsEgressPolicy.blockHost(question.name)) {
+            val rcode = DnsMessage.RCODE_NXDOMAIN
+            if (current(generation)) {
+                QueryLog.record(question, QueryStatus.BLOCKED, 0, -1, rcode,
+                    generation.provider.name, protocol, blockedBy = listOf("DNS-Umgehungsschutz"))
+                DnsDiagnosis.query(protocol, QueryStatus.BLOCKED, 0, question, rcode)
+            }
+            return LocalReply(DnsMessage.errorReply(message, rcode))
         }
         Blocklist.localResponseCode(question, -1)?.let {
             if (current(generation)) DnsDiagnosis.query(protocol, QueryStatus.BLOCKED, 0, question, it)

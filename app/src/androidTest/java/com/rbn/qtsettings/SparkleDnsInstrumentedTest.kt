@@ -735,27 +735,76 @@ class SparkleDnsInstrumentedTest {
                 assertEquals(DnsMessage.RCODE_NXDOMAIN, DnsMessage.rcode(reply.data))
                 assertEquals(domain, DnsMessage.question(reply.data)?.name)
             }
-            // DNS-only routing deliberately does not intercept app-owned
-            // external resolver sockets. Check route selection without sending DNS.
+            // Direct public DNS must be handled locally, including TCP DNS.
+            val external = InetAddress.getByAddress(byteArrayOf(8, 8, 8, 8))
+            val bypassName = "qt-local-${java.util.UUID.randomUUID()}.$domain"
+            val bypassQuery = DnsMessage.buildQuery(bypassName)
+            for (endpoint in listOf(dns, external, InetAddress.getByName("1.1.1.1"))) {
+                DatagramSocket().use {
+                    it.soTimeout = 5000
+                    it.connect(endpoint, 53)
+                    assertEquals("10.111.222.1", it.localAddress.hostAddress)
+                    it.send(DatagramPacket(bypassQuery, bypassQuery.size, endpoint, 53))
+                    val reply = DatagramPacket(ByteArray(512), 512)
+                    it.receive(reply)
+                    assertEquals(endpoint, reply.address)
+                    assertEquals(DnsMessage.RCODE_NXDOMAIN, DnsMessage.rcode(reply.data))
+                }
+                java.net.Socket().use { socket ->
+                    socket.soTimeout = 8000
+                    socket.connect(java.net.InetSocketAddress(endpoint, 53), 5000)
+                    val frame = java.io.DataOutputStream(socket.getOutputStream())
+                    frame.writeShort(bypassQuery.size)
+                    frame.write(bypassQuery)
+                    frame.flush()
+                    val input = java.io.DataInputStream(socket.getInputStream())
+                    val answer = ByteArray(input.readUnsignedShort())
+                    input.readFully(answer)
+                    assertEquals(DnsMessage.RCODE_NXDOMAIN, DnsMessage.rcode(answer))
+                    assertEquals(bypassName, DnsMessage.question(answer)?.name)
+                }
+            }
+            // Non-blocked external DNS must also use the selected encrypted
+            // provider, rather than merely returning a local block.
+            val allowed = DnsMessage.buildQuery("my.nextdns.io")
             DatagramSocket().use {
-                it.connect(InetAddress.getByAddress(byteArrayOf(8, 8, 8, 8)), 53)
-                assertFalse(it.localAddress.isAnyLocalAddress)
-                assertNotEquals("10.111.222.1", it.localAddress.hostAddress)
+                it.soTimeout = 10_000
+                it.send(DatagramPacket(allowed, allowed.size, external, 53))
+                val reply = DatagramPacket(ByteArray(4096), 4096)
+                it.receive(reply)
+                assertEquals(external, reply.address)
+                assertEquals(0, DnsMessage.rcode(reply.data))
+                assertTrue(reply.data[6].toInt() != 0 || reply.data[7].toInt() != 0)
             }
-            // TCP DNS must work at the same virtual endpoint as UDP.
-            java.net.Socket().use { socket ->
-                socket.soTimeout = 8000
-                socket.connect(java.net.InetSocketAddress(dns, 53), 5000)
-                val frame = java.io.DataOutputStream(socket.getOutputStream())
-                frame.writeShort(query.size)
-                frame.write(query)
-                frame.flush()
-                val input = java.io.DataInputStream(socket.getInputStream())
-                val answer = ByteArray(input.readUnsignedShort())
-                input.readFully(answer)
-                assertEquals(DnsMessage.RCODE_NXDOMAIN, DnsMessage.rcode(answer))
-                assertEquals(domain, DnsMessage.question(answer)?.name)
+            val chosen = requireNotNull(DohVpnService.active.value)
+            awaitState("Direct DNS did not use selected DoT") {
+                QueryLog.snapshot().any { it.domain == "my.nextdns.io" &&
+                    it.status in listOf(QueryStatus.OK, QueryStatus.CACHED) &&
+                    it.resolver == chosen.name && it.protocol == "DoT" }
             }
+            for (port in listOf(853, 443)) {
+                val connected = runCatching {
+                    java.net.Socket().use { it.connect(java.net.InetSocketAddress(external, port), 2000) }
+                }.isSuccess
+                assertFalse("Google encrypted DNS endpoint connected", connected)
+            }
+            // A QUIC/DoQ marker must never be visible in the external capture.
+            DatagramSocket().use {
+                val marker = "qt-dns-bypass".toByteArray()
+                it.send(DatagramPacket(marker, marker.size, external, 443))
+            }
+            val dohName = DnsMessage.buildQuery("dns.google")
+            DatagramSocket().use {
+                it.soTimeout = 5000
+                it.send(DatagramPacket(dohName, dohName.size, dns, 53))
+                val reply = DatagramPacket(ByteArray(512), 512)
+                it.receive(reply)
+                assertEquals(DnsMessage.RCODE_NXDOMAIN, DnsMessage.rcode(reply.data))
+            }
+            awaitState("Encrypted DNS hostname block not recorded") {
+                QueryLog.snapshot().any { it.domain == "dns.google" && it.status == QueryStatus.BLOCKED }
+            }
+            android.util.Log.i("QtWeekly", "knownDnsBypass=blocked")
             // Regression for the reported browser stalls: actual TLS/HTTPS
             // through Android while the local filter is enabled, not just DNS.
             val https = java.net.URL("https://my.nextdns.io/").openConnection(java.net.Proxy.NO_PROXY) as javax.net.ssl.HttpsURLConnection
@@ -1197,16 +1246,29 @@ class SparkleDnsInstrumentedTest {
             val vpnNetwork = requireNotNull(cm.activeNetwork)
             val provider = requireNotNull(DohVpnService.active.value)
             val started = SystemClock.elapsedRealtime()
-            val quick = androidx.test.platform.app.InstrumentationRegistry.getArguments()
-                .getString("validationMode") == "quick"
-            val intervals = if (quick) 6 else 50
-            val stride = if (quick) 2 else 20
+            // The reported leak appeared late. Sample for at least 120 seconds
+            // in both the short PR check and full test.
+            val intervals = 61
+            val stride = 21
             repeat(intervals) { index ->
                 val next = started + index * 2_000L
                 val delay = next - SystemClock.elapsedRealtime()
                 if (delay > 0) SystemClock.sleep(delay)
                 auditIndependentUid(listOf(false), provider.name, "DoT")?.let { throw it }
-                if (index % stride == 0) assertConcurrentDotQueries(cm)
+                if (index % stride == 0) {
+                    assertConcurrentDotQueries(cm)
+                    val name = "qt-local-${java.util.UUID.randomUUID()}.$domain"
+                    val query = DnsMessage.buildQuery(name)
+                    val publicDns = InetAddress.getByAddress(byteArrayOf(8, 8, 8, 8))
+                    DatagramSocket().use { socket ->
+                        socket.soTimeout = 5000
+                        socket.send(DatagramPacket(query, query.size, publicDns, 53))
+                        val response = DatagramPacket(ByteArray(512), 512)
+                        socket.receive(response)
+                        assertEquals(DnsMessage.RCODE_NXDOMAIN, DnsMessage.rcode(response.data))
+                        assertEquals(publicDns, response.address)
+                    }
+                }
                 assertEquals("Long-running DoT changed the VPN", vpnNetwork, cm.activeNetwork)
             }
             android.util.Log.i("QtWeekly", "sustainedDot=ok intervals=$intervals parallelQueries=36 elapsedMs=${SystemClock.elapsedRealtime() - started}")

@@ -71,9 +71,10 @@ check('class OkHttpTransport' not in (dns/'DohClient.kt').read_text(), 'HTTP DNS
 # Sparkle DNS-only routing is intentional. Do not silently restore the
 # full IPv4 proxy or let non-DNS packets enter its local TCP handler.
 service = (dns/'DohVpnService.kt').read_text()
-check(re.findall(r'\.addRoute\(([^\n]*)\)', service) == ['DNS_ADDRESS, 32'],
-      'Expected only the virtual DNS host route')
-check('dnsOnlyRoute(links)' in service and 'it.destination.prefixLength == 32' in service,
+check(re.findall(r'\.addRoute\(([^\n]*)\)', service) == ['DNS_ADDRESS, 32', 'it, 32'],
+      'Expected only virtual DNS and dedicated IPv4 resolver host routes')
+check('dnsOnlyRoute(links)' in service and 'it.destination.prefixLength == 32' in service and
+      'DnsEgressPolicy.dedicatedResolverRoutes.forEach { builder.addRoute(it, 32) }' in service,
       'Activation must validate the DNS-only host route')
 check('Ipv4UdpForwarder(' not in service and service.count('Ipv4TcpForwarder(') == 1,
       'Ordinary Internet forwarding reintroduced')

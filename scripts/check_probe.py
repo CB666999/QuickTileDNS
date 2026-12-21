@@ -8,7 +8,7 @@ def check_capture(data):
     start, end = data.find(b"qt-control-start"), data.find(b"qt-control-end")
     if start < 0 or end <= start:
         raise ValueError("Missing or incomplete IPv4 capture controls")
-    for marker in (b"qt-local-", b"qt-upstream-", b"qt-load-", b"qt-ipv6-egress", b"qt-native-recovery-",
+    for marker in (b"qt-local-", b"qt-upstream-", b"qt-load-", b"qt-ipv6-egress", b"qt-native-recovery-", b"qt-dns-bypass",
                    b"\x02my\x07nextdns\x02io\x00", b"\x04test\x07nextdns\x02io\x00"):
         if marker in data:
             raise ValueError("Unexpected egress: " + repr(marker))
@@ -97,7 +97,7 @@ def sustained_dns(metrics):
 
 
 def sustained_dot(metrics, quick=False):
-    intervals = 6 if quick else 50
+    intervals = 61
     match = re.search(rf"sustainedDot=ok intervals={intervals} parallelQueries=36 elapsedMs=(\d+)\b", metrics)
     if not match or int(match[1]) < (intervals - 1) * 2000:
         raise ValueError("Missing sustained DoT and concurrent upstream verification")
@@ -135,6 +135,8 @@ def report(native_control=False, expected_doh=False, expected_dot=False):
         print("\n".join(summary))
         (folder/"probe.md").write_text("\n\n".join(summary) + "\n")
         return
+    if "knownDnsBypass=blocked" not in metrics:
+        raise ValueError("Missing known external DNS bypass verification")
     if "directHttps=ok" not in metrics:
         raise ValueError("Missing real HTTPS connectivity with local filtering")
     match = re.search(r"queries=200 cpuMs=\d+ elapsedMs=\d+ baseKiB=\d+ peakKiB=\d+", metrics)
@@ -148,7 +150,7 @@ def report(native_control=False, expected_doh=False, expected_dot=False):
         raise ValueError("Emulator workload exceeded 50 mAh")
     summary = ["Ordinary HTTPS with local filtering: OK",
                "IPv4 control exchange OK, no cleartext probe names or IPv6 marker captured",
-               "Scope: system DNS tests; app-owned external IPv4 DNS is not intercepted",
+               "Scope: known dedicated resolver IPs and hostnames tested; unknown external endpoints can bypass",
                *restored_dns(metrics),
                *((dot_stop_recovery(metrics) + sustained_dot(metrics, os.getenv("QT_QUICK") == "1")) if expected_dot else []),
                *(sustained_dns(metrics) if expected_doh else []),

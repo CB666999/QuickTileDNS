@@ -46,20 +46,14 @@ class ProbeTests(unittest.TestCase):
 
     def test_sustained_dot_requires_duration_and_all_parallel_queries(self):
         from check_probe import sustained_dot
-        short = "sustainedDot=ok intervals=6 parallelQueries=36 elapsedMs=10100"
-        self.assertIn("6 intervals", sustained_dot(short, quick=True)[0])
-        for bad in (short.replace("10100", "9999"), short.replace("=36", "=35"), ""):
-            with self.assertRaises(ValueError):
-                sustained_dot(bad, quick=True)
-        with self.assertRaises(ValueError):
-            sustained_dot(short)
-        self.assertIn("50 intervals, 36 parallel queries", sustained_dot(
-            "sustainedDot=ok intervals=50 parallelQueries=36 elapsedMs=99000")[0])
-        for bad in ("", "sustainedDot=ok intervals=49 parallelQueries=36 elapsedMs=99000",
-                    "sustainedDot=ok intervals=50 parallelQueries=35 elapsedMs=99000",
-                    "sustainedDot=ok intervals=50 parallelQueries=36 elapsedMs=97999"):
-            with self.assertRaises(ValueError):
-                sustained_dot(bad)
+        valid = "sustainedDot=ok intervals=61 parallelQueries=36 elapsedMs=120100"
+        for quick in (True, False):
+            self.assertIn("61 intervals", sustained_dot(valid, quick=quick)[0])
+            for bad in ("", "sustainedDot=ok intervals=6 parallelQueries=36 elapsedMs=10100",
+                        "sustainedDot=ok intervals=61 parallelQueries=35 elapsedMs=120100",
+                        "sustainedDot=ok intervals=61 parallelQueries=36 elapsedMs=119999"):
+                with self.assertRaises(ValueError):
+                    sustained_dot(bad, quick=quick)
 
     def test_sustained_doh_requires_independent_and_bound_for_all_queries(self):
         from check_probe import sustained_dns
