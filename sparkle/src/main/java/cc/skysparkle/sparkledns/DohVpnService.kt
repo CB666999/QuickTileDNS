@@ -958,6 +958,8 @@ private class Session(
         val pool = createDnsExecutor(isDoh)
         val localPool = createLocalDnsExecutor()
         val cache = DnsCache()
+        val serverFailures = DnsServerFailureCache(SystemClock::elapsedRealtime)
+        val serverFailureProbe = ServerFailureProbeLimiter()
         val pendingUdp = DnsInflight<PendingUdp>()
         val healthy = OrderedResolverHealth<DnsHealth>()
         val probeGate = ResolverProbeGate()
@@ -969,6 +971,7 @@ private class Session(
             localPool.shutdownNow()
             pool.shutdownNow()
             pendingUdp.clear()
+            serverFailures.clear()
             closer.execute {
                 runCatching { dnsTcp.close() }
                 runCatching { client.shutdown() }
@@ -996,7 +999,9 @@ private class Session(
     fun resetForwarding() {
         // A proven physical loss invalidates persistent DoT sockets, while
         // keeping the verified TUN and the selected encrypted resolver.
-        resolver.client.onPhysicalNetworkLost()
+        val generation = resolver
+        generation.serverFailures.clear()
+        generation.client.onPhysicalNetworkLost()
     }
 
     // stop() closes the write end, which wakes the reader at once.
@@ -1031,6 +1036,27 @@ private class Session(
             Log.i(TAG, "DNS automatic recovery ok=${result.ok}")
             if (result.ok) RecoveryProbeResult.OK else RecoveryProbeResult.FAILED
         } ?: RecoveryProbeResult.SKIPPED
+    }
+
+    private fun checkServerFailure(generation: ResolverGeneration) {
+        if (!current(generation) || needsUpstreamRecovery() ||
+            !generation.serverFailureProbe.acquire(SystemClock.elapsedRealtime())) return
+        // Independent, rate-limited health probe. Ordinary successful queries
+        // can still establish health while a single domain fails.
+        Thread({
+            generation.probeGate.tryRun {
+                if (!current(generation)) return@tryRun RecoveryProbeResult.SKIPPED
+                val ticket = generation.healthy.begin()
+                val started = SystemClock.elapsedRealtime()
+                val result = probeResult(generation)
+                if (!current(generation)) return@tryRun RecoveryProbeResult.SKIPPED
+                DnsDiagnosis.detail(generation.provider.protocolName, "server-failure-probe",
+                    if (result.ok) "OK" else result.reason?.name ?: "UNKNOWN",
+                    SystemClock.elapsedRealtime() - started)
+                health(generation, ticket, result.ok, result.reason)
+                if (result.ok) RecoveryProbeResult.OK else RecoveryProbeResult.FAILED
+            }
+        }, "sparkle-server-check").start()
     }
 
     private fun health(generation: ResolverGeneration, ticket: Long, ok: Boolean,
@@ -1350,6 +1376,12 @@ private class Session(
             QueryLog.record(question, QueryStatus.CACHED, 0, -1, DnsMessage.rcode(it), generation.provider.name, protocol)
             return LocalReply(it)
         }
+        generation.serverFailures.get(message)?.let {
+            DnsDiagnosis.detail(protocol, "upstream-dns", "SERVFAIL_CACHE_HIT")
+            QueryLog.record(question, QueryStatus.FAILED, 0, -1, DnsMessage.RCODE_SERVFAIL,
+                generation.provider.name, protocol)
+            return LocalReply(it)
+        }
         return null
     }
 
@@ -1373,9 +1405,17 @@ private class Session(
                 if (DnsMessage.rcode(it) == DnsMessage.RCODE_SERVFAIL) {
                     status = QueryStatus.FAILED
                     DnsDiagnosis.detail(protocol, "upstream-dns", "SERVER_FAILURE", SystemClock.elapsedRealtime() - start)
+                    if (current(generation)) {
+                        generation.serverFailures.put(message, it)
+                        checkServerFailure(generation)
+                    }
+                } else {
+                    health(generation, ticket, true)
+                    if (current(generation)) {
+                        generation.serverFailures.remove(message)
+                        generation.cache.put(message, it)
+                    }
                 }
-                health(generation, ticket, status == QueryStatus.OK, if (status == QueryStatus.OK) null else DnsFailure.SERVER_FAILURE)
-                if (current(generation)) generation.cache.put(message, it)
             }
         } catch (failure: Exception) {
             val reason = failureReason(failure)

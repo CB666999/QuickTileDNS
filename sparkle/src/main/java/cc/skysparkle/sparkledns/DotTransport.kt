@@ -128,12 +128,12 @@ internal class DotTransport(
     override fun query(message: ByteArray): ByteArray = query(message, DOH_REQUEST_BUDGET_MS)
 
     override fun query(message: ByteArray, timeoutMs: Long): ByteArray =
-        exchange(message, timeoutMs, freshConnection = false)
+        exchange(message, timeoutMs)
 
     override fun retryQuery(message: ByteArray, timeoutMs: Long): ByteArray =
-        exchange(message, timeoutMs, freshConnection = true)
+        exchange(message, timeoutMs)
 
-    private fun exchange(message: ByteArray, timeoutMs: Long, freshConnection: Boolean): ByteArray {
+    private fun exchange(message: ByteArray, timeoutMs: Long): ByteArray {
         if (closed || message.size !in 12..65535) throw IOException("Invalid DoT request")
         if (timeoutMs <= 0) throw SocketTimeoutException("DoT budget exhausted")
         val started = System.nanoTime()
@@ -147,9 +147,8 @@ internal class DotTransport(
         fun socketTimeout() = remaining().coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
         return try { slots.withSlot(remaining()) { lane ->
             val token = Any()
-            // The leased lane may differ from the one that failed, especially
-            // after a burst. Force the retry onto a new authenticated socket.
-            if (freshConnection) lane.invalidate()
+            // The failed lane was already retired in finally. A different,
+            // authenticated idle lane is safe to reuse without another handshake.
             synchronized(handover) { lane.begin(token) }
             var success = false
             var reused = false
@@ -204,8 +203,9 @@ internal class DotTransport(
                     DnsMessage.question(answer) != DnsMessage.question(message)) throw IOException("Unexpected DoT response")
                 remaining()
                 lane.ensure(token)
-                // Do not return a SERVFAIL connection to the warm pool.
-                success = DnsMessage.rcode(answer) != DnsMessage.RCODE_SERVFAIL
+                // All validated DNS replies, including SERVFAIL, leave the
+                // authenticated stream usable. Only I/O/protocol faults retire it.
+                success = true
                 answer
             } catch (failure: javax.net.ssl.SSLException) {
                 throw dotStreamFailure(failure, reused, phase)
@@ -347,3 +347,4 @@ internal class DotBootstrap(
         resolver.shutdown()
     }
 }
+

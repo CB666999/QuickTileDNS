@@ -28,6 +28,21 @@ internal fun diagnosisServiceGroup(name: String): String? {
     }
 }
 
+internal fun diagnosisFailureGroup(name: String): String {
+    val host = name.lowercase(java.util.Locale.ROOT).trimEnd('.')
+    fun within(domain: String) = host == domain || host.endsWith(".$domain")
+    return diagnosisServiceGroup(name) ?: when {
+        within("dnsleaktest.org") || within("dnsleaktest.com") -> "LEAK_TEST"
+        within("nextdns.io") -> "NEXTDNS"
+        else -> "OTHER"
+    }
+}
+
+internal fun diagnosisFailureType(type: Int): String = when (type) {
+    1 -> "A"; 28 -> "AAAA"; 64 -> "SVCB"; 65 -> "HTTPS"
+    2 -> "NS"; 16 -> "TXT"; 43 -> "DS"; 48 -> "DNSKEY"; else -> "OTHER"
+}
+
 /** Explicit opt-in; no callbacks, timers, probes or disk writes while inactive. */
 object DnsDiagnosis {
     enum class NativeEvent { REVALIDATION_BEGIN, NATIVE_ANSWER, NATIVE_UNAVAILABLE, DIRECT_TLS_ANSWER,
@@ -140,6 +155,11 @@ object DnsDiagnosis {
             it.query(time, protocol, status, latency)
             // Opt-in diagnostic only. Store fixed service labels, never the
             // actual full host, browsing history, profile or user identifier.
+            if (status == QueryStatus.FAILED && question != null) {
+                val result = rcode?.takeIf { code -> code in 0..15 }?.toString() ?: "NONE"
+                it.detail(time, protocol, "failed-dns-question",
+                    "${diagnosisFailureGroup(question.name)}:${diagnosisFailureType(question.type)}:RCODE$result", latency.toLong())
+            }
             val group = question?.let { q -> diagnosisServiceGroup(q.name) }
             if (group != null && question != null) {
                 val type = when (question.type) {
@@ -202,7 +222,7 @@ object DnsDiagnosis {
             events.put(JSONObject().put("offset_ms", it.offsetMs).put("kind", it.kind)
                 .put("detail", it.detail).put("duration_ms", it.durationMs ?: JSONObject.NULL))
         }
-        return JSONObject().put("schema", 2).put("app_version", "2.6.9")
+        return JSONObject().put("schema", 2).put("app_version", "2.6.10")
             .put("state", status).put("complete", status == "completed")
             .put("started_epoch_ms", ledger.wallStart).put("planned_ms", ledger.durationMs).put("elapsed_ms", data.elapsed)
             .put("dot", counts(data.dot)).put("doh", counts(data.doh))
