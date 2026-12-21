@@ -4,7 +4,11 @@ package cc.skysparkle.sparkledns
 internal class DiagnosisLedger(val startedAt: Long, val durationMs: Long, val wallStart: Long) {
     data class Event(val offsetMs: Long, val kind: String, val detail: String, val durationMs: Long?)
     data class Counts(val ok: Long = 0, val cached: Long = 0, val blocked: Long = 0, val failed: Long = 0,
-        val latencySum: Long = 0, val latencyMax: Int = 0) {
+        val latencySum: Long = 0, val latencyMax: Int = 0,
+        val dnssecTest: Long = 0, val otherServfail: Long = 0,
+        val localFailed: Long = 0, val resolverFailed: Long = 0, val unclassifiedFailed: Long = 0,
+        val transportAttemptsFailed: Long = 0, val bootstrapAttemptsFailed: Long = 0) {
+        val otherFailed get() = failed - dnssecTest
         val total get() = ok + cached + blocked + failed
         val average get() = if (ok + failed == 0L) 0L else latencySum / (ok + failed)
     }
@@ -35,15 +39,32 @@ internal class DiagnosisLedger(val startedAt: Long, val durationMs: Long, val wa
 
     private fun accepts(now: Long) = !closed && now >= startedAt && now - startedAt < durationMs
 
-    @Synchronized fun query(now: Long, protocol: String, status: QueryStatus, latency: Int) {
+    // The total and its classification are updated under the same lock.
+    // A snapshot/session boundary can never subtract an uncounted test reply.
+    @Synchronized fun query(now: Long, protocol: String, status: QueryStatus, latency: Int,
+        failureSource: String? = null, replyCause: String? = null) {
         if (!accepts(now)) return
         val existing = counts[protocol] ?: return
         val ms = latency.coerceAtLeast(0)
         counts[protocol] = when (status) {
             QueryStatus.OK -> existing.copy(ok = existing.ok + 1, latencySum = existing.latencySum + ms,
                 latencyMax = maxOf(existing.latencyMax, ms))
-            QueryStatus.FAILED -> existing.copy(failed = existing.failed + 1, latencySum = existing.latencySum + ms,
-                latencyMax = maxOf(existing.latencyMax, ms))
+            QueryStatus.FAILED -> {
+                val authenticated = failureSource in setOf("UPSTREAM", "CACHE", "COALESCED") && replyCause != null
+                val test = authenticated && expectedDnssecTestRejection(replyCause!!)
+                if (authenticated) {
+                    val key = "$protocol:$failureSource:$replyCause"
+                    servfailReplies[key] = (servfailReplies[key] ?: 0L) + 1
+                }
+                existing.copy(failed = existing.failed + 1, latencySum = existing.latencySum + ms,
+                    latencyMax = maxOf(existing.latencyMax, ms),
+                    dnssecTest = existing.dnssecTest + if (test) 1 else 0,
+                    otherServfail = existing.otherServfail + if (authenticated && !test) 1 else 0,
+                    localFailed = existing.localFailed + if (failureSource == "LOCAL") 1 else 0,
+                    resolverFailed = existing.resolverFailed + if (failureSource == "RESOLVER") 1 else 0,
+                    unclassifiedFailed = existing.unclassifiedFailed +
+                        if (!authenticated && failureSource != "LOCAL" && failureSource != "RESOLVER") 1 else 0)
+            }
             QueryStatus.CACHED -> existing.copy(cached = existing.cached + 1)
             QueryStatus.BLOCKED -> existing.copy(blocked = existing.blocked + 1)
         }
@@ -60,17 +81,19 @@ internal class DiagnosisLedger(val startedAt: Long, val durationMs: Long, val wa
 
     @Synchronized fun detail(now: Long, protocol: String, kind: String, code: String, duration: Long?) {
         if (!accepts(now)) return
+        // Count actual failed exchange attempts separately from failed DNS questions.
+        // Retries can recover an attempt, and bootstrap attempts are not client DNS.
+        counts[protocol]?.let { previous ->
+            when (kind) {
+                "transport" -> counts[protocol] = previous.copy(transportAttemptsFailed = previous.transportAttemptsFailed + 1)
+                "bootstrap-transport" -> counts[protocol] = previous.copy(bootstrapAttemptsFailed = previous.bootstrapAttemptsFailed + 1)
+            }
+        }
         val key = "$protocol:$kind:$code"
         // Only fixed program categories are supplied, with a defensive cap.
         val bucket = if (key in details || details.size < 256) key else "other"
         details[bucket] = (details[bucket] ?: 0L) + 1
         append(now, kind, "$protocol:$code", duration)
-    }
-
-    @Synchronized fun servfail(now: Long, protocol: String, source: String, cause: String) {
-        if (!accepts(now)) return
-        val key = "$protocol:$source:$cause"
-        servfailReplies[key] = (servfailReplies[key] ?: 0L) + 1
     }
 
     @Synchronized fun health(now: Long, protocol: String, reason: String?) {

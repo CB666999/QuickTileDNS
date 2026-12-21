@@ -105,8 +105,25 @@ internal fun DiagnosisDialog(close: () -> Unit) {
             for ((key, name) in listOf("dot" to "DoT")) {
                 val counts = r.optJSONObject(key) ?: continue
                 Text(name, style = MaterialTheme.typography.titleSmall)
-                Text("${counts.optLong("total")} Anfragen · ${counts.optLong("failed")} Fehler · ${counts.optLong("locally_blocked")} blockiert")
-                Text("Cache: ${counts.optLong("cached")} · Ø Resolver: ${counts.optLong("mean_resolver_ms")} ms · Max: ${counts.optLong("max_resolver_ms")} ms",
+                Text("${counts.optLong("total")} Anfragen · ${counts.optLong("locally_blocked")} blockiert")
+                if (counts.has("failed_dnssec_test")) {
+                    val other = counts.optLong("failed_other")
+                    Text("Sonstige fehlgeschlagene DNS-Anfragen: $other",
+                        color = if (other > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
+                    if (other > 0) {
+                        Text("Resolver/Transport: ${counts.optLong("failed_resolver")} · Lokal: ${counts.optLong("failed_local")} · SERVFAIL: ${counts.optLong("failed_other_servfail")} · Unzugeordnet: ${counts.optLong("failed_unclassified")}",
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                    Text("DNSSEC-Testablehnungen: ${counts.optLong("failed_dnssec_test")}")
+                    Text("Fehlgeschlagene Anfragen gesamt (Rohzähler): ${counts.optLong("failed")}",
+                        style = MaterialTheme.typography.bodySmall)
+                    Text("Interne fehlgeschlagene Verbindungsversuche: DoT ${counts.optLong("transport_attempts_failed")} · Bootstrap ${counts.optLong("bootstrap_attempts_failed")}",
+                        style = MaterialTheme.typography.bodySmall)
+                } else {
+                    Text("Fehlgeschlagene Anfragen: ${counts.optLong("failed")} (älterer Bericht, noch ohne getrennte Zähler)")
+                }
+                Text("Extern erfolgreich: ${counts.optLong("upstream_ok")} · Cache: ${counts.optLong("cached")}")
+                Text("Ø Resolver: ${counts.optLong("mean_resolver_ms")} ms · Max: ${counts.optLong("max_resolver_ms")} ms",
                     style = MaterialTheme.typography.bodySmall)
             }
             Text("Verschlüsselte Prüfungen: ${r.optLong("encrypted_probes_ok")} OK, ${r.optLong("encrypted_probes_failed")} Fehler, ${r.optLong("encrypted_probes_skipped")} übersprungen")

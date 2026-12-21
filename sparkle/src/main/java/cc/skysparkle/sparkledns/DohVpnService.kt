@@ -1296,11 +1296,11 @@ private class Session(
                                     val rcode = DnsMessage.rcode(answer)
                                     val status = if (rcode == DnsMessage.RCODE_SERVFAIL) QueryStatus.FAILED else QueryStatus.OK
                                     DnsDiagnosis.detail(generation.provider.protocolName, "local-dns", "COALESCED", elapsed)
-                                    if (status == QueryStatus.FAILED)
-                                        DnsDiagnosis.servfail(generation.provider.protocolName, "COALESCED", DnsMessage.question(message), answer)
                                     QueryLog.record(DnsMessage.question(message), status,
                                         elapsed.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), -1, rcode,
-                                        generation.provider.name, generation.provider.protocolName)
+                                        generation.provider.name, generation.provider.protocolName,
+                                        failureSource = if (status == QueryStatus.FAILED) "COALESCED" else null,
+                                        authenticatedResponse = if (status == QueryStatus.FAILED) answer else null)
                                     write(follower.packet, answer, generation)
                                 } else {
                                     localFailure(generation, message, follower.queued,
@@ -1338,7 +1338,7 @@ private class Session(
         val protocol = generation.provider.protocolName
         DnsDiagnosis.detail(protocol, "local-dns", reason, elapsed)
         QueryLog.record(DnsMessage.question(message), QueryStatus.FAILED, elapsed.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), -1,
-            resolver = generation.provider.name, protocol = protocol)
+            resolver = generation.provider.name, protocol = protocol, failureSource = "LOCAL")
         return DnsMessage.servfail(message)
     }
 
@@ -1380,9 +1380,8 @@ private class Session(
         }
         generation.serverFailures.get(message)?.let {
             DnsDiagnosis.detail(protocol, "upstream-dns", "SERVFAIL_CACHE_HIT")
-            DnsDiagnosis.servfail(protocol, "CACHE", question, it)
             QueryLog.record(question, QueryStatus.FAILED, 0, -1, DnsMessage.RCODE_SERVFAIL,
-                generation.provider.name, protocol)
+                generation.provider.name, protocol, failureSource = "CACHE", authenticatedResponse = it)
             return LocalReply(it)
         }
         return null
@@ -1402,13 +1401,14 @@ private class Session(
         if (queueMs >= 100) DnsDiagnosis.detail(protocol, "local-dns", "QUEUED", queueMs)
         val ticket = generation.healthy.begin()
         var status = QueryStatus.OK
+        var failureSource: String? = null
         val answer = try {
             generation.client.query(message, budget).also {
                 fromUpstream()
                 if (DnsMessage.rcode(it) == DnsMessage.RCODE_SERVFAIL) {
                     status = QueryStatus.FAILED
                     DnsDiagnosis.detail(protocol, "upstream-dns", "SERVER_FAILURE", SystemClock.elapsedRealtime() - start)
-                    DnsDiagnosis.servfail(protocol, "UPSTREAM", question, it)
+                    failureSource = "UPSTREAM"
                     if (current(generation)) {
                         generation.serverFailures.put(message, it)
                         checkServerFailure(generation)
@@ -1426,11 +1426,13 @@ private class Session(
             DnsDiagnosis.detail(protocol, "upstream-dns", reason.name, SystemClock.elapsedRealtime() - start)
             health(generation, ticket, false, reason)
             status = QueryStatus.FAILED
+            failureSource = "RESOLVER"
             DnsMessage.servfail(message)
         }
         if (!current(generation)) return null
         QueryLog.record(question, status, (SystemClock.elapsedRealtime() - queued).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
-            -1, answer?.let(DnsMessage::rcode), generation.provider.name, protocol)
+            -1, answer?.let(DnsMessage::rcode), generation.provider.name, protocol,
+            failureSource = failureSource, authenticatedResponse = if (failureSource == "UPSTREAM") answer else null)
         return answer?.let { DnsMessage.withId(it, message) }
     }
 

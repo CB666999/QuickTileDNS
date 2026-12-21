@@ -2,7 +2,7 @@
 
 Experimental Android app combining the QuickTile Private DNS tile with local DNS filtering and the SparkleDNS VPN service. Android 10 or later.
 
-This project began as a clean source snapshot of the experimental 2.5.8 IPv4 full-tunnel implementation. Version 2.6.12 retains the earlier Sparkle DNS-only routing model. It does not contain the previous repository's history, APKs, signing keys or private update channel. The existing Android application ID is retained for compatibility; installing a test APK over an existing app still requires a matching signing certificate.
+This project began as a clean source snapshot of the experimental 2.5.8 IPv4 full-tunnel implementation. Version 2.6.13 retains the earlier Sparkle DNS-only routing model. It does not contain the previous repository's history, APKs, signing keys or private update channel. The existing Android application ID is retained for compatibility; installing a test APK over an existing app still requires a matching signing certificate.
 
 ## Functions
 
@@ -12,6 +12,7 @@ This project began as a clean source snapshot of the experimental 2.5.8 IPv4 ful
 - Local filter lists, allowlist and DNS query history, without a separate filtering server.
 - After an actual transport error, the single bounded retry uses a fresh authenticated TLS socket, even if a different pool lane is leased. Idle sockets are replaced on next use after 30 seconds for ordinary DoT and 10 seconds for encrypted bootstrap; no periodic keepalive traffic. Opt-in diagnostics distinguish EOF, socket I/O, protocol errors, TLS failures, and idle/connection age without logging hostnames or exception text.
 - Authenticated SERVFAIL responses are forwarded without automatic retransmission or TLS teardown; repeated identical ordinary failures may be cached for two seconds. A separate rate-limited health probe distinguishes a DNS name failure from a resolver outage; diagnostics separately count upstream, cached and coalesced SERVFAIL replies, identifying intentional dnscheck.tools DNSSEC tests and RFC 8914 DNSSEC EDE codes when supplied. Unknown causes remain unknown; no DNSSEC or response behavior is changed.
+- Diagnostic summary separates intentional DNSSEC test rejections, other failed lookups, and failed internal connection attempts. Raw failure counts and SERVFAIL source/reason details remain available. Contradictory EDE and local/transport errors are never hidden as expected test rejections.
 - Sparkle-style DNS-only VPN: the virtual DNS host (10.111.222.2/32) and known dedicated public resolver IPv4 host routes are routed through it. Local UDP and TCP DNS are supported; ordinary IPv4 HTTPS and other Internet traffic use Android's own networking.
 - The VPN does not enable IPv6. Device checks verify the IPv6 restriction in the tested environment; do not infer universal IPv6 leak protection from emulator results alone.
 - DNS-only scope: known dedicated public resolver addresses and known encrypted-DNS hostnames are guarded, but apps using unknown external IPv4 resolver addresses or HTTPS endpoints can still bypass local DNS filtering. This is not a full Internet VPN or an app firewall.

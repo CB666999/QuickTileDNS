@@ -150,10 +150,16 @@ object DnsDiagnosis {
 
     // Hooks are independent from QueryLog's optional domain history.
     internal fun query(protocol: String, status: QueryStatus, latency: Int,
-        question: DnsMessage.Question? = null, rcode: Int? = null) {
+        question: DnsMessage.Question? = null, rcode: Int? = null,
+        failureSource: String? = null, authenticatedResponse: ByteArray? = null) {
         session?.let {
             val time = now()
-            it.query(time, protocol, status, latency)
+            val replyCause = if (status == QueryStatus.FAILED &&
+                failureSource in setOf("UPSTREAM", "CACHE", "COALESCED") &&
+                authenticatedResponse != null && DnsMessage.isResponse(authenticatedResponse) &&
+                DnsMessage.rcode(authenticatedResponse) == DnsMessage.RCODE_SERVFAIL)
+                servfailCause(question?.name.orEmpty(), authenticatedResponse) else null
+            it.query(time, protocol, status, latency, failureSource, replyCause)
             // Opt-in diagnostic only. Store fixed service labels, never the
             // actual full host, browsing history, profile or user identifier.
             if (status == QueryStatus.FAILED && question != null) {
@@ -181,9 +187,6 @@ object DnsDiagnosis {
     }
     internal fun detail(protocol: String, kind: String, code: String, duration: Long? = null) {
         session?.let { it.detail(now(), protocol, kind, code, duration) }
-    }
-    internal fun servfail(protocol: String, source: String, question: DnsMessage.Question?, response: ByteArray) {
-        session?.let { it.servfail(now(), protocol, source, servfailCause(question?.name.orEmpty(), response)) }
     }
     internal fun health(protocol: String, reason: String?) {
         session?.let { it.health(now(), protocol, reason) }
@@ -218,6 +221,11 @@ object DnsDiagnosis {
     private fun counts(c: DiagnosisLedger.Counts) = JSONObject()
         .put("total", c.total).put("upstream_ok", c.ok).put("cached", c.cached)
         .put("locally_blocked", c.blocked).put("failed", c.failed)
+        .put("failed_dnssec_test", c.dnssecTest).put("failed_other", c.otherFailed)
+        .put("failed_other_servfail", c.otherServfail).put("failed_local", c.localFailed)
+        .put("failed_resolver", c.resolverFailed).put("failed_unclassified", c.unclassifiedFailed)
+        .put("transport_attempts_failed", c.transportAttemptsFailed)
+        .put("bootstrap_attempts_failed", c.bootstrapAttemptsFailed)
         .put("mean_resolver_ms", c.average).put("max_resolver_ms", c.latencyMax)
 
     private fun json(ledger: DiagnosisLedger, data: DiagnosisLedger.Snapshot, status: String): String {
@@ -226,7 +234,7 @@ object DnsDiagnosis {
             events.put(JSONObject().put("offset_ms", it.offsetMs).put("kind", it.kind)
                 .put("detail", it.detail).put("duration_ms", it.durationMs ?: JSONObject.NULL))
         }
-        return JSONObject().put("schema", 2).put("app_version", "2.6.12")
+        return JSONObject().put("schema", 2).put("app_version", "2.6.13")
             .put("state", status).put("complete", status == "completed")
             .put("started_epoch_ms", ledger.wallStart).put("planned_ms", ledger.durationMs).put("elapsed_ms", data.elapsed)
             .put("dot", counts(data.dot)).put("doh", counts(data.doh))
@@ -237,7 +245,7 @@ object DnsDiagnosis {
             .put("environment_samples", data.samples).put("max_sample_gap_ms", data.maxSampleGap)
             .put("events_dropped", data.dropped).put("details", JSONObject(data.details))
             .put("servfail_replies", JSONObject(data.servfailReplies)).put("events", events)
-            .put("limitations", "VPN resolver observations, not independent leak/IPv6 proof. Native DNS measured only during existing revalidation. Probe tests encrypted upstream, not complete Android DNS path. Android may suspend monitoring. Battery is whole-device charge. Resolver timing includes local queue wait; details distinguish local errors and transport phases. Failed counts include actual negative SERVFAIL replies, including intentional DNSSEC tests; servfail_replies separates upstream, cached and coalesced replies by test intent and reported EDE reason. No EDE means the precise cause is unknown.").toString(2)
+            .put("limitations", "VPN resolver observations, not independent leak/IPv6 proof. Native DNS measured only during existing revalidation. Probe tests encrypted upstream, not complete Android DNS path. Android may suspend monitoring. Battery is whole-device charge. Resolver timing includes local queue wait; details distinguish local errors and transport phases. Failed counts include actual negative SERVFAIL replies, including intentional DNSSEC tests; servfail_replies separates upstream, cached and coalesced replies by test intent and reported EDE reason. No EDE means the precise cause is unknown. The raw failed count is preserved: failed = failed_dnssec_test + failed_other. The latter includes other SERVFAIL, local, resolver and unclassified failures. Transport and bootstrap attempt failures are independent observations (a retry may have succeeded), not additional failed queries.").toString(2)
     }
 
     /** TXT export is a readable summary followed by the same chronological evidence as JSON. */
@@ -249,6 +257,15 @@ object DnsDiagnosis {
                 "encrypted_probes_failed", "encrypted_probes_skipped", "longest_observed_resolver_failure_ms",
                 "resolver_failure_open", "battery_start_percent", "battery_last_percent", "environment_samples",
                 "max_sample_gap_ms", "events_dropped", "details", "servfail_replies", "limitations")) appendLine("$key: ${r.opt(key)}")
+            r.optJSONObject("dot")?.takeIf { it.has("failed_dnssec_test") }?.let { c ->
+                appendLine("DoT – Fehlerübersicht:")
+                appendLine("  DNSSEC-Testablehnungen: ${c.optLong("failed_dnssec_test")}")
+                appendLine("  Sonstige fehlgeschlagene DNS-Anfragen: ${c.optLong("failed_other")}")
+                appendLine("  Davon Resolver-/Transport: ${c.optLong("failed_resolver")}, lokal: ${c.optLong("failed_local")}, sonstige SERVFAIL: ${c.optLong("failed_other_servfail")}, nicht zugeordnet: ${c.optLong("failed_unclassified")}")
+                appendLine("  Rohzähler (alle fehlgeschlagenen Anfragen): ${c.optLong("failed")}")
+                appendLine("  Fehlgeschlagene interne Verbindungsversuche: DoT ${c.optLong("transport_attempts_failed")}, Bootstrap ${c.optLong("bootstrap_attempts_failed")}")
+                appendLine("  Testablehnungen sind separat ausgewiesen; nicht jede Ablehnung belegt den genauen DNSSEC-Grund.")
+            }
             appendLine("Ereignisse (Millisekunden seit Testbeginn):")
             val entries = r.getJSONArray("events")
             for (i in 0 until entries.length()) {

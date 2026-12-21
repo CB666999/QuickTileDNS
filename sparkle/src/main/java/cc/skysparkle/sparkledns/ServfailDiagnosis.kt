@@ -78,3 +78,12 @@ internal fun servfailCause(name: String, response: ByteArray): String {
     }
     return if (test == null) reason else "DNSSEC_TEST_$test:$reason"
 }
+
+// The name proves test intent, not the precise reason for the negative answer.
+// A contradictory non-DNSSEC EDE remains an ordinary failure, not a test pass.
+internal fun expectedDnssecTestRejection(cause: String): Boolean {
+    val parts = cause.split(':')
+    if (parts.size != 2 || parts[0] !in setOf(
+            "DNSSEC_TEST_BAD_SIGNATURE", "DNSSEC_TEST_EXPIRED_SIGNATURE", "DNSSEC_TEST_MISSING_SIGNATURE")) return false
+    return parts[1] == "UNSPECIFIED" || parts[1] in (listOf(1, 2) + (5..12)).map { "DNSSEC_EDE_$it" }
+}
