@@ -55,6 +55,131 @@ internal class DotConnectionSlots<T : Any>(slots: List<T>) {
  */
 internal const val DOT_CONNECTION_LANES = 24
 
+// Conservative idle reuse limit. Check lazily on the next query; no wakeup,
+// keepalive or extra DNS traffic merely to keep old connections alive.
+internal const val DOT_MAX_IDLE_MS = 30_000L
+
+internal data class DotLaneSelection(
+    val cached: SSLSocket? = null,
+    val retired: Socket? = null,
+    val idleMs: Long? = null,
+    val ageMs: Long? = null,
+    val reason: String? = null,
+)
+
+/** Owns one TLS lane. An exclusive pool lease surrounds begin/select/finish.
+ * Detaching a stale socket for replacement must not invalidate that lease.
+ * Deadline and network-loss callbacks may invalidate it concurrently. */
+internal class DotLane(
+    private val closed: () -> Boolean,
+    private val clock: () -> Long = android.os.SystemClock::elapsedRealtime,
+) {
+    private var socket: Socket? = null
+    private var owner: Any? = null
+    private var invalid = false
+    private var attachedAt: Long? = null
+    private var lastSuccessAt: Long? = null
+
+    @Synchronized fun begin(token: Any) {
+        if (closed()) throw IOException("Closed")
+        check(owner == null)
+        owner = token
+        invalid = false
+    }
+
+    @Synchronized fun ensure(token: Any) {
+        if (closed() || owner !== token || invalid)
+            throw SocketTimeoutException("DoT connection expired or replaced")
+    }
+
+    @Synchronized fun select(token: Any, forceFresh: Boolean): DotLaneSelection {
+        ensure(token)
+        val old = socket ?: return DotLaneSelection()
+        val now = clock()
+        val idle = lastSuccessAt?.let { (now - it).coerceAtLeast(0) }
+        val age = attachedAt?.let { (now - it).coerceAtLeast(0) }
+        val reason = when {
+            forceFresh -> "RETRY_FRESH"
+            old !is SSLSocket || old.isClosed || old.isInputShutdown || old.isOutputShutdown -> "NOT_REUSABLE"
+            idle == null -> "NOT_REUSABLE"
+            idle >= DOT_MAX_IDLE_MS -> "IDLE_EXPIRED"
+            else -> null
+        }
+        if (reason == null) return DotLaneSelection(cached = old as SSLSocket, idleMs = idle, ageMs = age)
+        // The socket is no longer visible to the deadline/network-change callback.
+        // Return it for disposal outside the lane monitor. The current lease
+        // remains valid, so the caller can attach a fresh authenticated socket.
+        socket = null
+        attachedAt = null
+        lastSuccessAt = null
+        return DotLaneSelection(retired = old, idleMs = idle, ageMs = age, reason = reason)
+    }
+
+    @Synchronized fun attach(token: Any, value: Socket) {
+        try {
+            ensure(token)
+            socket = value
+            attachedAt = clock()
+            lastSuccessAt = null
+        } catch (e: IOException) {
+            runCatching { value.close() }
+            throw e
+        }
+    }
+
+    fun expire(token: Any) {
+        val old = synchronized(this) {
+            if (owner !== token) return
+            detach()
+        }
+        runCatching { old?.close() }
+    }
+
+    @Synchronized fun detach(): Socket? {
+        invalid = true
+        val old = socket
+        socket = null
+        attachedAt = null
+        lastSuccessAt = null
+        return old
+    }
+
+    fun finish(token: Any, success: Boolean) {
+        val old = synchronized(this) {
+            if (owner !== token) return
+            val retired = if (!success || invalid || closed()) detach() else {
+                lastSuccessAt = clock()
+                null
+            }
+            owner = null
+            retired
+        }
+        runCatching { old?.close() }
+    }
+}
+
+internal enum class DotDnsResponseFault { SHORT, MISMATCH }
+internal class DotDnsResponseException(val fault: DotDnsResponseFault) : IOException("Invalid DoT response")
+
+/** Fixed categories only: exception messages may contain private endpoints.
+ * Retain the actual I/O cause even when Android wraps it in an SSLException. */
+internal fun dotFailureCategory(failure: IOException): String {
+    val causes = generateSequence<Throwable>(failure) { it.cause }.take(6).toList()
+    return when {
+        failure is DotDnsResponseException -> "DNS_${failure.fault.name}"
+        failure is javax.net.ssl.SSLHandshakeException -> "TLS_HANDSHAKE"
+        failure is javax.net.ssl.SSLPeerUnverifiedException -> "TLS_PEER"
+        causes.any { it is java.security.cert.CertificateException } -> "TLS_CERT"
+        failure is SocketTimeoutException -> "TIMEOUT"
+        failure is InterruptedIOException -> "INTERRUPTED"
+        failure is java.net.UnknownHostException -> "BOOTSTRAP"
+        failure is javax.net.ssl.SSLException -> "TLS"
+        causes.any { it is java.io.EOFException } -> "EOF"
+        causes.any { it is java.net.SocketException } -> "SOCKET_IO"
+        else -> "OTHER_IO"
+    }
+}
+
 internal class DotTransport(
     private val host: String,
     private val protect: (Socket) -> Boolean,
@@ -66,79 +191,27 @@ internal class DotTransport(
     override val lastProtocol = "DoT"
     @Volatile private var closed = false
     private val next = AtomicInteger()
-    private val lanes = List(laneCount) { Lane() }
+    private val lanes = List(laneCount) { DotLane({ closed }) }
     private val slots = DotConnectionSlots(lanes)
     private val handover = Any()
-
-    private inner class Lane {
-        private var socket: Socket? = null
-        private var owner: Any? = null
-        private var invalid = false
-
-        @Synchronized fun begin(token: Any) {
-            if (closed) throw IOException("Closed")
-            owner = token
-            invalid = false
-        }
-
-        @Synchronized fun ensure(token: Any) {
-            if (closed || owner !== token || invalid)
-                throw SocketTimeoutException("DoT connection expired or replaced")
-        }
-
-        @Synchronized fun connection(token: Any): SSLSocket? {
-            ensure(token)
-            return socket as? SSLSocket
-        }
-
-        @Synchronized fun attach(token: Any, value: Socket) {
-            try {
-                ensure(token)
-                socket = value
-            } catch (e: IOException) {
-                runCatching { value.close() }
-                throw e
-            }
-        }
-
-        @Synchronized fun expire(token: Any) {
-            if (owner !== token) return
-            invalidate()
-        }
-
-        @Synchronized fun detach(): Socket? {
-            invalid = true
-            val old = socket
-            socket = null
-            return old
-        }
-
-        fun invalidate() {
-            val old = detach()
-            runCatching { old?.close() }
-        }
-
-        @Synchronized fun finish(token: Any, success: Boolean) {
-            if (owner !== token) return
-            if (!success || invalid || closed) invalidate()
-            owner = null
-        }
-    }
 
     override fun query(message: ByteArray): ByteArray = query(message, DOH_REQUEST_BUDGET_MS)
 
     override fun query(message: ByteArray, timeoutMs: Long): ByteArray =
-        exchange(message, timeoutMs)
+        exchange(message, timeoutMs, forceFresh = false)
 
     override fun retryQuery(message: ByteArray, timeoutMs: Long): ByteArray =
-        exchange(message, timeoutMs)
+        exchange(message, timeoutMs, forceFresh = true)
 
-    private fun exchange(message: ByteArray, timeoutMs: Long): ByteArray {
+    private fun exchange(message: ByteArray, timeoutMs: Long, forceFresh: Boolean): ByteArray {
         if (closed || message.size !in 12..65535) throw IOException("Invalid DoT request")
         if (timeoutMs <= 0) throw SocketTimeoutException("DoT budget exhausted")
         val started = System.nanoTime()
         val deadline = started + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
         var phase = "SLOT_WAIT"
+        var reused = false
+        var reusedIdleMs: Long? = null
+        var reusedAgeMs: Long? = null
         fun remaining(): Long {
             val left = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
             if (left <= 0) throw SocketTimeoutException("DoT budget exhausted")
@@ -147,11 +220,10 @@ internal class DotTransport(
         fun socketTimeout() = remaining().coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
         return try { slots.withSlot(remaining()) { lane ->
             val token = Any()
-            // The failed lane was already retired in finally. A different,
-            // authenticated idle lane is safe to reuse without another handshake.
+            // A retry may lease a different lane. Force a new TLS connection
+            // on that lane without invalidating the rest of the pool.
             synchronized(handover) { lane.begin(token) }
             var success = false
-            var reused = false
             // A write or a multi-read TLS handshake can exceed a socket's
             // individual SO_TIMEOUT. Close only this leased lane at the deadline.
             val expiry = try {
@@ -161,9 +233,20 @@ internal class DotTransport(
                 throw e
             }
             try {
-                val cached = lane.connection(token)
-                reused = cached != null
-                val tls = cached ?: run {
+                phase = "SOCKET_REUSE"
+                val selection = lane.select(token, forceFresh)
+                selection.retired?.let { old ->
+                    runCatching { old.close() }
+                    DnsDiagnosis.detail("DoT", "$diagnosticStage-refresh",
+                        selection.reason ?: "NOT_REUSABLE", selection.idleMs)
+                }
+                lane.ensure(token)
+                reused = selection.cached != null
+                if (reused) {
+                    reusedIdleMs = selection.idleMs
+                    reusedAgeMs = selection.ageMs
+                }
+                val tls = selection.cached ?: run {
                     phase = "BOOTSTRAP"
                     val ips = addresses(remaining())
                     lane.ensure(token)
@@ -196,11 +279,11 @@ internal class DotTransport(
                 phase = "RESPONSE"
                 val input = DataInputStream(tls.inputStream)
                 val length = input.readUnsignedShort()
-                if (length < 12) throw IOException("Short DoT response")
+                if (length < 12) throw DotDnsResponseException(DotDnsResponseFault.SHORT)
                 val answer = ByteArray(length)
                 input.readFully(answer)
                 if (u16(answer, 0) != u16(message, 0) || !DnsMessage.isResponse(answer) ||
-                    DnsMessage.question(answer) != DnsMessage.question(message)) throw IOException("Unexpected DoT response")
+                    DnsMessage.question(answer) != DnsMessage.question(message)) throw DotDnsResponseException(DotDnsResponseFault.MISMATCH)
                 remaining()
                 lane.ensure(token)
                 // All validated DNS replies, including SERVFAIL, leave the
@@ -220,13 +303,18 @@ internal class DotTransport(
                 is InterruptedIOException -> "TIMEOUT"
                 else -> "IO"
             }
-            DnsDiagnosis.detail("DoT", diagnosticStage, "$phase:$kind",
-                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started))
+            val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+            DnsDiagnosis.detail("DoT", diagnosticStage, "$phase:$kind", elapsed)
+            val mode = if (reused) "REUSED" else if (forceFresh) "FRESH_RETRY" else "FIRST"
+            val category = "$phase:${dotFailureCategory(failure)}:$mode"
+            DnsDiagnosis.detail("DoT", "$diagnosticStage-error", category, elapsed)
+            reusedIdleMs?.let { DnsDiagnosis.detail("DoT", "$diagnosticStage-idle", category, it) }
+            reusedAgeMs?.let { DnsDiagnosis.detail("DoT", "$diagnosticStage-age", category, it) }
             throw failure
         }
     }
 
-    // Only the failed lane is discarded during a retry. A real bearer loss
+    // A retry replaces only its leased connection. A real bearer loss
     // invalidates all old physical connections, including in-flight leases.
     override fun networkLost() {
         // Retire the entire old generation before any retry can lease a lane.

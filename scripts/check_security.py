@@ -68,6 +68,13 @@ for path, terms in {
         check(term in source, 'Review required control in ' + str(path) + ' (' + term + ')')
     check('Dns.SYSTEM' not in source and 'InetAddress.getByName(' not in source, 'System fallback in ' + str(path))
 check('class OkHttpTransport' not in (dns/'DohClient.kt').read_text(), 'HTTP DNS transport reintroduced')
+# A retry MUST not reuse another idle TLS socket after a failed exchange.
+dot = (dns/'DotTransport.kt').read_text()
+check('exchange(message, timeoutMs, forceFresh = true)' in dot and
+      'exchange(message, timeoutMs, forceFresh = false)' in dot and
+      'lane.select(token, forceFresh)' in dot and
+      'DOT_MAX_IDLE_MS = 30_000L' in dot,
+      'DoT retry or idle-connection safety policy changed')
 # Sparkle DNS-only routing is intentional. Do not silently restore the
 # full IPv4 proxy or let non-DNS packets enter its local TCP handler.
 service = (dns/'DohVpnService.kt').read_text()

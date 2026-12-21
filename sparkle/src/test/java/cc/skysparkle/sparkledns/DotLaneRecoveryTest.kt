@@ -1,0 +1,141 @@
+package cc.skysparkle.sparkledns
+
+import org.junit.Assert.*
+import org.junit.Test
+import java.io.EOFException
+import java.io.IOException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import javax.net.ssl.SSLException
+import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
+
+class DotLaneRecoveryTest {
+    private fun tls() = SSLSocketFactory.getDefault().createSocket() as SSLSocket
+
+    @Test fun recentConnectionReusedAndIdleAgeCountsFromLastSuccessfulReply() {
+        var now = 100L
+        val lane = DotLane({ false }) { now }
+        val first = Any()
+        val socket = tls()
+        try {
+            lane.begin(first)
+            lane.attach(first, socket)
+            now = 500L
+            lane.finish(first, true)
+            now = 30_499L
+            val second = Any()
+            lane.begin(second)
+            val warm = lane.select(second, false)
+            assertSame(socket, warm.cached)
+            assertEquals(29_999L, warm.idleMs)
+            assertEquals(30_399L, warm.ageMs)
+            lane.finish(second, true)
+            now += DOT_MAX_IDLE_MS
+            val third = Any()
+            lane.begin(third)
+            val stale = lane.select(third, false)
+            assertNull(stale.cached)
+            assertSame(socket, stale.retired)
+            assertEquals("IDLE_EXPIRED", stale.reason)
+            stale.retired!!.close()
+            assertTrue(socket.isClosed)
+            lane.ensure(third)
+            val replacement = tls()
+            lane.attach(third, replacement)
+            lane.finish(third, true)
+            assertSame(replacement, lane.detach())
+            replacement.close()
+        } finally {
+            lane.detach()?.close()
+            socket.close()
+        }
+    }
+
+    @Test fun retryOnDifferentIdleLaneForcesFreshSocketWithoutClosingOtherActiveLane() {
+        val first = DotLane({ false }) { 1000L }
+        val second = DotLane({ false }) { 1000L }
+        val firstSocket = tls()
+        val secondSocket = tls()
+        val activeToken = Any()
+        try {
+            for ((lane, socket) in listOf(first to firstSocket, second to secondSocket)) {
+                val warm = Any()
+                lane.begin(warm)
+                lane.attach(warm, socket)
+                lane.finish(warm, true)
+            }
+            val slots = DotConnectionSlots(listOf(first, second))
+            slots.withSlot(1000) { busy ->
+                busy.begin(activeToken)
+                assertSame(firstSocket, busy.select(activeToken, false).cached)
+                slots.withSlot(1000) { retry ->
+                    val token = Any()
+                    retry.begin(token)
+                    val selected = retry.select(token, true)
+                    assertEquals("RETRY_FRESH", selected.reason)
+                    assertNull(selected.cached)
+                    assertSame(secondSocket, selected.retired)
+                    selected.retired!!.close()
+                    assertTrue(secondSocket.isClosed)
+                    assertFalse(firstSocket.isClosed)
+                    retry.ensure(token)
+                    val replacement = tls()
+                    retry.attach(token, replacement)
+                    retry.finish(token, true)
+                    retry.detach()?.close()
+                }
+                busy.ensure(activeToken)
+                busy.finish(activeToken, true)
+                assertFalse(firstSocket.isClosed)
+            }
+        } finally {
+            first.detach()?.close()
+            second.detach()?.close()
+            firstSocket.close()
+            secondSocket.close()
+        }
+    }
+
+    @Test fun oldDeadlineAndNetworkLossDoNotLeaveAReusedStaleSocket() {
+        val lane = DotLane({ false }) { 0L }
+        val oldToken = Any()
+        val freshToken = Any()
+        val first = tls()
+        val fresh = tls()
+        try {
+            lane.begin(oldToken)
+            lane.attach(oldToken, first)
+            lane.finish(oldToken, false)
+            assertTrue(first.isClosed)
+            lane.begin(freshToken)
+            assertNull(lane.select(freshToken, false).cached)
+            lane.attach(freshToken, fresh)
+            lane.expire(oldToken)
+            lane.ensure(freshToken)
+            assertFalse(fresh.isClosed)
+            lane.detach()?.close()
+            assertTrue(fresh.isClosed)
+            assertThrows(SocketTimeoutException::class.java) { lane.ensure(freshToken) }
+            lane.finish(freshToken, false)
+            val nextToken = Any()
+            lane.begin(nextToken)
+            assertNull(lane.select(nextToken, false).cached)
+            lane.finish(nextToken, true)
+        } finally { first.close(); fresh.close(); lane.detach()?.close() }
+    }
+
+    @Test fun fixedFailureCategoriesSeparateTransportProtocolAndTlsWithoutSensitiveText() {
+        val wrapped = SSLException("private host").apply { initCause(EOFException("private endpoint")) }
+        val retryable = dotStreamFailure(wrapped, true, "RESPONSE")
+        assertEquals("EOF", dotFailureCategory(retryable))
+        assertEquals("TLS", dotFailureCategory(wrapped))
+        assertEquals("SOCKET_IO", dotFailureCategory(SocketException("private host")))
+        assertEquals("TIMEOUT", dotFailureCategory(SocketTimeoutException("private host")))
+        assertEquals("TLS_HANDSHAKE", dotFailureCategory(SSLHandshakeException("private host")))
+        assertEquals("DNS_SHORT", dotFailureCategory(DotDnsResponseException(DotDnsResponseFault.SHORT)))
+        assertEquals("DNS_MISMATCH", dotFailureCategory(DotDnsResponseException(DotDnsResponseFault.MISMATCH)))
+        assertEquals("OTHER_IO", dotFailureCategory(IOException("private host")))
+    }
+}
