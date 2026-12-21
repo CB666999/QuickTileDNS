@@ -68,6 +68,21 @@ for path, terms in {
         check(term in source, 'Review required control in ' + str(path) + ' (' + term + ')')
     check('Dns.SYSTEM' not in source and 'InetAddress.getByName(' not in source, 'System fallback in ' + str(path))
 check('class OkHttpTransport' not in (dns/'DohClient.kt').read_text(), 'HTTP DNS transport reintroduced')
+# Sparkle DNS-only routing is intentional. Do not silently restore the
+# full IPv4 proxy or let non-DNS packets enter its local TCP handler.
+service = (dns/'DohVpnService.kt').read_text()
+check(re.findall(r'\.addRoute\(([^\n]*)\)', service) == ['DNS_ADDRESS, 32'],
+      'Expected only the virtual DNS host route')
+check('dnsOnlyRoute(links)' in service and 'it.destination.prefixLength == 32' in service,
+      'Activation must validate the DNS-only host route')
+check('Ipv4UdpForwarder(' not in service and service.count('Ipv4TcpForwarder(') == 1,
+      'Ordinary Internet forwarding reintroduced')
+check('datagram.dstIp == DNS_IPV4' in service and 'segment.dst == DNS_IPV4' in service and
+      'if (segment.dport == 53) dnsTcp.forward(segment)' in service,
+      'Virtual DNS destination or TCP DNS port guard missing')
+check('allowFamily(OsConstants.AF_INET6)' not in service,
+      'IPv6 family enabled in the DNS-only VPN')
+
 if errors:
     raise SystemExit('\n'.join(errors))
 print('Checked manifest, backup boundaries, update trust, TLS, DNS and credential rules')

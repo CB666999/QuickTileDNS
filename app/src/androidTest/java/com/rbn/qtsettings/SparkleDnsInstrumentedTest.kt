@@ -636,13 +636,13 @@ class SparkleDnsInstrumentedTest {
     }
 
     private fun assertAuditLocalBlock(domain: String) {
-        val external = InetAddress.getByAddress(byteArrayOf(8, 8, 8, 8))
+        val dns = InetAddress.getByName("10.111.222.2")
         for (type in listOf(1, 28, 65)) {
             val query = DnsMessage.buildQuery(domain, type)
             DatagramSocket().use { socket ->
                 socket.soTimeout = 5000
-                socket.connect(external, 53)
-                socket.send(DatagramPacket(query, query.size, external, 53))
+                socket.connect(dns, 53)
+                socket.send(DatagramPacket(query, query.size, dns, 53))
                 val reply = DatagramPacket(ByteArray(4096), 4096)
                 socket.receive(reply)
                 assertEquals(DnsMessage.RCODE_NXDOMAIN, DnsMessage.rcode(reply.data))
@@ -710,7 +710,9 @@ class SparkleDnsInstrumentedTest {
             val links = requireNotNull(cm.getLinkProperties(vpnNetwork))
             assertEquals(listOf(dns), links.dnsServers)
             assertTrue(links.routes.any { it.destination.address == dns && it.destination.prefixLength == 32 })
-            assertTrue(links.routes.any { it.isDefaultRoute && it.destination.address is Inet4Address })
+            assertFalse("DNS-only VPN must not route ordinary IPv4", links.routes.any {
+                it.isDefaultRoute && it.destination.address is Inet4Address &&
+                    it.type == android.net.RouteInfo.RTN_UNICAST })
             assertFalse(links.linkAddresses.any { it.address is Inet6Address })
             assertFalse(links.routes.any { it.isDefaultRoute && it.destination.address is Inet6Address &&
                 it.type == android.net.RouteInfo.RTN_UNICAST })
@@ -718,7 +720,7 @@ class SparkleDnsInstrumentedTest {
             DatagramSocket().use {
                 it.connect(InetAddress.getByName("192.0.2.1"), 443)
                 assertFalse(it.localAddress.isAnyLocalAddress)
-                assertEquals("10.111.222.1", it.localAddress.hostAddress)
+                assertNotEquals("Ordinary IPv4 must use Android's physical route", "10.111.222.1", it.localAddress.hostAddress)
             }
             QueryLog.enableRecording(true)
             val query = DnsMessage.buildQuery(domain)
@@ -733,20 +735,17 @@ class SparkleDnsInstrumentedTest {
                 assertEquals(DnsMessage.RCODE_NXDOMAIN, DnsMessage.rcode(reply.data))
                 assertEquals(domain, DnsMessage.question(reply.data)?.name)
             }
-            // An arbitrary external resolver address must be intercepted, not contacted.
-            val external = InetAddress.getByAddress(byteArrayOf(8, 8, 8, 8))
+            // DNS-only routing deliberately does not intercept app-owned
+            // external resolver sockets. Check route selection without sending DNS.
             DatagramSocket().use {
-                it.soTimeout = 5000
-                it.connect(external, 53)
-                it.send(DatagramPacket(query, query.size, external, 53))
-                val reply = DatagramPacket(ByteArray(512), 512)
-                it.receive(reply)
-                assertEquals(external, reply.address)
-                assertEquals(DnsMessage.RCODE_NXDOMAIN, DnsMessage.rcode(reply.data))
+                it.connect(InetAddress.getByAddress(byteArrayOf(8, 8, 8, 8)), 53)
+                assertFalse(it.localAddress.isAnyLocalAddress)
+                assertNotEquals("10.111.222.1", it.localAddress.hostAddress)
             }
+            // TCP DNS must work at the same virtual endpoint as UDP.
             java.net.Socket().use { socket ->
                 socket.soTimeout = 8000
-                socket.connect(java.net.InetSocketAddress(external, 53), 5000)
+                socket.connect(java.net.InetSocketAddress(dns, 53), 5000)
                 val frame = java.io.DataOutputStream(socket.getOutputStream())
                 frame.writeShort(query.size)
                 frame.write(query)
@@ -757,12 +756,20 @@ class SparkleDnsInstrumentedTest {
                 assertEquals(DnsMessage.RCODE_NXDOMAIN, DnsMessage.rcode(answer))
                 assertEquals(domain, DnsMessage.question(answer)?.name)
             }
-            for (port in listOf(853, 443)) {
-                val connected = runCatching {
-                    java.net.Socket().use { it.connect(java.net.InetSocketAddress(external, port), 2000) }
-                }.isSuccess
-                assertFalse("External encrypted DNS destination unexpectedly connected", connected)
-            }
+            // Regression for the reported browser stalls: actual TLS/HTTPS
+            // through Android while the local filter is enabled, not just DNS.
+            val https = java.net.URL("https://my.nextdns.io/").openConnection(java.net.Proxy.NO_PROXY) as javax.net.ssl.HttpsURLConnection
+            try {
+                https.connectTimeout = 10_000
+                https.readTimeout = 10_000
+                https.instanceFollowRedirects = false
+                val response = https.responseCode
+                assertTrue("Ordinary HTTPS failed with local filtering: HTTP $response", response in 200..399)
+                if (response == 200) https.inputStream.use {
+                    assertTrue("HTTPS returned no content", it.read() != -1)
+                }
+                android.util.Log.i("QtWeekly", "directHttps=ok")
+            } finally { https.disconnect() }
             awaitState("Local block missing from history") {
                 QueryLog.snapshot().any { it.domain == domain && it.status == QueryStatus.BLOCKED }
             }
@@ -846,7 +853,7 @@ class SparkleDnsInstrumentedTest {
     }
 
     /** Independent emulator control: native strict DNS recovery without ever starting a VPN.
-     * This distinguishes native resolver/environment problems from full-tunnel teardown.
+     * This distinguishes native resolver/environment problems from DNS-tunnel teardown.
      */
     @Test fun emulatorNativeStrictDnsRecoveryWithoutVpn() {
         assumeTrue(Build.HARDWARE in setOf("ranchu", "goldfish"))
@@ -1100,7 +1107,7 @@ class SparkleDnsInstrumentedTest {
             }
             true
         } catch (_: java.io.IOException) { false }
-        assertFalse("Unexpected IPv6 send on full VPN", sent)
+        assertFalse("Unexpected IPv6 send on DNS-only VPN", sent)
         QueryLog.clear()
         val label = "qt-local-" + java.util.UUID.randomUUID()
         try {

@@ -135,6 +135,8 @@ def report(native_control=False, expected_doh=False, expected_dot=False):
         print("\n".join(summary))
         (folder/"probe.md").write_text("\n\n".join(summary) + "\n")
         return
+    if "directHttps=ok" not in metrics:
+        raise ValueError("Missing real HTTPS connectivity with local filtering")
     match = re.search(r"queries=200 cpuMs=\d+ elapsedMs=\d+ baseKiB=\d+ peakKiB=\d+", metrics)
     if not match:
         raise ValueError("No workload measurements")
@@ -144,7 +146,9 @@ def report(native_control=False, expected_doh=False, expected_dot=False):
         raise ValueError("BatteryStats estimate unavailable")
     if float(estimate[1]) > 50:
         raise ValueError("Emulator workload exceeded 50 mAh")
-    summary = ["IPv4 control exchange OK, no cleartext probe names or IPv6 marker captured",
+    summary = ["Ordinary HTTPS with local filtering: OK",
+               "IPv4 control exchange OK, no cleartext probe names or IPv6 marker captured",
+               "Scope: system DNS tests; app-owned external IPv4 DNS is not intercepted",
                *restored_dns(metrics),
                *((dot_stop_recovery(metrics) + sustained_dot(metrics, os.getenv("QT_QUICK") == "1")) if expected_dot else []),
                *(sustained_dns(metrics) if expected_doh else []),

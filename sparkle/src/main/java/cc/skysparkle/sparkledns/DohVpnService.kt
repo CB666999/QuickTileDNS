@@ -34,10 +34,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TUN_ADDRESS = "10.111.222.1"
 private const val DNS_ADDRESS = "10.111.222.2"
+private const val DNS_IPV4 = 0x0A6FDE02 // 10.111.222.2 in network byte order
 private const val MTU = 4096
-private fun fullDnsRoute(links: android.net.LinkProperties?) =
+// Sparkle's DNS-only VPN needs the virtual DNS host route, not a default route.
+private fun dnsOnlyRoute(links: android.net.LinkProperties?) =
     links != null && links.dnsServers.singleOrNull()?.hostAddress == DNS_ADDRESS &&
-        links.routes.any { it.isDefaultRoute && it.destination.address is java.net.Inet4Address }
+        links.routes.any { it.destination.address.hostAddress == DNS_ADDRESS &&
+            it.destination.prefixLength == 32 && it.type == android.net.RouteInfo.RTN_UNICAST } &&
+        links.routes.none { it.isDefaultRoute && it.destination.address is java.net.Inet4Address &&
+            it.type == android.net.RouteInfo.RTN_UNICAST }
 // The link stamp deliberately omits unrelated properties (e.g. MTU or
 // metering changes). Only a change to the actual default DNS path invalidates
 // a pending resolver challenge.
@@ -54,7 +59,7 @@ private fun localDnsRoute(cm: android.net.ConnectivityManager?): LocalDnsRoute? 
     val caps = manager.getNetworkCapabilities(network) ?: return@runCatching null
     if (!caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) return@runCatching null
     val links = manager.getLinkProperties(network) ?: return@runCatching null
-    if (!fullDnsRoute(links) || manager.activeNetwork != network) return@runCatching null
+    if (!dnsOnlyRoute(links) || manager.activeNetwork != network) return@runCatching null
     LocalDnsRoute(network, links.interfaceName, links.isPrivateDnsActive, links.privateDnsServerName)
 }.getOrNull()
 
@@ -120,7 +125,7 @@ private const val UPDATE_CHECK_MS = 3 * 60 * 60 * 1000L
 // rather than on the main thread, where the service stops them
 private val closer = Executors.newSingleThreadExecutor { r -> Thread(r, "doh-close").apply { isDaemon = true } }
 
-// Local IPv4 full tunnel. Ordinary TCP/UDP uses protected sockets; all port 53 stays local.
+// DNS-only VPN: Android routes ordinary Internet traffic directly.
 enum class LiveResolverSwitch { UNSUPPORTED, FAILED, COMMITTED }
 
 class DohVpnService : VpnService() {
@@ -437,7 +442,7 @@ class DohVpnService : VpnService() {
         }
         routeLog("start")
 
-        // A nonfunctional full tunnel must not become an accidental permanent kill switch.
+        // A nonfunctional DNS tunnel must not leave the system resolver stranded.
         // Leave enough time for Android validation and for the explicit compatibility choice.
         fun armRouteDeadline() {
             if (routeDeadline != null) return
@@ -662,8 +667,8 @@ class DohVpnService : VpnService() {
             .addDnsServer(DNS_ADDRESS)
             .setMtu(MTU)
             .setBlocking(true)
-            // DNS-only experiment: route only the virtual DNS endpoint through the VPN.
-            // Retain the IPv6 family restriction; verify actual egress in device tests.
+            // Restore Sparkle's original DNS-only routing. Ordinary IPv4 stays
+            // with Android; no IPv6 family, address or route is added.
             .allowFamily(OsConstants.AF_INET)
         builder.setMetered(false)
 
@@ -679,7 +684,7 @@ class DohVpnService : VpnService() {
 
         val next = try {
             Session(tun, provider, DohClient(this, provider) { socket -> protect(socket) },
-                { socket -> protect(socket) }, { socket -> protect(socket) }, ::onSessionFailed) { source, generation, ok, reason ->
+                { socket -> protect(socket) }, ::onSessionFailed) { source, generation, ok, reason ->
                 mainHandler.post {
                     if (source === session && active.value == generation.provider && source.healthIsCurrent(generation, ok, reason)) {
                         DnsDiagnosis.health(generation.provider.protocolName, if (ok) null else reason?.name ?: "UNKNOWN")
@@ -933,15 +938,12 @@ private class Session(
     private val tun: ParcelFileDescriptor,
     provider: DohProvider,
     doh: DohClient,
-    protectUdp: (java.net.DatagramSocket) -> Boolean,
     private val protectTcp: (java.net.Socket) -> Boolean,
     private val onFailure: (Session) -> Unit,
     private val report: (Session, Session.ResolverGeneration, Boolean, DnsFailure?) -> Unit,
 ) {
     private val alive = AtomicBoolean(true)
     private val output = FileOutputStream(tun.fileDescriptor)
-    private val udp = Ipv4UdpForwarder(protectUdp) { emit(it) }
-    private val tcp = Ipv4TcpForwarder(protectTcp, { emit(it) }) { _, _ -> null }
 
     /** All resolver-specific state belongs to this generation. No response,
      * cached value, worker, TCP DNS flow or health notification from a retired
@@ -985,9 +987,8 @@ private class Session(
         old.retire()
     }
 
-    // Ordinary connections stay live across both resolver and physical handovers.
+    // Android owns ordinary connections; only encrypted DNS needs recovery.
     fun resetForwarding() {
-        tcp.reset(); udp.reset()
         // A proven physical loss invalidates persistent DoT sockets, while
         // keeping the verified TUN and the selected encrypted resolver.
         resolver.client.onPhysicalNetworkLost()
@@ -1135,12 +1136,7 @@ private class Session(
         // possibly reused by something else
         if (Thread.currentThread() !== reader) runCatching { reader.join(READER_JOIN_MS) }
         runCatching { tun.close() }
-        // Release Android routing first; socket cleanup must not prolong an outage.
-        closer.execute {
-            udp.close()
-            tcp.close()
-            // Resolver-specific sockets and workers were retired separately.
-        }
+        // The resolver generation already retires its own sockets and workers.
     }
 
     private fun readLoop() {
@@ -1184,14 +1180,16 @@ private class Session(
                 try {
                     val datagram = Packet.parseUdp(buf, n)
                     if (datagram != null) {
-                        if (datagram.dstPort == 53) dispatch(datagram)
-                        else if (DnsEgressPolicy.blockUdp(datagram.dstIp, datagram.dstPort)) {
-                            // Fail prohibited QUIC/DoQ promptly instead of silently
-                            // dropping every handshake until the browser times out.
-                            Packet.udpPortUnreachable(buf, n)?.let { emit(it) }
-                        } else udp.forward(datagram)
+                        if (datagram.dstIp == DNS_IPV4) {
+                            if (datagram.dstPort == 53 && datagram.payload.isNotEmpty()) dispatch(datagram)
+                            else Packet.udpPortUnreachable(buf, n)?.let { emit(it) }
+                        }
                     } else Ipv4TcpPacket.parse(buf, n)?.let { segment ->
-                        if (segment.dport == 53) resolver.dnsTcp.forward(segment) else tcp.forward(segment)
+                        if (segment.dst == DNS_IPV4) {
+                            // Keep TCP DNS support, but never start a general TCP proxy.
+                            val dnsTcp = resolver.dnsTcp
+                            if (segment.dport == 53) dnsTcp.forward(segment) else dnsTcp.abort(segment)
+                        }
                     }
                     badPackets = 0
                 } catch (e: RejectedExecutionException) {
