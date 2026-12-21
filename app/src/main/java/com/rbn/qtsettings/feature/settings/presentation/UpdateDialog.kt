@@ -23,7 +23,7 @@ internal fun UpdateDialog(close: () -> Unit) {
     val updates = remember { AppUpdates(context.applicationContext) }
     val scope = rememberCoroutineScope()
     var token by remember { mutableStateOf("") }
-    var daily by remember { mutableStateOf(updates.daily) }
+    var weekly by remember { mutableStateOf(updates.weekly) }
     var wifi by remember { mutableStateOf(updates.wifi) }
     var configured by remember { mutableStateOf(updates.configured) }
     var latest by remember { mutableStateOf(updates.release) }
@@ -87,33 +87,37 @@ internal fun UpdateDialog(close: () -> Unit) {
             return@AppDialog
         }
         Text("GitHub-Update-Quelle · ${updates.repository}")
-        Text("Benötigt einen DNS-Anbieter und ein Fine-grained Token nur für dieses Repository mit Contents auf Read-only. QuickTile schützt den Zugang mit dem Android Keystore.")
-        SecretField(if (configured) "Zugang ersetzen (optional)" else "GitHub-Token", token) {
-            if (!busy) token = it.take(320)
+        if (updates.publicSource) {
+            Text("Öffentliche Update-Quelle · kein GitHub-Token erforderlich.")
+        } else {
+            Text("Benötigt einen DNS-Anbieter und ein Fine-grained Token nur für dieses Repository mit Contents auf Read-only. QuickTile schützt den Zugang mit dem Android Keystore.")
+            SecretField(if (configured) "Zugang ersetzen (optional)" else "GitHub-Token", token) {
+                if (!busy) token = it.take(320)
+            }
         }
-        SettingsSwitchRow("Täglich prüfen", daily, { daily = it }, enabled = !busy,
-            summary = "Benachrichtigen, wenn eine neue Version verfügbar ist")
+        SettingsSwitchRow("Wöchentlich prüfen", weekly, { weekly = it }, enabled = !busy,
+            summary = "Einmal pro Woche nach neuen Versionen suchen und benachrichtigen")
         SettingsSwitchRow("Nur WLAN", wifi, { wifi = it }, enabled = !busy,
             summary = "Auch für manuelle Prüfung und Download")
         Button(enabled = !busy && (configured || token.isNotBlank()), onClick = {
             perform {
-                withContext(Dispatchers.IO) { updates.configure(token, daily, wifi) }
+                withContext(Dispatchers.IO) { updates.configure(token, weekly, wifi) }
                 token = ""
-                if (daily && Build.VERSION.SDK_INT >= 33 && !updates.notifications.areNotificationsEnabled()) {
+                if (weekly && Build.VERSION.SDK_INT >= 33 && !updates.notifications.areNotificationsEnabled()) {
                     notify.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
                 val result = withContext(Dispatchers.IO) { updates.checkNow(guard, false) }
                 if (result == null) "QuickTile ist aktuell." else "Update verfügbar"
             }
-        }) { Text("Speichern und prüfen") }
+        }) { Text("Speichern und jetzt prüfen") }
         if (configured) TextButton(enabled = !busy, onClick = {
             perform {
                 withContext(Dispatchers.IO) { updates.clear() }
                 token = ""
-                daily = false
+                weekly = false
                 wifi = true
-                "Zugang entfernt. Automatische Prüfung ist aus."
+                "Update-Daten entfernt. Automatische Prüfung ist aus."
             }
-        }) { Text("Zugang und Update-Dateien löschen") }
+        }) { Text(if (updates.publicSource) "Update-Daten löschen und Prüfung ausschalten" else "Zugang und Update-Dateien löschen") }
     }
 }

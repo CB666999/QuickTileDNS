@@ -102,7 +102,7 @@ internal fun DiagnosisDialog(close: () -> Unit) {
                 progress = { (r.optLong("elapsed_ms").toFloat() / r.optLong("planned_ms").coerceAtLeast(1)).coerceIn(0f, 1f) },
                 modifier = Modifier.fillMaxWidth()
             )
-            for ((key, name) in listOf("dot" to "DoT", "doh" to "DoH")) {
+            for ((key, name) in listOf("dot" to "DoT")) {
                 val counts = r.optJSONObject(key) ?: continue
                 Text(name, style = MaterialTheme.typography.titleSmall)
                 Text("${counts.optLong("total")} Anfragen · ${counts.optLong("failed")} Fehler · ${counts.optLong("locally_blocked")} blockiert")

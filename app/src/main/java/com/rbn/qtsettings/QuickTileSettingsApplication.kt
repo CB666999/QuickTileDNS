@@ -36,6 +36,7 @@ class QuickTileSettingsApplication : Application() {
         Thread({
             SparkleBridge.syncProfile(this)
             runCatching { ddns.resume() }
+            runCatching { com.rbn.qtsettings.platform.update.AppUpdates(this).schedule() }
             // Remove pre-2.4 statistics, including an interrupted atomic write.
             deleteFile("stats.bin")
             deleteFile("stats.bin.tmp")

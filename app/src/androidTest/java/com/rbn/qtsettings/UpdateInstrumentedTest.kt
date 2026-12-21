@@ -14,6 +14,26 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class UpdateInstrumentedTest {
+    @Test fun publicChannelUsesNoTokenAndSchedulesOnlyWeekly() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        val prefs = app.getSharedPreferences("private_updates", Context.MODE_PRIVATE)
+        val updates = AppUpdates(app, AppUpdates.PUBLIC_REPOSITORY)
+        val scheduler = requireNotNull(app.getSystemService(JobScheduler::class.java))
+        try {
+            updates.clear()
+            assertTrue(updates.publicSource)
+            assertTrue(updates.configured)
+            updates.configure("", true, true)
+            assertFalse(prefs.contains("access"))
+            assertTrue(updates.weekly)
+            assertEquals(604800000L, requireNotNull(scheduler.getPendingJob(4917)).intervalMillis)
+            updates.schedule()
+            assertEquals(604800000L, requireNotNull(scheduler.getPendingJob(4917)).intervalMillis)
+            updates.configure("", false, true)
+            assertNull(scheduler.getPendingJob(4917))
+        } finally { updates.clear() }
+    }
+
     @Test fun localCredentialIsEncryptedAndOnlyVerifiedDirectoryIsShared() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext
         val prefs = app.getSharedPreferences("private_updates", Context.MODE_PRIVATE)
@@ -28,7 +48,7 @@ class UpdateInstrumentedTest {
             assertTrue(runCatching { UpdateKey.open(stored, "another/updates") }.isFailure)
             assertFalse(AppUpdates(app, "another/updates").configured)
             assertFalse(AppUpdates(app, "").sourceAvailable)
-            assertEquals(86400000L, requireNotNull(scheduler.getPendingJob(4917)).intervalMillis)
+            assertEquals(604800000L, requireNotNull(scheduler.getPendingJob(4917)).intervalMillis)
             val authority = app.packageName + ".updates"
             assertTrue(runCatching { FileProvider.getUriForFile(app, authority, File(app.cacheDir, "other.apk")) }.isFailure)
             assertEquals("content", FileProvider.getUriForFile(app, authority, File(app.cacheDir, "verified-update/app.apk")).scheme)

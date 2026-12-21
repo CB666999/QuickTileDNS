@@ -16,7 +16,7 @@ This project began as a clean source snapshot of the experimental 2.5.8 IPv4 ful
 - DNS-only scope: known dedicated public resolver addresses and known encrypted-DNS hostnames are guarded, but apps using unknown external IPv4 resolver addresses or HTTPS endpoints can still bypass local DNS filtering. This is not a full Internet VPN or an app firewall.
 - No kill switch. The VPN releases its routes on manual stop or permanent failure and attempts to restore the prior native DNS selection. Android/user settings may independently affect connectivity.
 - DDNS is optional; no domain or token is preconfigured.
-- The private updater is inactive by default. A distributor can opt in with `-PupdateRepository=owner/repository`; use only a trusted build/release channel. Tokens are bound to that repository and stored using Android Keystore.
+- The public updater checks once per week by default (Wi-Fi only by default); manual checks remain available. No GitHub token is sent to CB666999/QuickTileDNS. A distributor may override the channel with `-PupdateRepository=owner/repository` (private token required) or disable it with an empty property. The update channel needs a signed latest.sig on quicktile-updates and an APK at the referenced immutable commit; only signed upgrades with matching package, signer and SHA-256 are accepted. No untested build is published automatically.
 
 ## Build and verification
 

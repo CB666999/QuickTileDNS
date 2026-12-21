@@ -12,7 +12,7 @@ class UpdateJob : JobService() {
         current = guard
         Thread({
             val updates = AppUpdates(applicationContext)
-            if (updates.daily && updates.configured) {
+            if (updates.weekly && updates.configured) {
                 runCatching { updates.checkNow(guard, true) }
             }
             Handler(mainLooper).post {

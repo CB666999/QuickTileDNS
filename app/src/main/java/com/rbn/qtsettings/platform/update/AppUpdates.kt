@@ -33,13 +33,16 @@ internal class AppUpdates(
     val repository: String = BuildConfig.UPDATE_REPOSITORY
 ) {
     val sourceAvailable get() = ReleaseSource.isValidRepository(repository)
+    val publicSource get() = repository.equals(PUBLIC_REPOSITORY, ignoreCase = true)
     private val prefs = app.getSharedPreferences("private_updates", Context.MODE_PRIVATE)
     private val pm = app.packageManager
     private val flags = PackageManager.GET_SIGNING_CERTIFICATES
     private val installed = pm.getPackageInfo(app.packageName, flags)
     val version get() = installed.versionName.orEmpty()
-    val configured get() = sourceAvailable && prefs.getString("repository", null) == repository && prefs.contains("access")
-    val daily get() = prefs.getBoolean("daily", false)
+    val configured get() = sourceAvailable && (publicSource ||
+        (prefs.getString("repository", null) == repository && prefs.contains("access")))
+    // Migrate old opt-in/out choice; new public installs check once per week.
+    val weekly get() = prefs.getBoolean("weekly", prefs.getBoolean("daily", publicSource))
     val wifi get() = prefs.getBoolean("wifi", true)
     val last get() = prefs.getLong("checked", 0)
     private fun readRelease(text: String): Release {
@@ -47,44 +50,51 @@ internal class AppUpdates(
         val key = java.security.cert.CertificateFactory.getInstance("X.509").generateCertificate(cert.inputStream()).publicKey
         return Release.parse(verifiedPayload(text, key))
     }
-    val release get() = runCatching { check(configured); readRelease(prefs.getString("release", null).orEmpty()) }
+    val release get() = runCatching { check(configured && prefs.getString("repository", null) == repository); readRelease(prefs.getString("release", null).orEmpty()) }
         .getOrNull()?.takeIf { it.code > installed.longVersionCode }
     val notifications get() = requireNotNull(app.getSystemService(NotificationManager::class.java))
     private val directory get() = File(app.cacheDir, "verified-update")
     val canInstall get() = pm.canRequestPackageInstalls()
     fun permissionIntent() = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, "package:${app.packageName}".toUri())
 
-    fun configure(token: String, daily: Boolean, wifi: Boolean) {
+    fun configure(token: String, weekly: Boolean, wifi: Boolean) {
         require(sourceAvailable)
         check(prefs.commitChecked {
-            if (token.isNotBlank()) {
+            if (publicSource) {
+                require(token.isBlank())
+                if (prefs.getString("repository", null) != repository) remove("release").remove("checked")
+                putString("repository", repository)
+                remove("access")
+            } else if (token.isNotBlank()) {
                 if (!configured) remove("release").remove("checked")
                 putString("repository", repository)
                 putString("access", UpdateKey.seal(token.trim(), repository))
             } else require(configured)
-            putBoolean("daily", daily).putBoolean("wifi", wifi)
+            remove("daily").putBoolean("weekly", weekly).putBoolean("wifi", wifi)
         })
-        schedule()
+        schedule(force = true)
     }
 
     fun clear() {
-        check(prefs.commitChecked { clear() })
-        schedule()
+        check(prefs.commitChecked { clear(); putBoolean("weekly", false) })
+        schedule(force = true)
         notifications.cancel(ID)
         directory.deleteRecursively()
         UpdateKey.clear()
     }
 
-    fun schedule() {
+    fun schedule(force: Boolean = false) {
         val scheduler = requireNotNull(app.getSystemService(JobScheduler::class.java))
-        if (!daily || !configured) {
+        if (!weekly || !configured) {
             scheduler.cancel(ID)
             return
         }
+        // Do not reset the seven-day timer every time the app process starts.
+        if (!force && scheduler.getPendingJob(ID)?.intervalMillis == CHECK_INTERVAL_MS) return
         val network = NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
         if (wifi) network.addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
         val job = JobInfo.Builder(ID, ComponentName(app, UpdateJob::class.java))
-            .setPeriodic(TimeUnit.DAYS.toMillis(1)).setRequiredNetwork(network.build())
+            .setPeriodic(CHECK_INTERVAL_MS).setRequiredNetwork(network.build())
             .setRequiresBatteryNotLow(true).setPersisted(true).build()
         check(scheduler.schedule(job) == JobScheduler.RESULT_SUCCESS)
     }
@@ -96,7 +106,8 @@ internal class AppUpdates(
         if (Prefs(app).resolve().url.isBlank()) error("DNS-Anbieter fehlt")
         guard.restrict(wifi)
         check(configured)
-        return ReleaseSource(app, repository, UpdateKey.open(requireNotNull(prefs.getString("access", null)), repository), guard)
+        val token = if (publicSource) null else UpdateKey.open(requireNotNull(prefs.getString("access", null)), repository)
+        return ReleaseSource(app, repository, token, guard)
     }
 
     fun checkNow(guard: TransferGuard, background: Boolean): Release? {
@@ -105,12 +116,12 @@ internal class AppUpdates(
         guard.checkActive()
         check(configured)
         check(latest.code >= installed.longVersionCode)
-        check(prefs.commitChecked { putString("release", json).putLong("checked", System.currentTimeMillis()) })
+        check(prefs.commitChecked { putString("repository", repository).putString("release", json).putLong("checked", System.currentTimeMillis()) })
         if (latest.code == installed.longVersionCode) {
             notifications.cancel(ID)
             return null
         }
-        if (background && daily && notifications.areNotificationsEnabled()) notifyUpdate(latest)
+        if (background && weekly && notifications.areNotificationsEnabled()) notifyUpdate(latest)
         return latest
     }
 
@@ -148,6 +159,8 @@ internal class AppUpdates(
 
     companion object {
         const val ACTION = "com.rbn.qtsettings.sparkledns.UPDATES"
+        const val PUBLIC_REPOSITORY = "CB666999/QuickTileDNS"
+        val CHECK_INTERVAL_MS = TimeUnit.DAYS.toMillis(7)
         private const val ID = 4917
         private val downloadLock = Any()
     }
