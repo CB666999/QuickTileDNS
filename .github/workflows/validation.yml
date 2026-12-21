@@ -1,9 +1,9 @@
 name: QuickTileDNS validation
 on:
   push:
-    branches: [main]
+    branches: [main, 'test/dns-only-2.6.8']
   pull_request:
-    branches: [main]
+    branches: [main, 'fix/dot-only-2.6.2']
   workflow_dispatch:
 permissions:
   contents: read
