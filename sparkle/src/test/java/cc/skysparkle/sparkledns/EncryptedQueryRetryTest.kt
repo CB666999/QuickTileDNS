@@ -41,7 +41,7 @@ class EncryptedQueryRetryTest {
         }
         assertEquals(3, DnsMessage.rcode(queryDohWithBudget(transport, query, 4500L, { now }, { false })))
         assertEquals(2, calls)
-        assertSame(wrapped, dotStreamFailure(wrapped, false, "RESPONSE"))
+        assertEquals("SOCKET_IO", dotFailureCategory(dotStreamFailure(wrapped, false, "RESPONSE")))
         assertSame(wrapped, dotStreamFailure(wrapped, true, "TLS_HANDSHAKE"))
         val handshake = javax.net.ssl.SSLHandshakeException("bad certificate").apply {
             initCause(java.net.SocketException("closed"))

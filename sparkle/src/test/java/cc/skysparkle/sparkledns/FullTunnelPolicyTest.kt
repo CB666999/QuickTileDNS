@@ -71,6 +71,8 @@ class FullTunnelPolicyTest {
             val framed = bytes { writeShort(query.size); write(query) }
             it.forward(packet(101, serverSeq, Ipv4TcpPacket.ACK, framed.copyOfRange(0, 1)))
             assertEquals(102, next().ack)
+            // TCP/53 remains a local stream even if every physical network disappears.
+            it.networkLost(PhysicalPathLoss.ALL)
             it.forward(packet(102, serverSeq, Ipv4TcpPacket.ACK, framed.copyOfRange(1, framed.size)))
             assertEquals(101 + framed.size, next().ack)
             assertArrayEquals(query, queries.poll(5, TimeUnit.SECONDS))

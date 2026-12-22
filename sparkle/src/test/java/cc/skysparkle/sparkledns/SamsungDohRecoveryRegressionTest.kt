@@ -124,7 +124,7 @@ class SamsungDohRecoveryRegressionTest {
         } finally { hold.countDown(); thread.join(3000) }
         assertEquals("OK", gate.tryRun { "OK" })
         for (i in 0..10) backoff.completed(RecoveryProbeResult.FAILED)
-        assertEquals(8000L, backoff.delay())
+        assertEquals(4000L, backoff.delay())
         backoff.completed(RecoveryProbeResult.OK)
         assertEquals(1000L, backoff.delay())
     }

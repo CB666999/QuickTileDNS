@@ -96,10 +96,10 @@ class DohStabilityBudgetTest {
 
     @Test fun recoveryBackoffIsBoundedAndResetsAfterSuccess() {
         val backoff = DnsRecoveryBackoff()
-        assertEquals(listOf(1000L, 2000L, 4000L, 8000L, 8000L, 8000L),
+        assertEquals(listOf(1000L, 2000L, 4000L, 4000L, 4000L, 4000L),
             List(6) { backoff.delay().also { backoff.completed(RecoveryProbeResult.FAILED) } })
         backoff.completed(RecoveryProbeResult.SKIPPED)
-        assertEquals(8000L, backoff.delay())
+        assertEquals(4000L, backoff.delay())
         backoff.completed(RecoveryProbeResult.OK)
         assertEquals(1000L, backoff.delay())
     }

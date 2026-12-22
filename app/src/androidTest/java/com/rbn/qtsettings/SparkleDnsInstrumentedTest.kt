@@ -812,6 +812,7 @@ class SparkleDnsInstrumentedTest {
                 https.connectTimeout = 10_000
                 https.readTimeout = 10_000
                 https.instanceFollowRedirects = false
+                android.util.Log.i("QtWeekly", "directHttps=start")
                 val response = https.responseCode
                 assertTrue("Ordinary HTTPS failed with local filtering: HTTP $response", response in 200..399)
                 if (response == 200) https.inputStream.use {

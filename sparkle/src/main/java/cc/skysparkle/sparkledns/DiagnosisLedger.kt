@@ -1,6 +1,6 @@
 package cc.skysparkle.sparkledns
 
-/** Only fixed categories and numeric measurements; no DNS names, addresses or profile IDs. */
+/** Fixed categories and measurements; separate opt-in public service/filter attribution. */
 internal class DiagnosisLedger(val startedAt: Long, val durationMs: Long, val wallStart: Long) {
     data class Event(val offsetMs: Long, val kind: String, val detail: String, val durationMs: Long?)
     data class Counts(val ok: Long = 0, val cached: Long = 0, val blocked: Long = 0, val failed: Long = 0,
@@ -17,7 +17,8 @@ internal class DiagnosisLedger(val startedAt: Long, val durationMs: Long, val wa
         val firstBattery: Int?, val lastBattery: Int?, val longestFailure: Long, val failureOpen: Boolean,
         val samples: Long, val maxSampleGap: Long, val details: Map<String, Long>,
         val servfailReplies: Map<String, Long>,
-        val servfailEdeStatus: Map<String, Long>, val servfailEdeCodes: Map<String, Long>)
+        val servfailEdeStatus: Map<String, Long>, val servfailEdeCodes: Map<String, Long>,
+        val blockedServiceSources: Map<String, Long>)
 
     private val counts = mutableMapOf("DoT" to Counts(), "DoH" to Counts())
     private val events = ArrayDeque<Event>()
@@ -26,6 +27,7 @@ internal class DiagnosisLedger(val startedAt: Long, val durationMs: Long, val wa
     private val servfailReplies = linkedMapOf<String, Long>()
     private val servfailEdeStatus = linkedMapOf<String, Long>()
     private val servfailEdeCodes = linkedMapOf<String, Long>()
+    private val blockedServiceSources = linkedMapOf<String, Long>()
     private var dropped = 0L
     private var probeOk = 0L
     private var probeFailed = 0L
@@ -116,6 +118,15 @@ internal class DiagnosisLedger(val startedAt: Long, val durationMs: Long, val wa
         append(now, kind, "$protocol:$code", duration)
     }
 
+    @Synchronized fun blockedService(now: Long, protocol: String, attribution: String) {
+        if (!accepts(now)) return
+        val key = "$protocol:$attribution"
+        val bucket = if (key in blockedServiceSources || blockedServiceSources.size < 256)
+            key else "OVERFLOW"
+        blockedServiceSources[bucket] = (blockedServiceSources[bucket] ?: 0L) + 1
+        append(now, "chatgpt-block-source", key, null)
+    }
+
     @Synchronized fun health(now: Long, protocol: String, reason: String?) {
         if (!accepts(now)) return
         if (reason != null) {
@@ -173,6 +184,6 @@ internal class DiagnosisLedger(val startedAt: Long, val durationMs: Long, val wa
         return Snapshot(elapsed, counts.getValue("DoT"), counts.getValue("DoH"), events.toList(),
             dropped, probeOk, probeFailed, probeSkipped, firstBattery, lastBattery,
             maxOf(longestFailure, openSpan), failureSince != null, samples, maxSampleGap, details.toMap(), servfailReplies.toMap(),
-            servfailEdeStatus.toMap(), servfailEdeCodes.toMap())
+            servfailEdeStatus.toMap(), servfailEdeCodes.toMap(), blockedServiceSources.toMap())
     }
 }

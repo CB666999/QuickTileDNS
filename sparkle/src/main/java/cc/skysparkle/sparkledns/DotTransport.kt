@@ -19,10 +19,11 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
 // Android TLS may wrap an established socket reset in SSLException.
-// Only a proven I/O loss on a previously authenticated stream is retryable.
-internal fun dotStreamFailure(error: javax.net.ssl.SSLException, reused: Boolean, phase: String): IOException {
-    if (!reused || (phase != "REQUEST" && phase != "RESPONSE") ||
-        error.javaClass != javax.net.ssl.SSLException::class.java) return error
+// Only a proven I/O loss on an already authenticated stream is retryable, including the first query.
+internal fun dotStreamFailure(error: javax.net.ssl.SSLException, @Suppress("UNUSED_PARAMETER") reused: Boolean, phase: String): IOException {
+    if ((phase != "REQUEST" && phase != "RESPONSE") ||
+        error.javaClass != javax.net.ssl.SSLException::class.java ||
+        generateSequence<Throwable>(error) { it.cause }.take(6).any { it is java.security.cert.CertificateException }) return error
     return when (error.cause) {
         is java.net.SocketException, is java.io.EOFException -> IOException("DoT stream disconnected", error)
         else -> error
@@ -186,6 +187,13 @@ internal class DotLane(
         runCatching { old?.close() }
     }
 
+    @Synchronized fun detachIfAffected(loss: PhysicalPathLoss): Socket? {
+        // A not-yet-connected raw socket has no proven source. Let its
+        // bounded connect proceed on the surviving route.
+        val current = socket ?: return null
+        return if (loss.affects(current.localAddress)) detach() else null
+    }
+
     @Synchronized fun detach(): Socket? {
         invalid = true
         val old = socket
@@ -219,6 +227,7 @@ internal class DotDnsResponseException(val fault: DotDnsResponseFault) : IOExcep
 internal fun dotFailureCategory(failure: IOException, deadlineCancelled: Boolean = false): String {
     val causes = generateSequence<Throwable>(failure) { it.cause }.take(6).toList()
     return when {
+        failure is DotAdmissionTimeout -> "ADMISSION_TIMEOUT"
         failure is DotDnsResponseException -> "DNS_${failure.fault.name}"
         failure is javax.net.ssl.SSLHandshakeException -> "TLS_HANDSHAKE"
         failure is javax.net.ssl.SSLPeerUnverifiedException -> "TLS_PEER"
@@ -264,6 +273,10 @@ internal class DotTransport(
     private val baseIdleLimitMs = idleLimitMs
     private val lanes = List(laneCount) { DotLane({ closed }, idleLimitMs) }
     private val slots = DotConnectionSlots(lanes)
+    private val pressure = if (diagnosticStage == "transport") DotPressure() else null
+    // Exactly one independent health lane, unused by data requests.
+    private val probeLane = DotLane({ closed }, idleLimitMs)
+    private val probeSlots = DotConnectionSlots(listOf(probeLane))
     private val handover = Any()
     private var networkGeneration = 0L // guarded by handover
 
@@ -281,7 +294,14 @@ internal class DotTransport(
         finally { failedPath.remove() }
     }
 
-    private fun exchange(message: ByteArray, timeoutMs: Long, forceFresh: Boolean, avoid: InetAddress? = null): ByteArray {
+    override fun probeQuery(message: ByteArray, timeoutMs: Long, fresh: Boolean): ByteArray {
+        val previous = if (fresh) failedPath.get() else null
+        failedPath.remove()
+        return exchange(message, timeoutMs, forceFresh = fresh, avoid = previous, probe = true)
+    }
+
+    private fun exchange(message: ByteArray, timeoutMs: Long, forceFresh: Boolean,
+        avoid: InetAddress? = null, probe: Boolean = false): ByteArray {
         if (closed || message.size !in 12..65535) throw IOException("Invalid DoT request")
         if (timeoutMs <= 0) throw SocketTimeoutException("DoT budget exhausted")
         val started = System.nanoTime()
@@ -301,7 +321,16 @@ internal class DotTransport(
             return left
         }
         fun socketTimeout() = remaining().coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-        return try { slots.withSlot(remaining()) { lane ->
+        var admitted = false
+        var freshAdmitted = false
+        return try {
+            if (!probe && pressure != null) {
+                phase = "ADMISSION"
+                pressure.acquire(deadline, priority = forceFresh)
+                admitted = true
+            }
+            phase = "SLOT_WAIT"
+            (if (probe) probeSlots else slots).withSlot(remaining()) { lane ->
             val token = Any()
             // A retry may lease a different lane. Force a new TLS connection
             // on that lane without invalidating the rest of the pool.
@@ -342,6 +371,12 @@ internal class DotTransport(
                     val ips = addresses(remaining())
                     lane.ensure(token)
                     if (ips.isEmpty()) throw IOException("No DoT bootstrap")
+                    if (!probe && pressure != null) {
+                        phase = "FRESH_ADMISSION"
+                        pressure.acquire(deadline, newConnection = true, priority = forceFresh)
+                        freshAdmitted = true
+                        lane.ensure(token)
+                    }
                     phase = "TCP_CONNECT"
                     val candidates = if (diagnosticStage == "transport") dotRetryCandidates(ips, avoid) else ips
                     val target = candidates[Math.floorMod(next.getAndIncrement(), candidates.size)]
@@ -392,15 +427,32 @@ internal class DotTransport(
                 // All validated DNS replies, including SERVFAIL, leave the
                 // authenticated stream usable. Only I/O/protocol faults retire it.
                 success = true
+                val restored = synchronized(handover) {
+                    exchangeGeneration == networkGeneration && pressure?.success() == true
+                }
+                if (restored) DnsDiagnosis.detail("DoT", "transport-pressure", "RESTORED")
                 answer
             } catch (failure: javax.net.ssl.SSLException) {
-                throw dotStreamFailure(failure, reused, phase)
+                throw if (diagnosticStage == "transport" || reused) dotStreamFailure(failure, reused, phase) else failure
             } finally {
                 expiry.cancel(false)
                 lane.finish(token, success)
             }
         } } catch (failure: IOException) {
             val cause = dotFailureCategory(failure, deadlineCancelled.get())
+            if (cause == "ADMISSION_TIMEOUT") {
+                if (failure is InterruptedIOException && Thread.currentThread().isInterrupted) throw failure
+                DnsDiagnosis.detail("DoT", "transport-pressure", "ADMISSION_DEADLINE",
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started))
+                throw DotAdmissionTimeout()
+            }
+            val constrained = if (phase in setOf("TCP_CONNECT", "TLS_HANDSHAKE", "REQUEST", "RESPONSE") &&
+                cause in setOf("EOF", "SOCKET_IO", "CONNECT_ERROR", "NO_ROUTE", "TIMEOUT", "DEADLINE_CANCELLED", "OTHER_IO")) {
+                synchronized(handover) {
+                    exchangeGeneration == networkGeneration && pressure?.disconnect() == true
+                }
+            } else false
+            if (constrained) DnsDiagnosis.detail("DoT", "transport-pressure", "LIMIT_3_FRESH_1")
             val kind = when {
                 cause == "DEADLINE_CANCELLED" || cause == "TIMEOUT" -> "TIMEOUT"
                 cause == "LANE_INVALIDATED" -> "CANCELLED"
@@ -415,7 +467,7 @@ internal class DotTransport(
                     exchangeGeneration == networkGeneration && adaptiveIdle?.recordReusedDisconnect() == true
                 }
             } else false
-            if (diagnosticStage == "transport" && !forceFresh && endpoint != null &&
+            if (diagnosticStage == "transport" && (!forceFresh || probe) && endpoint != null &&
                 cause in setOf("TIMEOUT", "DEADLINE_CANCELLED", "EOF", "SOCKET_IO", "OTHER_IO", "CONNECT_ERROR", "NO_ROUTE"))
                 failedPath.set(endpoint)
             if (diagnosticStage == "transport" && phase == "TCP_CONNECT")
@@ -432,19 +484,28 @@ internal class DotTransport(
             reusedIdleMs?.let { DnsDiagnosis.detail("DoT", "$diagnosticStage-idle", category, it) }
             reusedAgeMs?.let { DnsDiagnosis.detail("DoT", "$diagnosticStage-age", category, it) }
             throw failure
+        } finally {
+            if (freshAdmitted) pressure?.release(newConnection = true)
+            if (admitted) pressure?.release()
         }
     }
 
-    // A retry replaces only its leased connection. A real bearer loss
-    // invalidates all old physical connections, including in-flight leases.
-    override fun networkLost() {
-        // Retire the entire old generation before any retry can lease a lane.
-        // Socket close can block or wake workers, so do it outside the gate.
+    // A retry replaces only its leased connection. Physical loss
+    // invalidates only the affected sockets, including in-flight leases.
+    override fun networkLost() = networkLost(PhysicalPathLoss.ALL)
+
+    override fun networkLost(loss: PhysicalPathLoss) {
         val old = synchronized(handover) {
-            networkGeneration++
-            adaptiveIdle?.reset()
-            lanes.mapNotNull { it.detach() }
+            if (loss.all) {
+                networkGeneration++
+                adaptiveIdle?.reset()
+                pressure?.reset()
+                (lanes + probeLane).mapNotNull { it.detach() }
+            } else {
+                (lanes + probeLane).mapNotNull { it.detachIfAffected(loss) }
+            }
         }
+        // Never block the lane/handover monitor while closing.
         old.forEach { socket -> runCatching { socket.close() } }
     }
 
@@ -555,12 +616,11 @@ internal class DotBootstrap(
         } finally { lock.unlock() }
     }
 
-    fun networkLost() {
-        // A TTL-valid authenticated hostname answer remains usable. New
-        // sockets still verify the selected DoT hostname; no stale TLS lease
-        // or expired address is reused. Discard in-flight old-epoch results.
-        networkEpoch.incrementAndGet()
-        resolver.networkLost()
+    fun networkLost(loss: PhysicalPathLoss = PhysicalPathLoss.ALL) {
+        // A TTL-valid authenticated hostname answer remains usable. Only a
+        // complete bearer loss invalidates the whole bootstrap generation.
+        if (loss.all) networkEpoch.incrementAndGet()
+        resolver.networkLost(loss)
     }
 
     fun shutdown() {

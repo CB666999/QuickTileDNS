@@ -195,20 +195,24 @@ object Blocklist {
     fun blockLocally(question: DnsMessage.Question, uid: Int) = localResponseCode(question, uid) != null
 
     // A type-specific denial must not be cached as NXDOMAIN for every other type.
-    internal fun localResponseCode(question: DnsMessage.Question, uid: Int): Int? =
-        decisionCode(question.name, question.type, if (QueryLog.recording) question else null, uid)
+    internal fun localResponseCode(question: DnsMessage.Question, uid: Int, protocol: String? = null): Int? =
+        decisionCode(question.name, question.type, if (QueryLog.recording) question else null, uid,
+            if (protocol != null && DnsDiagnosis.wantsBlockedService(question))
+                ({ sources: List<String> -> DnsDiagnosis.blockedService(protocol, question, sources) }) else null)
 
-    private fun decisionCode(name: String, type: Int, log: DnsMessage.Question?, uid: Int): Int? {
+    private fun decisionCode(name: String, type: Int, log: DnsMessage.Question?, uid: Int,
+        diagnose: ((List<String>) -> Unit)? = null): Int? {
         if (!_enabled.value || temporaryMatch(name) || isBlockedIn(name, EMPTY_SET, allowedHashes)) return null
         val current = index
         val custom = customHashes
         if (!isBlockedIn(name, current.merged, custom)) return null
         val scoped = current.hasCondition(name)
         val code = if (scoped) 0 else DnsMessage.RCODE_NXDOMAIN
-        if (log != null) {
+        if (log != null || diagnose != null) {
             val sources = current.names(name, custom, type)
             if (sources.isEmpty()) return null
-            QueryLog.record(log, QueryStatus.BLOCKED, 0, uid, code, resolver = "", protocol = "", blockedBy = sources)
+            if (log != null) QueryLog.record(log, QueryStatus.BLOCKED, 0, uid, code, resolver = "", protocol = "", blockedBy = sources)
+            diagnose?.invoke(sources)
         } else if (scoped && !current.confirmed(name, type, custom)) return null
         return code
     }

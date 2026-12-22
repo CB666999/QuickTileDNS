@@ -11,6 +11,12 @@ internal fun ordinaryDnsWireKey(query: ByteArray): String? {
     return String(query, 2, query.size - 2, Charsets.ISO_8859_1)
 }
 
+/** Followers of a transport failure inherit its provenance, not a fictional
+ * local failure or authenticated SERVFAIL. Their own deadline still applies. */
+internal enum class DnsReplyOrigin(val followerFailureSource: String) {
+    LOCAL("LOCAL"), AUTHENTICATED("COALESCED"), RESOLVER_FAILURE("RESOLVER")
+}
+
 /** A leader uses one upstream worker. Duplicate requests attach without
  * consuming a thread or occupying the upstream queue. Both leader count and
  * follower memory are bounded; each resolver generation owns its own table. */
