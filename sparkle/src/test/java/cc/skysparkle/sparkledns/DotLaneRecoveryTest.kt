@@ -14,6 +14,19 @@ import javax.net.ssl.SSLSocketFactory
 class DotLaneRecoveryTest {
     private fun tls() = SSLSocketFactory.getDefault().createSocket() as SSLSocket
 
+    @Test fun retryAvoidsOnlyItsOwnFailedAddressAndKeepsOriginalDeadline() {
+        val a = java.net.InetAddress.getByAddress(byteArrayOf(1, 2, 3, 4))
+        val b = java.net.InetAddress.getByAddress(byteArrayOf(5, 6, 7, 8))
+        assertEquals(listOf(b), dotRetryCandidates(listOf(a, b), a))
+        assertEquals(listOf(a), dotRetryCandidates(listOf(a), a))
+        assertEquals(listOf(a, b), dotRetryCandidates(listOf(a, b), null))
+        assertEquals(1800, dotTcpConnectBudget(3200, true, false, true))
+        assertEquals(2400, dotTcpConnectBudget(3200, true, false, false))
+        assertEquals(900, dotTcpConnectBudget(900, true, false, true))
+        assertEquals(2700, dotTcpConnectBudget(2700, true, true, true))
+        assertEquals(1300, dotTcpConnectBudget(1300, false, false, true))
+    }
+
     @Test fun recentConnectionReusedAndIdleAgeCountsFromLastSuccessfulReply() {
         var now = 100L
         val lane = DotLane({ false }) { now }
@@ -61,7 +74,7 @@ class DotLaneRecoveryTest {
         now = 120_001L
         assertFalse(policy.recordReusedEof()) // too far apart
         now += 1
-        assertTrue(policy.recordReusedEof())
+        assertTrue(policy.recordReusedDisconnect()) // mixed EOF and socket disconnect
         assertEquals(5_000L, policy.limitMs())
         now += 299_999L
         assertEquals(5_000L, policy.limitMs())

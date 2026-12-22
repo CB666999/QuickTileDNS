@@ -195,6 +195,52 @@ object DnsMessage {
         return 512
     }
 
+    /** RFC 6891: an empty EDNS0 OPT announces support for EDNS options.
+     * EDE is a server response option, not something a client can demand.
+     * Only augment an unsigned, simple single-question query; never change DO/CD,
+     * existing OPT, TSIG or any EDNS options.
+     */
+    internal fun withDiagnosticEdns(query: ByteArray): ByteArray {
+        if (query.size !in 17..65524 || u16(query, 2) != 0x0100 ||
+            u16(query, 4) != 1 || (6..11).any { query[it].toInt() != 0 } ||
+            (skipName(query, 12) ?: return query) + 4 != query.size) return query
+        val out = query.copyOf(query.size + 11)
+        put16(out, 10, 1)
+        put16(out, query.size + 1, 41)
+        put16(out, query.size + 3, 1232)
+        return out
+    }
+
+    /** Strip only an appended, terminal OPT from a reply to a non-EDNS query.
+     * Never relocate compressed resource records; fail safely if the provider
+     * used an unexpected layout or a nonzero extended RCODE.
+     */
+    internal fun diagnosticReplyForClient(query: ByteArray, response: ByteArray): ByteArray {
+        if (withDiagnosticEdns(query) === query || response.size < 12 || u16(response, 10) == 0) return response
+        var pos = 12
+        repeat(u16(response, 4)) {
+            pos = (skipName(response, pos) ?: return response) + 4
+            if (pos > response.size) return response
+        }
+        val ordinary = u16(response, 6) + u16(response, 8)
+        val total = ordinary + u16(response, 10)
+        repeat(total) { index ->
+            val start = pos
+            pos = skipName(response, pos) ?: return response
+            if (pos + 10 > response.size) return response
+            val end = pos + 10 + u16(response, pos + 8)
+            if (end > response.size) return response
+            if (u16(response, pos) == 41) {
+                if (index != total - 1 || index < ordinary || end != response.size ||
+                    response[start].toInt() != 0 || response[pos + 4].toInt() != 0)
+                    return servfail(query) ?: response
+                return response.copyOf(start).apply { put16(this, 10, u16(response, 10) - 1) }
+            }
+            pos = end
+        }
+        return response
+    }
+
     fun servfail(query: ByteArray): ByteArray? = errorReply(query, RCODE_SERVFAIL)
 
     fun errorReply(query: ByteArray, rcode: Int): ByteArray? {

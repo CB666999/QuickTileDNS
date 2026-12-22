@@ -64,31 +64,33 @@ internal const val DOT_MAX_IDLE_MS = 10_000L
 internal const val DOT_BOOTSTRAP_MAX_IDLE_MS = 10_000L
 
 // One policy per ordinary resolver, shared by its TLS lanes. Two reused-stream
-// EOFs within two minutes trigger five minutes of stricter lazy retirement.
+// EOF or socket I/O disconnects within two minutes trigger five minutes of stricter lazy retirement.
 // No background traffic, scheduled expiry or change to DNS request deadlines.
 internal class DotIdlePolicy(
     private val baseMs: Long = DOT_MAX_IDLE_MS,
     private val clock: () -> Long = { TimeUnit.NANOSECONDS.toMillis(System.nanoTime()) },
 ) {
-    private var lastEof: Long? = null
+    private var lastDisconnect: Long? = null
     private var strictUntil: Long? = null
 
     @Synchronized fun limitMs(): Long =
         if (strictUntil?.let { clock() < it } == true) minOf(baseMs, 5_000L) else baseMs
 
     // Returns true only when entering strict mode, for bounded diagnostics.
-    @Synchronized fun recordReusedEof(): Boolean {
+    @Synchronized fun recordReusedEof(): Boolean = recordReusedDisconnect()
+
+    @Synchronized fun recordReusedDisconnect(): Boolean {
         val now = clock()
         val active = strictUntil?.let { now < it } == true
-        val recent = lastEof?.let { now - it in 0L..120_000L } == true
-        lastEof = now
+        val recent = lastDisconnect?.let { now - it in 0L..120_000L } == true
+        lastDisconnect = now
         if (!active && !recent) return false
         strictUntil = now + 300_000L
         return !active && baseMs > 5_000L
     }
 
     @Synchronized fun reset() {
-        lastEof = null
+        lastDisconnect = null
         strictUntil = null
     }
 }
@@ -235,6 +237,14 @@ internal fun dotFailureCategory(failure: IOException, deadlineCancelled: Boolean
     }
 }
 
+// Keep retry selection local to the failed query, so concurrent lookups
+// cannot rotate it back onto exactly the same endpoint.
+internal fun dotRetryCandidates(ips: List<InetAddress>, avoid: InetAddress?): List<InetAddress> =
+    if (avoid != null && ips.any { it != avoid }) ips.filter { it != avoid } else ips
+
+internal fun dotTcpConnectBudget(remaining: Int, ordinary: Boolean, retry: Boolean, alternatives: Boolean): Int =
+    if (ordinary && !retry) minOf(remaining, if (alternatives) 1800 else 2400) else remaining
+
 internal class DotTransport(
     private val host: String,
     private val protect: (Socket) -> Boolean,
@@ -247,6 +257,9 @@ internal class DotTransport(
     override val lastProtocol = "DoT"
     @Volatile private var closed = false
     private val next = AtomicInteger()
+    // queryDohWithBudget retries on the same thread. Remember only the failed
+    // path for that exchange, not a global preference shared by other callers.
+    private val failedPath = ThreadLocal<InetAddress>()
     private val adaptiveIdle = if (diagnosticStage == "transport") DotIdlePolicy(idleLimitMs) else null
     private val baseIdleLimitMs = idleLimitMs
     private val lanes = List(laneCount) { DotLane({ closed }, idleLimitMs) }
@@ -256,13 +269,19 @@ internal class DotTransport(
 
     override fun query(message: ByteArray): ByteArray = query(message, DOH_REQUEST_BUDGET_MS)
 
-    override fun query(message: ByteArray, timeoutMs: Long): ByteArray =
-        exchange(message, timeoutMs, forceFresh = false)
+    override fun query(message: ByteArray, timeoutMs: Long): ByteArray {
+        failedPath.remove()
+        return exchange(message, timeoutMs, forceFresh = false)
+    }
 
-    override fun retryQuery(message: ByteArray, timeoutMs: Long): ByteArray =
-        exchange(message, timeoutMs, forceFresh = true)
+    override fun retryQuery(message: ByteArray, timeoutMs: Long): ByteArray {
+        val previous = failedPath.get()
+        failedPath.remove()
+        return try { exchange(message, timeoutMs, forceFresh = true, avoid = previous) }
+        finally { failedPath.remove() }
+    }
 
-    private fun exchange(message: ByteArray, timeoutMs: Long, forceFresh: Boolean): ByteArray {
+    private fun exchange(message: ByteArray, timeoutMs: Long, forceFresh: Boolean, avoid: InetAddress? = null): ByteArray {
         if (closed || message.size !in 12..65535) throw IOException("Invalid DoT request")
         if (timeoutMs <= 0) throw SocketTimeoutException("DoT budget exhausted")
         val started = System.nanoTime()
@@ -270,6 +289,8 @@ internal class DotTransport(
         var phase = "SLOT_WAIT"
         val deadlineCancelled = AtomicBoolean(false)
         var endpoint: InetAddress? = null
+        var endpointSlot = "UNKNOWN"
+        var connectStarted: Long? = null
         var exchangeGeneration: Long? = null
         var reused = false
         var reusedIdleMs: Long? = null
@@ -322,12 +343,22 @@ internal class DotTransport(
                     lane.ensure(token)
                     if (ips.isEmpty()) throw IOException("No DoT bootstrap")
                     phase = "TCP_CONNECT"
-                    val target = ips[Math.floorMod(next.getAndIncrement(), ips.size)]
+                    val candidates = if (diagnosticStage == "transport") dotRetryCandidates(ips, avoid) else ips
+                    val target = candidates[Math.floorMod(next.getAndIncrement(), candidates.size)]
                     endpoint = target
+                    endpointSlot = "SLOT_" + (ips.indexOf(target) + 1)
                     val raw = ProtectedSocketFactory(protect).createSocket()
                     lane.attach(token, raw)
                     raw.soTimeout = socketTimeout()
-                    raw.connect(InetSocketAddress(target, port), socketTimeout())
+                    connectStarted = System.nanoTime()
+                    // Leave time for the single fresh retry on a different
+                    // authenticated IPv4 address. Bootstrap keeps its existing
+                    // 1300 ms budget and selection completely unchanged.
+                    val connectBudget = dotTcpConnectBudget(socketTimeout(), diagnosticStage == "transport", forceFresh, ips.size > 1)
+                    raw.connect(InetSocketAddress(target, port), connectBudget)
+                    if (diagnosticStage == "transport")
+                        DnsDiagnosis.detail("DoT", "tcp-connect", "$endpointSlot:OK",
+                            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - (connectStarted ?: started)))
                     phase = "TLS_HANDSHAKE"
                     val fresh = (SSLSocketFactory.getDefault() as SSLSocketFactory)
                         .createSocket(raw, host, port, true) as SSLSocket
@@ -379,11 +410,17 @@ internal class DotTransport(
                 else -> "IO"
             }
             val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
-            val stricterIdle = if (reused && phase == "RESPONSE" && cause == "EOF") {
+            val stricterIdle = if (reused && phase in setOf("REQUEST", "RESPONSE") && cause in setOf("EOF", "SOCKET_IO")) {
                 synchronized(handover) {
-                    exchangeGeneration == networkGeneration && adaptiveIdle?.recordReusedEof() == true
+                    exchangeGeneration == networkGeneration && adaptiveIdle?.recordReusedDisconnect() == true
                 }
             } else false
+            if (diagnosticStage == "transport" && !forceFresh && endpoint != null &&
+                cause in setOf("TIMEOUT", "DEADLINE_CANCELLED", "EOF", "SOCKET_IO", "OTHER_IO", "CONNECT_ERROR", "NO_ROUTE"))
+                failedPath.set(endpoint)
+            if (diagnosticStage == "transport" && phase == "TCP_CONNECT")
+                DnsDiagnosis.detail("DoT", "tcp-connect", "$endpointSlot:$cause",
+                    connectStarted?.let { TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - it) })
             if (stricterIdle) DnsDiagnosis.detail("DoT", "transport-idle-policy", "STRICT_5S", 5000L)
             DnsDiagnosis.detail("DoT", diagnosticStage, "$phase:$kind", elapsed)
             val mode = if (reused) "REUSED" else if (forceFresh) "FRESH_RETRY" else "FIRST"

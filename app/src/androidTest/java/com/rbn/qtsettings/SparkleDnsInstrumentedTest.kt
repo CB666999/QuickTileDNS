@@ -710,7 +710,7 @@ class SparkleDnsInstrumentedTest {
             val links = requireNotNull(cm.getLinkProperties(vpnNetwork))
             assertEquals(listOf(dns), links.dnsServers)
             assertTrue(links.routes.any { it.destination.address == dns && it.destination.prefixLength == 32 })
-            assertFalse("DNS-only VPN must not route ordinary IPv4", links.routes.any {
+            assertTrue("Full VPN must route ordinary IPv4", links.routes.any {
                 it.isDefaultRoute && it.destination.address is Inet4Address &&
                     it.type == android.net.RouteInfo.RTN_UNICAST })
             assertFalse(links.linkAddresses.any { it.address is Inet6Address })
@@ -720,7 +720,7 @@ class SparkleDnsInstrumentedTest {
             DatagramSocket().use {
                 it.connect(InetAddress.getByName("192.0.2.1"), 443)
                 assertFalse(it.localAddress.isAnyLocalAddress)
-                assertNotEquals("Ordinary IPv4 must use Android's physical route", "10.111.222.1", it.localAddress.hostAddress)
+                assertEquals("Ordinary IPv4 must use the TUN route", "10.111.222.1", it.localAddress.hostAddress)
             }
             QueryLog.enableRecording(true)
             val query = DnsMessage.buildQuery(domain)
@@ -739,7 +739,7 @@ class SparkleDnsInstrumentedTest {
             val external = InetAddress.getByAddress(byteArrayOf(8, 8, 8, 8))
             val bypassName = "qt-local-${java.util.UUID.randomUUID()}.$domain"
             val bypassQuery = DnsMessage.buildQuery(bypassName)
-            for (endpoint in listOf(dns, external, InetAddress.getByName("1.1.1.1"))) {
+            for (endpoint in listOf(dns, external, InetAddress.getByName("1.1.1.1"), InetAddress.getByName("192.0.2.53"))) {
                 DatagramSocket().use {
                     it.soTimeout = 5000
                     it.connect(endpoint, 53)
@@ -1156,7 +1156,7 @@ class SparkleDnsInstrumentedTest {
             }
             true
         } catch (_: java.io.IOException) { false }
-        assertFalse("Unexpected IPv6 send on DNS-only VPN", sent)
+        assertFalse("Unexpected IPv6 send on full IPv4 VPN", sent)
         QueryLog.clear()
         val label = "qt-local-" + java.util.UUID.randomUUID()
         try {

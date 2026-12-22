@@ -36,14 +36,15 @@ private const val TUN_ADDRESS = "10.111.222.1"
 private const val DNS_ADDRESS = "10.111.222.2"
 private const val DNS_IPV4 = 0x0A6FDE02 // 10.111.222.2 in network byte order
 private const val MTU = 4096
-// Sparkle's DNS-only VPN needs the virtual DNS host route, not a default route.
-private fun dnsOnlyRoute(links: android.net.LinkProperties?) =
+// A verified full IPv4 route is mandatory before reporting the VPN ready.
+private fun fullIpv4Route(links: android.net.LinkProperties?) =
     links != null && links.dnsServers.singleOrNull()?.hostAddress == DNS_ADDRESS &&
-        (listOf(DNS_ADDRESS) + DnsEgressPolicy.dedicatedResolverRoutes).all { address ->
-            links.routes.any { it.destination.address.hostAddress == address &&
-                it.destination.prefixLength == 32 && it.type == android.net.RouteInfo.RTN_UNICAST }
-        } &&
-        links.routes.none { it.isDefaultRoute && it.destination.address is java.net.Inet4Address &&
+        links.routes.any { it.destination.address.hostAddress == DNS_ADDRESS &&
+            it.destination.prefixLength == 32 && it.type == android.net.RouteInfo.RTN_UNICAST } &&
+        links.routes.any { it.isDefaultRoute && it.destination.address is java.net.Inet4Address &&
+            it.type == android.net.RouteInfo.RTN_UNICAST } &&
+        links.linkAddresses.none { it.address is java.net.Inet6Address } &&
+        links.routes.none { it.destination.address is java.net.Inet6Address &&
             it.type == android.net.RouteInfo.RTN_UNICAST }
 // The link stamp deliberately omits unrelated properties (e.g. MTU or
 // metering changes). Only a change to the actual default DNS path invalidates
@@ -61,7 +62,7 @@ private fun localDnsRoute(cm: android.net.ConnectivityManager?): LocalDnsRoute? 
     val caps = manager.getNetworkCapabilities(network) ?: return@runCatching null
     if (!caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) return@runCatching null
     val links = manager.getLinkProperties(network) ?: return@runCatching null
-    if (!dnsOnlyRoute(links) || manager.activeNetwork != network) return@runCatching null
+    if (!fullIpv4Route(links) || manager.activeNetwork != network) return@runCatching null
     LocalDnsRoute(network, links.interfaceName, links.isPrivateDnsActive, links.privateDnsServerName)
 }.getOrNull()
 
@@ -127,7 +128,7 @@ private const val UPDATE_CHECK_MS = 3 * 60 * 60 * 1000L
 // rather than on the main thread, where the service stops them
 private val closer = Executors.newSingleThreadExecutor { r -> Thread(r, "doh-close").apply { isDaemon = true } }
 
-// DNS-only VPN: Android routes ordinary Internet traffic directly.
+// Full IPv4 VPN: ordinary TCP/UDP is forwarded via protected sockets.
 enum class LiveResolverSwitch { UNSUPPORTED, FAILED, COMMITTED }
 
 class DohVpnService : VpnService() {
@@ -666,15 +667,13 @@ class DohVpnService : VpnService() {
             .setSession(provider.displayName(this))
             .addAddress(TUN_ADDRESS, 32)
             .addRoute(DNS_ADDRESS, 32)
+            .addRoute("0.0.0.0", 0)
             .addDnsServer(DNS_ADDRESS)
             .setMtu(MTU)
             .setBlocking(true)
-            // Restore Sparkle's original DNS-only routing. Ordinary IPv4 stays
-            // with Android; no IPv6 family, address or route is added.
+            // IPv6 is intentionally not enabled. Protected IPv4 sockets exit
+            // over the physical network; all unprotected IPv4 enters the TUN.
             .allowFamily(OsConstants.AF_INET)
-        // Only dedicated public DNS addresses, never shared CDN subnets or a
-        // default route. Protected upstream DoT/bootstrap sockets bypass TUN.
-        DnsEgressPolicy.dedicatedResolverRoutes.forEach { builder.addRoute(it, 32) }
         builder.setMetered(false)
 
         // The new interface replaces the old one in place, so DNS never leaks during a server switch
@@ -689,7 +688,7 @@ class DohVpnService : VpnService() {
 
         val next = try {
             Session(tun, provider, DohClient(this, provider) { socket -> protect(socket) },
-                { socket -> protect(socket) }, ::onSessionFailed) { source, generation, ok, reason ->
+                { socket -> protect(socket) }, { socket -> protect(socket) }, ::onSessionFailed) { source, generation, ok, reason ->
                 mainHandler.post {
                     if (source === session && active.value == generation.provider && source.healthIsCurrent(generation, ok, reason)) {
                         DnsDiagnosis.health(generation.provider.protocolName, if (ok) null else reason?.name ?: "UNKNOWN")
@@ -944,6 +943,7 @@ private class Session(
     provider: DohProvider,
     doh: DohClient,
     private val protectTcp: (java.net.Socket) -> Boolean,
+    private val protectUdp: (DatagramSocket) -> Boolean,
     private val onFailure: (Session) -> Unit,
     private val report: (Session, Session.ResolverGeneration, Boolean, DnsFailure?) -> Unit,
 ) {
@@ -965,7 +965,7 @@ private class Session(
         val probeGate = ResolverProbeGate()
         val failureTimes = java.util.concurrent.ConcurrentHashMap<DnsFailure, Long>()
         val dnsTcp = Ipv4TcpForwarder(protectTcp, { emit(it, this) }, maxFlows = 16) { _, query ->
-            resolveDns(this, query, SystemClock.elapsedRealtime())
+            resolveDns(this, query, SystemClock.elapsedRealtime())?.let { diagnosticClientReply(query, it) }
         }
         fun retire() {
             localPool.shutdownNow()
@@ -995,13 +995,25 @@ private class Session(
         old.retire()
     }
 
-    // Android owns ordinary connections; only encrypted DNS needs recovery.
+    // Independent of the selected DNS generation. A resolver switch must not
+    // tear down an unrelated HTTPS stream.
+    private val tcp = Ipv4TcpForwarder(protectTcp, { emit(it) }, maxFlows = 96,
+        reportFailure = { code -> DnsDiagnosis.detail("DoT", "ipv4-tcp", code) }) { _, _ ->
+        error("TCP/53 must use the resolver generation")
+    }
+    private val udp = Ipv4UdpForwarder(protectUdp, { emit(it) },
+        reportFailure = { code -> DnsDiagnosis.detail("DoT", "ipv4-udp", code) })
+
+    // A physical network change must retire protected sockets from the old path.
     fun resetForwarding() {
         // A proven physical loss invalidates persistent DoT sockets, while
         // keeping the verified TUN and the selected encrypted resolver.
         val generation = resolver
         generation.serverFailures.clear()
         generation.client.onPhysicalNetworkLost()
+        generation.dnsTcp.reset()
+        tcp.reset()
+        udp.reset()
     }
 
     // stop() closes the write end, which wakes the reader at once.
@@ -1120,7 +1132,7 @@ private class Session(
     }
 
     private fun probeResult(generation: ResolverGeneration): DnsHealth = try {
-        val reply = generation.client.query(DnsMessage.buildQuery("example.org"))
+        val reply = generation.client.query(DnsMessage.withDiagnosticEdns(DnsMessage.buildQuery("example.org")))
         if (DnsMessage.rcode(reply) == 0) DnsHealth(true, null)
         else DnsHealth(false, DnsFailure.SERVER_FAILURE)
     } catch (failure: Exception) {
@@ -1163,6 +1175,8 @@ private class Session(
         val generation = resolver
         generation.retire()
         runCatching { wakeup[1].close() }
+        runCatching { tcp.close() }
+        runCatching { udp.close() }
         // The pipe wakes the reader at once; let it leave before its descriptor is closed and
         // possibly reused by something else
         if (Thread.currentThread() !== reader) runCatching { reader.join(READER_JOIN_MS) }
@@ -1211,16 +1225,17 @@ private class Session(
                 try {
                     val datagram = Packet.parseUdp(buf, n)
                     if (datagram != null) {
-                        if (datagram.dstIp == DNS_IPV4 || DnsEgressPolicy.isDedicatedResolver(datagram.dstIp)) {
-                            if (datagram.dstPort == 53 && datagram.payload.isNotEmpty()) dispatch(datagram)
-                            else Packet.udpPortUnreachable(buf, n)?.let { emit(it) }
-                        }
+                        if (datagram.dstPort == 53 && datagram.payload.isNotEmpty()) dispatch(datagram)
+                        else if (datagram.dstIp == DNS_IPV4 || datagram.dstPort == 53 ||
+                            DnsEgressPolicy.blockUdp(datagram.dstIp, datagram.dstPort)) {
+                            // Fail prohibited QUIC/DoQ promptly; never let the
+                            // local browser wait for a silently discarded handshake.
+                            Packet.udpPortUnreachable(buf, n)?.let { emit(it) }
+                        } else udp.forward(datagram)
                     } else Ipv4TcpPacket.parse(buf, n)?.let { segment ->
-                        if (segment.dst == DNS_IPV4 || DnsEgressPolicy.isDedicatedResolver(segment.dst)) {
-                            // Keep TCP DNS support, but never start a general TCP proxy.
-                            val dnsTcp = resolver.dnsTcp
-                            if (segment.dport == 53) dnsTcp.forward(segment) else dnsTcp.abort(segment)
-                        }
+                        if (segment.dport == 53) resolver.dnsTcp.forward(segment)
+                        else if (segment.dst == DNS_IPV4) tcp.abort(segment)
+                        else tcp.forward(segment)
                     }
                     badPackets = 0
                 } catch (e: RejectedExecutionException) {
@@ -1403,7 +1418,9 @@ private class Session(
         var status = QueryStatus.OK
         var failureSource: String? = null
         val answer = try {
-            generation.client.query(message, budget).also {
+            val upstreamQuery = if (diagnosticTestQuestion(message)) DnsMessage.withDiagnosticEdns(message) else message
+            if (upstreamQuery !== message) DnsDiagnosis.detail(protocol, "edns-request", "DIAGNOSTIC_OPT_ADDED")
+            generation.client.query(upstreamQuery, budget).also {
                 fromUpstream()
                 if (DnsMessage.rcode(it) == DnsMessage.RCODE_SERVFAIL) {
                     status = QueryStatus.FAILED
@@ -1436,9 +1453,18 @@ private class Session(
         return answer?.let { DnsMessage.withId(it, message) }
     }
 
+    private fun diagnosticTestQuestion(message: ByteArray): Boolean {
+        val name = DnsMessage.question(message)?.name ?: return false
+        return dnssecTestKind(name) != null || diagnosisFailureGroup(name) == "LEAK_TEST"
+    }
+
+    private fun diagnosticClientReply(query: ByteArray, answer: ByteArray): ByteArray =
+        if (diagnosticTestQuestion(query)) DnsMessage.diagnosticReplyForClient(query, answer) else answer
+
     private fun write(query: UdpPacket, answer: ByteArray, generation: ResolverGeneration? = null) {
         if (!alive.get()) return
-        val payload = if (answer.size <= minOf(MTU - 28, DnsMessage.udpLimit(query.payload))) answer else
+        val clientAnswer = diagnosticClientReply(query.payload, answer)
+        val payload = if (clientAnswer.size <= minOf(MTU - 28, DnsMessage.udpLimit(query.payload))) clientAnswer else
             DnsMessage.errorReply(query.payload, 0)?.apply { this[2] = (this[2].toInt() or 2).toByte() } ?: return
         emit(Packet.buildReply(query, DnsMessage.withId(payload, query.payload)), generation)
     }

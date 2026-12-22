@@ -160,7 +160,8 @@ object DnsDiagnosis {
                 DnsMessage.rcode(authenticatedResponse) == DnsMessage.RCODE_SERVFAIL)
                 servfailEdeReport(authenticatedResponse) else null
             val replyCause = edeReport?.let { report -> servfailCause(question?.name.orEmpty(), report) }
-            it.query(time, protocol, status, latency, failureSource, replyCause, edeReport)
+            it.query(time, protocol, status, latency, failureSource, replyCause, edeReport,
+                question?.let { q -> diagnosisFailureGroup(q.name) == "LEAK_TEST" } == true)
             // Opt-in diagnostic only. Store fixed service labels, never the
             // actual full host, browsing history, profile or user identifier.
             if (status == QueryStatus.FAILED && question != null) {
@@ -223,6 +224,7 @@ object DnsDiagnosis {
         .put("total", c.total).put("upstream_ok", c.ok).put("cached", c.cached)
         .put("locally_blocked", c.blocked).put("failed", c.failed)
         .put("failed_dnssec_test", c.dnssecTest).put("failed_other", c.otherFailed)
+        .put("failed_leak_test_servfail", c.leakTestServfail)
         .put("failed_other_servfail", c.otherServfail).put("failed_local", c.localFailed)
         .put("failed_resolver", c.resolverFailed).put("failed_unclassified", c.unclassifiedFailed)
         .put("transport_attempts_failed", c.transportAttemptsFailed)
@@ -237,7 +239,7 @@ object DnsDiagnosis {
             events.put(JSONObject().put("offset_ms", it.offsetMs).put("kind", it.kind)
                 .put("detail", it.detail).put("duration_ms", it.durationMs ?: JSONObject.NULL))
         }
-        return JSONObject().put("schema", 2).put("app_version", "2.7.3")
+        return JSONObject().put("schema", 2).put("app_version", "2.7.4")
             .put("state", status).put("complete", status == "completed")
             .put("started_epoch_ms", ledger.wallStart).put("planned_ms", ledger.durationMs).put("elapsed_ms", data.elapsed)
             .put("dot", counts(data.dot)).put("doh", counts(data.doh))
@@ -251,7 +253,7 @@ object DnsDiagnosis {
             .put("servfail_ede_status", JSONObject(data.servfailEdeStatus))
             .put("servfail_ede_codes", JSONObject(data.servfailEdeCodes)).put("events", events)
             .put("bootstrap_endpoint_legend", "QUAD9_1=9.9.9.9; QUAD9_2=149.112.112.112; UNKNOWN=no selected endpoint. DEADLINE_CANCELLED means the local deadline callback retired the active lease; it does not prove why the peer was slow.")
-            .put("limitations", "VPN resolver observations, not independent leak/IPv6 proof. Native DNS measured only during existing revalidation. Probe tests encrypted upstream, not complete Android DNS path. Android may suspend monitoring. Battery is whole-device charge. Resolver timing includes local queue wait; details distinguish local errors and transport phases. Failed counts include actual negative SERVFAIL replies, including intentional DNSSEC tests; servfail_replies separates upstream, cached and coalesced replies by test intent and reported EDE reason. No EDE means the precise cause is unknown. servfail_ede_status distinguishes missing OPT, OPT without EDE, malformed and truncated replies. servfail_ede_codes counts each distinct reported numeric code per response and source, not additional DNS failures; unknown/private codes are bounded. EDE is the provider's report, not independent proof, and provider extra text is omitted for privacy. The raw failed count is preserved: failed = failed_dnssec_test + failed_other. The latter includes other SERVFAIL, local, resolver and unclassified failures. Transport and bootstrap attempt failures are independent observations (a retry may have succeeded), not additional failed queries. Transport recoveries count validated replies within the deadline, including authenticated negative DNS replies; DNS outcome counters remain independent.").toString(2)
+            .put("limitations", "VPN resolver observations, not independent leak/IPv6 proof. Native DNS measured only during existing revalidation. Probe tests encrypted upstream, not complete Android DNS path. Android may suspend monitoring. Battery is whole-device charge. Resolver timing includes local queue wait; details distinguish local errors and transport phases. Failed counts include actual negative SERVFAIL replies, including intentional DNSSEC tests; servfail_replies separates upstream, cached and coalesced replies by test intent and reported EDE reason. No EDE means the precise cause is unknown. servfail_ede_status distinguishes missing OPT, OPT without EDE, malformed and truncated replies. servfail_ede_codes counts each distinct reported numeric code per response and source, not additional DNS failures; unknown/private codes are bounded. EDE is the provider's report, not independent proof, and provider extra text is omitted for privacy. The raw failed count is preserved: failed = failed_dnssec_test + failed_other. The latter includes other SERVFAIL, local, resolver and unclassified failures. Failed leak-test SERVFAIL is a subset of other SERVFAIL; the test domain alone does not establish policy or a harmless error. Transport and bootstrap attempt failures are independent observations (a retry may have succeeded), not additional failed queries. Transport recoveries count validated replies within the deadline, including authenticated negative DNS replies; DNS outcome counters remain independent.").toString(2)
     }
 
     /** TXT export is a readable summary followed by the same chronological evidence as JSON. */
@@ -266,6 +268,7 @@ object DnsDiagnosis {
             r.optJSONObject("dot")?.takeIf { it.has("failed_dnssec_test") }?.let { c ->
                 appendLine("DoT – Fehlerübersicht:")
                 appendLine("  DNSSEC-Testablehnungen: ${c.optLong("failed_dnssec_test")}")
+                appendLine("  DNS-Leak-Test-SERVFAIL (Teilmenge sonstiger Fehler): ${c.optLong("failed_leak_test_servfail")}")
                 appendLine("  Sonstige fehlgeschlagene DNS-Anfragen: ${c.optLong("failed_other")}")
                 appendLine("  Davon Resolver-/Transport: ${c.optLong("failed_resolver")}, lokal: ${c.optLong("failed_local")}, sonstige SERVFAIL: ${c.optLong("failed_other_servfail")}, nicht zugeordnet: ${c.optLong("failed_unclassified")}")
                 appendLine("  Rohzähler (alle fehlgeschlagenen Anfragen): ${c.optLong("failed")}")
