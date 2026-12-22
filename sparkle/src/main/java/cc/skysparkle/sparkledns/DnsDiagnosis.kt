@@ -227,6 +227,7 @@ object DnsDiagnosis {
         .put("transport_attempts_failed", c.transportAttemptsFailed)
         .put("bootstrap_attempts_failed", c.bootstrapAttemptsFailed)
         .put("bootstrap_recoveries", c.bootstrapRecoveries)
+        .put("transport_recoveries", c.transportRecoveries)
         .put("mean_resolver_ms", c.average).put("max_resolver_ms", c.latencyMax)
 
     private fun json(ledger: DiagnosisLedger, data: DiagnosisLedger.Snapshot, status: String): String {
@@ -235,7 +236,7 @@ object DnsDiagnosis {
             events.put(JSONObject().put("offset_ms", it.offsetMs).put("kind", it.kind)
                 .put("detail", it.detail).put("duration_ms", it.durationMs ?: JSONObject.NULL))
         }
-        return JSONObject().put("schema", 2).put("app_version", "2.7.1")
+        return JSONObject().put("schema", 2).put("app_version", "2.7.2")
             .put("state", status).put("complete", status == "completed")
             .put("started_epoch_ms", ledger.wallStart).put("planned_ms", ledger.durationMs).put("elapsed_ms", data.elapsed)
             .put("dot", counts(data.dot)).put("doh", counts(data.doh))
@@ -247,7 +248,7 @@ object DnsDiagnosis {
             .put("events_dropped", data.dropped).put("details", JSONObject(data.details))
             .put("servfail_replies", JSONObject(data.servfailReplies)).put("events", events)
             .put("bootstrap_endpoint_legend", "QUAD9_1=9.9.9.9; QUAD9_2=149.112.112.112; UNKNOWN=no selected endpoint. DEADLINE_CANCELLED means the local deadline callback retired the active lease; it does not prove why the peer was slow.")
-            .put("limitations", "VPN resolver observations, not independent leak/IPv6 proof. Native DNS measured only during existing revalidation. Probe tests encrypted upstream, not complete Android DNS path. Android may suspend monitoring. Battery is whole-device charge. Resolver timing includes local queue wait; details distinguish local errors and transport phases. Failed counts include actual negative SERVFAIL replies, including intentional DNSSEC tests; servfail_replies separates upstream, cached and coalesced replies by test intent and reported EDE reason. No EDE means the precise cause is unknown. The raw failed count is preserved: failed = failed_dnssec_test + failed_other. The latter includes other SERVFAIL, local, resolver and unclassified failures. Transport and bootstrap attempt failures are independent observations (a retry may have succeeded), not additional failed queries.").toString(2)
+            .put("limitations", "VPN resolver observations, not independent leak/IPv6 proof. Native DNS measured only during existing revalidation. Probe tests encrypted upstream, not complete Android DNS path. Android may suspend monitoring. Battery is whole-device charge. Resolver timing includes local queue wait; details distinguish local errors and transport phases. Failed counts include actual negative SERVFAIL replies, including intentional DNSSEC tests; servfail_replies separates upstream, cached and coalesced replies by test intent and reported EDE reason. No EDE means the precise cause is unknown. The raw failed count is preserved: failed = failed_dnssec_test + failed_other. The latter includes other SERVFAIL, local, resolver and unclassified failures. Transport and bootstrap attempt failures are independent observations (a retry may have succeeded), not additional failed queries. Transport recoveries count validated replies within the deadline, including authenticated negative DNS replies; DNS outcome counters remain independent.").toString(2)
     }
 
     /** TXT export is a readable summary followed by the same chronological evidence as JSON. */
@@ -266,6 +267,8 @@ object DnsDiagnosis {
                 appendLine("  Davon Resolver-/Transport: ${c.optLong("failed_resolver")}, lokal: ${c.optLong("failed_local")}, sonstige SERVFAIL: ${c.optLong("failed_other_servfail")}, nicht zugeordnet: ${c.optLong("failed_unclassified")}")
                 appendLine("  Rohzähler (alle fehlgeschlagenen Anfragen): ${c.optLong("failed")}")
                 appendLine("  Fehlgeschlagene interne Verbindungsversuche: DoT ${c.optLong("transport_attempts_failed")}, Bootstrap ${c.optLong("bootstrap_attempts_failed")}")
+                if (c.has("transport_recoveries"))
+                    appendLine("  Erfolgreiche DoT-Transportwiederholungen: ${c.optLong("transport_recoveries")}")
                 if (c.has("bootstrap_recoveries"))
                     appendLine("  Erfolgreich wiederhergestellte Bootstrap-Auflösungen: ${c.optLong("bootstrap_recoveries")}")
                 appendLine("  Testablehnungen sind separat ausgewiesen; nicht jede Ablehnung belegt den genauen DNSSEC-Grund.")

@@ -169,7 +169,12 @@ internal fun queryDohWithBudget(
         if (closed() || failure is javax.net.ssl.SSLException || failure is UnknownHostException ||
             failure is DohResponseException || remaining() <= 0) throw failure
         active.prepareRetry()
-        return attempt(Long.MAX_VALUE, retry = true)
+        val retried = attempt(Long.MAX_VALUE, retry = true)
+        // The retry delivered a validated transport response within the shared
+        // deadline. DNS reply errors (such as SERVFAIL) remain separately counted.
+        if (active.lastProtocol == "DoT")
+            DnsDiagnosis.detail("DoT", "transport-recovery", "RECOVERED", clock() - started)
+        return retried
     }
     // A validated SERVFAIL is a DNS response, not a damaged TLS connection.
     // Forward it as-is. Repeating every negative response amplifies bursts and

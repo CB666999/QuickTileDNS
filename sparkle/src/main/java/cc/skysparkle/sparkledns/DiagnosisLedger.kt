@@ -7,7 +7,7 @@ internal class DiagnosisLedger(val startedAt: Long, val durationMs: Long, val wa
         val latencySum: Long = 0, val latencyMax: Int = 0,
         val dnssecTest: Long = 0, val otherServfail: Long = 0,
         val localFailed: Long = 0, val resolverFailed: Long = 0, val unclassifiedFailed: Long = 0,
-        val transportAttemptsFailed: Long = 0, val bootstrapAttemptsFailed: Long = 0, val bootstrapRecoveries: Long = 0) {
+        val transportAttemptsFailed: Long = 0, val bootstrapAttemptsFailed: Long = 0, val bootstrapRecoveries: Long = 0, val transportRecoveries: Long = 0) {
         val otherFailed get() = failed - dnssecTest
         val total get() = ok + cached + blocked + failed
         val average get() = if (ok + failed == 0L) 0L else latencySum / (ok + failed)
@@ -87,6 +87,7 @@ internal class DiagnosisLedger(val startedAt: Long, val durationMs: Long, val wa
             when (kind) {
                 "transport" -> counts[protocol] = previous.copy(transportAttemptsFailed = previous.transportAttemptsFailed + 1)
                 "bootstrap-transport" -> counts[protocol] = previous.copy(bootstrapAttemptsFailed = previous.bootstrapAttemptsFailed + 1)
+                "transport-recovery" -> counts[protocol] = previous.copy(transportRecoveries = previous.transportRecoveries + 1)
                 "bootstrap-recovery" -> counts[protocol] = previous.copy(bootstrapRecoveries = previous.bootstrapRecoveries + 1)
             }
         }

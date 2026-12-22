@@ -72,10 +72,12 @@ check('class OkHttpTransport' not in (dns/'DohClient.kt').read_text(), 'HTTP DNS
 dot = (dns/'DotTransport.kt').read_text()
 check('exchange(message, timeoutMs, forceFresh = true)' in dot and
       'exchange(message, timeoutMs, forceFresh = false)' in dot and
-      'lane.select(token, forceFresh)' in dot and
-      'DOT_MAX_IDLE_MS = 30_000L' in dot and
+      'lane.select(token, forceFresh, adaptiveIdle?.limitMs() ?: baseIdleLimitMs)' in dot and
+      'DOT_MAX_IDLE_MS = 10_000L' in dot and
       'DOT_BOOTSTRAP_MAX_IDLE_MS = 10_000L' in dot and
-      'idle >= idleLimitMs' in dot,
+      'idle >= idleLimitMs' in dot and
+      'idle >= effectiveIdleLimitMs' in dot and
+      'if (diagnosticStage == "transport") DotIdlePolicy(idleLimitMs) else null' in dot,
       'DoT retry or idle-connection safety policy changed')
 # Sparkle DNS-only routing is intentional. Do not silently restore the
 # full IPv4 proxy or let non-DNS packets enter its local TCP handler.

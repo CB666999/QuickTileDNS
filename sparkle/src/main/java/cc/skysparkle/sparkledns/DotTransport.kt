@@ -58,10 +58,40 @@ internal const val DOT_CONNECTION_LANES = 24
 
 // Conservative idle reuse limit. Check lazily on the next query; no wakeup,
 // keepalive or extra DNS traffic merely to keep old connections alive.
-internal const val DOT_MAX_IDLE_MS = 30_000L
+internal const val DOT_MAX_IDLE_MS = 10_000L
 // Bootstrap endpoints closed otherwise healthy sockets after ~19–26 seconds.
-// A separate conservative limit preserves the normal resolver's warm lanes.
+// Keep bootstrap independent of the ordinary resolver's adaptive policy.
 internal const val DOT_BOOTSTRAP_MAX_IDLE_MS = 10_000L
+
+// One policy per ordinary resolver, shared by its TLS lanes. Two reused-stream
+// EOFs within two minutes trigger five minutes of stricter lazy retirement.
+// No background traffic, scheduled expiry or change to DNS request deadlines.
+internal class DotIdlePolicy(
+    private val baseMs: Long = DOT_MAX_IDLE_MS,
+    private val clock: () -> Long = { TimeUnit.NANOSECONDS.toMillis(System.nanoTime()) },
+) {
+    private var lastEof: Long? = null
+    private var strictUntil: Long? = null
+
+    @Synchronized fun limitMs(): Long =
+        if (strictUntil?.let { clock() < it } == true) minOf(baseMs, 5_000L) else baseMs
+
+    // Returns true only when entering strict mode, for bounded diagnostics.
+    @Synchronized fun recordReusedEof(): Boolean {
+        val now = clock()
+        val active = strictUntil?.let { now < it } == true
+        val recent = lastEof?.let { now - it in 0L..120_000L } == true
+        lastEof = now
+        if (!active && !recent) return false
+        strictUntil = now + 300_000L
+        return !active && baseMs > 5_000L
+    }
+
+    @Synchronized fun reset() {
+        lastEof = null
+        strictUntil = null
+    }
+}
 // Two capped attempts fit within the normal 3200 ms first DNS attempt.
 // Never extend the caller's remaining end-to-end budget.
 internal const val DOT_BOOTSTRAP_ATTEMPT_MS = 1300L
@@ -108,7 +138,7 @@ internal class DotLane(
             throw DotLaneInvalidatedException()
     }
 
-    @Synchronized fun select(token: Any, forceFresh: Boolean): DotLaneSelection {
+    @Synchronized fun select(token: Any, forceFresh: Boolean, effectiveIdleLimitMs: Long = idleLimitMs): DotLaneSelection {
         ensure(token)
         val old = socket ?: return DotLaneSelection()
         val now = clock()
@@ -119,6 +149,7 @@ internal class DotLane(
             old !is SSLSocket || old.isClosed || old.isInputShutdown || old.isOutputShutdown -> "NOT_REUSABLE"
             idle == null -> "NOT_REUSABLE"
             idle >= idleLimitMs -> "IDLE_EXPIRED"
+            idle >= effectiveIdleLimitMs -> "IDLE_EXPIRED_ADAPTIVE"
             else -> null
         }
         if (reason == null) return DotLaneSelection(cached = old as SSLSocket, idleMs = idle, ageMs = age)
@@ -216,9 +247,12 @@ internal class DotTransport(
     override val lastProtocol = "DoT"
     @Volatile private var closed = false
     private val next = AtomicInteger()
+    private val adaptiveIdle = if (diagnosticStage == "transport") DotIdlePolicy(idleLimitMs) else null
+    private val baseIdleLimitMs = idleLimitMs
     private val lanes = List(laneCount) { DotLane({ closed }, idleLimitMs) }
     private val slots = DotConnectionSlots(lanes)
     private val handover = Any()
+    private var networkGeneration = 0L // guarded by handover
 
     override fun query(message: ByteArray): ByteArray = query(message, DOH_REQUEST_BUDGET_MS)
 
@@ -236,6 +270,7 @@ internal class DotTransport(
         var phase = "SLOT_WAIT"
         val deadlineCancelled = AtomicBoolean(false)
         var endpoint: InetAddress? = null
+        var exchangeGeneration: Long? = null
         var reused = false
         var reusedIdleMs: Long? = null
         var reusedAgeMs: Long? = null
@@ -249,7 +284,10 @@ internal class DotTransport(
             val token = Any()
             // A retry may lease a different lane. Force a new TLS connection
             // on that lane without invalidating the rest of the pool.
-            synchronized(handover) { lane.begin(token) }
+            synchronized(handover) {
+                lane.begin(token)
+                exchangeGeneration = networkGeneration
+            }
             var success = false
             // A write or a multi-read TLS handshake can exceed a socket's
             // individual SO_TIMEOUT. Close only this leased lane at the deadline.
@@ -265,7 +303,7 @@ internal class DotTransport(
             }
             try {
                 phase = "SOCKET_REUSE"
-                val selection = lane.select(token, forceFresh)
+                val selection = lane.select(token, forceFresh, adaptiveIdle?.limitMs() ?: baseIdleLimitMs)
                 selection.retired?.let { old ->
                     runCatching { old.close() }
                     DnsDiagnosis.detail("DoT", "$diagnosticStage-refresh",
@@ -341,6 +379,12 @@ internal class DotTransport(
                 else -> "IO"
             }
             val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+            val stricterIdle = if (reused && phase == "RESPONSE" && cause == "EOF") {
+                synchronized(handover) {
+                    exchangeGeneration == networkGeneration && adaptiveIdle?.recordReusedEof() == true
+                }
+            } else false
+            if (stricterIdle) DnsDiagnosis.detail("DoT", "transport-idle-policy", "STRICT_5S", 5000L)
             DnsDiagnosis.detail("DoT", diagnosticStage, "$phase:$kind", elapsed)
             val mode = if (reused) "REUSED" else if (forceFresh) "FRESH_RETRY" else "FIRST"
             val category = "$phase:$cause:$mode" +
@@ -359,7 +403,11 @@ internal class DotTransport(
     override fun networkLost() {
         // Retire the entire old generation before any retry can lease a lane.
         // Socket close can block or wake workers, so do it outside the gate.
-        val old = synchronized(handover) { lanes.mapNotNull { it.detach() } }
+        val old = synchronized(handover) {
+            networkGeneration++
+            adaptiveIdle?.reset()
+            lanes.mapNotNull { it.detach() }
+        }
         old.forEach { socket -> runCatching { socket.close() } }
     }
 

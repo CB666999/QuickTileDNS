@@ -24,13 +24,13 @@ class DotLaneRecoveryTest {
             lane.attach(first, socket)
             now = 500L
             lane.finish(first, true)
-            now = 30_499L
+            now = 10_499L
             val second = Any()
             lane.begin(second)
             val warm = lane.select(second, false)
             assertSame(socket, warm.cached)
-            assertEquals(29_999L, warm.idleMs)
-            assertEquals(30_399L, warm.ageMs)
+            assertEquals(9_999L, warm.idleMs)
+            assertEquals(10_399L, warm.ageMs)
             lane.finish(second, true)
             now += DOT_MAX_IDLE_MS
             val third = Any()
@@ -53,7 +53,60 @@ class DotLaneRecoveryTest {
         }
     }
 
-    @Test fun bootstrapRetiresAtItsOwnIdleLimitWithoutChangingNormalLanes() {
+    @Test fun adaptivePolicyIsBoundedAndRecoversWithoutBackgroundWork() {
+        var now = 0L
+        val policy = DotIdlePolicy(clock = { now })
+        assertEquals(10_000L, policy.limitMs())
+        assertFalse(policy.recordReusedEof())
+        now = 120_001L
+        assertFalse(policy.recordReusedEof()) // too far apart
+        now += 1
+        assertTrue(policy.recordReusedEof())
+        assertEquals(5_000L, policy.limitMs())
+        now += 299_999L
+        assertEquals(5_000L, policy.limitMs())
+        assertFalse(policy.recordReusedEof()) // extends strict window
+        now += 300_000L
+        assertEquals(10_000L, policy.limitMs())
+        assertFalse(policy.recordReusedEof())
+        now++
+        assertTrue(policy.recordReusedEof())
+        policy.reset()
+        assertEquals(10_000L, policy.limitMs())
+        assertFalse(policy.recordReusedEof())
+    }
+
+    @Test fun adaptiveLimitAppliesToOrdinaryLaneButNotBootstrap() {
+        var now = 0L
+        val normal = DotLane({ false }) { now }
+        val bootstrap = DotLane({ false }, DOT_BOOTSTRAP_MAX_IDLE_MS) { now }
+        val sockets = listOf(tls(), tls())
+        try {
+            for ((lane, socket) in listOf(normal, bootstrap).zip(sockets)) {
+                val token = Any()
+                lane.begin(token)
+                lane.attach(token, socket)
+                lane.finish(token, true)
+            }
+            now = 5000L
+            val token = Any()
+            normal.begin(token)
+            val expired = normal.select(token, false, 5000L)
+            assertEquals("IDLE_EXPIRED_ADAPTIVE", expired.reason)
+            expired.retired!!.close()
+            normal.finish(token, false)
+            val bootToken = Any()
+            bootstrap.begin(bootToken)
+            assertSame(sockets[1], bootstrap.select(bootToken, false).cached)
+            bootstrap.finish(bootToken, true)
+        } finally {
+            normal.detach()?.close()
+            bootstrap.detach()?.close()
+            sockets.forEach { it.close() }
+        }
+    }
+
+    @Test fun bootstrapAndOrdinaryLanesRetireAtTenSeconds() {
         var now = 0L
         val bootstrap = DotLane({ false }, DOT_BOOTSTRAP_MAX_IDLE_MS) { now }
         val normal = DotLane({ false }) { now }
@@ -80,8 +133,11 @@ class DotLaneRecoveryTest {
             bootstrap.finish(warm, false)
             val token = Any()
             normal.begin(token)
-            assertSame(sockets[1], normal.select(token, false).cached)
-            normal.finish(token, true)
+            val regular = normal.select(token, false)
+            assertEquals("IDLE_EXPIRED", regular.reason)
+            assertSame(sockets[1], regular.retired)
+            regular.retired!!.close()
+            normal.finish(token, false)
         } finally {
             bootstrap.detach()?.close()
             normal.detach()?.close()

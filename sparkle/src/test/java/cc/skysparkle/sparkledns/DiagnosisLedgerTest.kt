@@ -9,9 +9,13 @@ class DiagnosisLedgerTest {
         stats.detail(100, "DoT", "bootstrap-transport", "TCP_CONNECT:TIMEOUT", 1300)
         stats.detail(101, "DoT", "bootstrap-transport-error", "TCP_CONNECT:DEADLINE_CANCELLED:FIRST:QUAD9_1", 1300)
         stats.detail(300, "DoT", "bootstrap-recovery", "RECOVERED", 1500)
+        stats.detail(301, "DoT", "transport", "RESPONSE:IO", 0)
+        stats.detail(302, "DoT", "transport-recovery", "RECOVERED", 300)
         val snapshot = stats.snapshot(500)
         assertEquals(1L, snapshot.dot.bootstrapAttemptsFailed)
         assertEquals(1L, snapshot.dot.bootstrapRecoveries)
+        assertEquals(1L, snapshot.dot.transportAttemptsFailed)
+        assertEquals(1L, snapshot.dot.transportRecoveries)
         assertEquals(0L, snapshot.dot.failed)
         assertEquals(0L, snapshot.dot.total)
     }
