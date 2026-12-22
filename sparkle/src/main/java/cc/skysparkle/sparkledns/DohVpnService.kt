@@ -75,6 +75,7 @@ private const val ALERT_CHANNEL_ID = "vpn_alerts"
 private const val ALERT_NOTIFICATION_ID = 2
 // Local failures that happen before or without the filter check never serve stale answers.
 private val NO_STALE_REASONS = setOf("INVALID_QUERY", "FILTER_UNAVAILABLE", "LOCAL_QUEUE_FULL")
+private const val STALE_CLIENT_TIMEOUT_MS = 1800L
 private const val MAX_BAD_PACKETS = 100
 private const val READER_JOIN_MS = 1000L
 // Bounded propagation interval, not a validation wait. No delay on revoke/failure.
@@ -1464,10 +1465,14 @@ private class Session(
         val ticket = generation.healthy.begin()
         var status = QueryStatus.OK
         var failureSource: String? = null
+        // RFC 8767 client response timer: with a stale answer at hand, do not
+        // make the app wait the full budget during a resolver outage.
+        val upstreamBudget = if (generation.cache.hasStale(message))
+            minOf(budget, STALE_CLIENT_TIMEOUT_MS) else budget
         val answer = try {
             val upstreamQuery = if (diagnosticTestQuestion(message)) DnsMessage.withDiagnosticEdns(message) else message
             if (upstreamQuery !== message) DnsDiagnosis.detail(protocol, "edns-request", "DIAGNOSTIC_OPT_ADDED")
-            generation.client.query(upstreamQuery, budget).also {
+            generation.client.query(upstreamQuery, upstreamBudget).also {
                 replyOrigin(DnsReplyOrigin.AUTHENTICATED)
                 if (DnsMessage.rcode(it) == DnsMessage.RCODE_SERVFAIL) {
                     status = QueryStatus.FAILED
@@ -1492,7 +1497,9 @@ private class Session(
         } catch (failure: Exception) {
             val reason = failureReason(failure)
             DnsDiagnosis.detail(protocol, "upstream-dns", reason.name, SystemClock.elapsedRealtime() - start)
-            health(generation, ticket, false, reason)
+            // A deadline that only the shortened stale timer caused is not proof
+            // that the resolver failed; it must not trigger recovery or alerts.
+            if (!(reason == DnsFailure.DEADLINE && upstreamBudget < budget)) health(generation, ticket, false, reason)
             // Followers fall back to the same stale answer via localFailure.
             staleAnswer(generation, message, queued, "RESOLVER")?.let { return it }
             replyOrigin(DnsReplyOrigin.RESOLVER_FAILURE)

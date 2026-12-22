@@ -34,6 +34,16 @@ class DnsCache(
      */
     fun getStale(query: ByteArray): ByteArray? = lookup(query, stale = true)
 
+    /** True only for an expired entry that [getStale] could still serve. */
+    fun hasStale(query: ByteArray): Boolean {
+        val key = keyOf(query) ?: return false
+        val now = clock()
+        return synchronized(map) {
+            val e = map[key] ?: return false
+            now >= e.expiresAt && now < e.expiresAt + STALE_MAX_MS
+        }
+    }
+
     private fun lookup(query: ByteArray, stale: Boolean): ByteArray? {
         val key = keyOf(query) ?: return null
         val now = clock()

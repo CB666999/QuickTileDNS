@@ -152,4 +152,16 @@ class DnsCacheTest {
         cache.put(query, dnsResponse(query, rcode = 2, ttls = listOf(60)))
         assertNull(cache.getStale(query))
     }
+
+    @Test
+    fun hasStaleOnlyForExpiredAnswersInsideTheWindow() {
+        val query = DnsMessage.buildQuery("timer.example")
+        assertEquals(false, cache.hasStale(query))
+        cache.put(query, dnsResponse(query, ttls = listOf(60)))
+        assertEquals(false, cache.hasStale(query))
+        now += 60_000
+        assertEquals(true, cache.hasStale(query))
+        now += 6L * 60 * 60 * 1000
+        assertEquals(false, cache.hasStale(query))
+    }
 }
