@@ -25,8 +25,8 @@ android {
         applicationId = "com.rbn.qtsettings.sparkledns"
         minSdk = 29
         targetSdk = 37
-        versionCode = 58
-        versionName = "2.7"
+        versionCode = 59
+        versionName = "2.7.1"
         buildConfigField("String", "UPDATE_REPOSITORY", "\"$updateRepository\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

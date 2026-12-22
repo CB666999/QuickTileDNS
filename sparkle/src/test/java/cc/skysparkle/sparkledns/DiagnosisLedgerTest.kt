@@ -4,6 +4,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DiagnosisLedgerTest {
+    @Test fun bootstrapRecoveryDoesNotEraseAttemptFailuresOrCountAsClientQuery() {
+        val stats = DiagnosisLedger(0, 10_000, 0)
+        stats.detail(100, "DoT", "bootstrap-transport", "TCP_CONNECT:TIMEOUT", 1300)
+        stats.detail(101, "DoT", "bootstrap-transport-error", "TCP_CONNECT:DEADLINE_CANCELLED:FIRST:QUAD9_1", 1300)
+        stats.detail(300, "DoT", "bootstrap-recovery", "RECOVERED", 1500)
+        val snapshot = stats.snapshot(500)
+        assertEquals(1L, snapshot.dot.bootstrapAttemptsFailed)
+        assertEquals(1L, snapshot.dot.bootstrapRecoveries)
+        assertEquals(0L, snapshot.dot.failed)
+        assertEquals(0L, snapshot.dot.total)
+    }
+
     @Test fun countsByTransportAndKeepsLocalBlocksSeparateFromErrors() {
         val stats = DiagnosisLedger(100, 1000, 0)
         stats.query(110, "DoT", QueryStatus.OK, 40)

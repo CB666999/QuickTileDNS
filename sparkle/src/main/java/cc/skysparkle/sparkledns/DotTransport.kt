@@ -13,6 +13,7 @@ import java.util.concurrent.LinkedBlockingDeque
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
@@ -61,6 +62,17 @@ internal const val DOT_MAX_IDLE_MS = 30_000L
 // Bootstrap endpoints closed otherwise healthy sockets after ~19–26 seconds.
 // A separate conservative limit preserves the normal resolver's warm lanes.
 internal const val DOT_BOOTSTRAP_MAX_IDLE_MS = 10_000L
+// Two capped attempts fit within the normal 3200 ms first DNS attempt.
+// Never extend the caller's remaining end-to-end budget.
+internal const val DOT_BOOTSTRAP_ATTEMPT_MS = 1300L
+internal fun bootstrapAttemptBudget(remaining: Long): Long = minOf(remaining, DOT_BOOTSTRAP_ATTEMPT_MS)
+
+// Only the two public, fixed Quad9 addresses may be identified in diagnostics.
+internal fun bootstrapEndpoint(address: InetAddress?): String = when (address?.hostAddress) {
+    "9.9.9.9" -> "QUAD9_1"
+    "149.112.112.112" -> "QUAD9_2"
+    else -> "UNKNOWN"
+}
 
 internal data class DotLaneSelection(
     val cached: SSLSocket? = null,
@@ -93,7 +105,7 @@ internal class DotLane(
 
     @Synchronized fun ensure(token: Any) {
         if (closed() || owner !== token || invalid)
-            throw SocketTimeoutException("DoT connection expired or replaced")
+            throw DotLaneInvalidatedException()
     }
 
     @Synchronized fun select(token: Any, forceFresh: Boolean): DotLaneSelection {
@@ -131,9 +143,11 @@ internal class DotLane(
         }
     }
 
-    fun expire(token: Any) {
+    fun expire(token: Any, onDeadline: () -> Unit = {}) {
         val old = synchronized(this) {
-            if (owner !== token) return
+            if (owner !== token || invalid || closed()) return
+            // Publish the cause before closing the socket wakes a blocked worker.
+            onDeadline()
             detach()
         }
         runCatching { old?.close() }
@@ -162,22 +176,28 @@ internal class DotLane(
     }
 }
 
+internal class DotLaneInvalidatedException : SocketTimeoutException("DoT lane invalidated")
+
 internal enum class DotDnsResponseFault { SHORT, MISMATCH }
 internal class DotDnsResponseException(val fault: DotDnsResponseFault) : IOException("Invalid DoT response")
 
 /** Fixed categories only: exception messages may contain private endpoints.
  * Retain the actual I/O cause even when Android wraps it in an SSLException. */
-internal fun dotFailureCategory(failure: IOException): String {
+internal fun dotFailureCategory(failure: IOException, deadlineCancelled: Boolean = false): String {
     val causes = generateSequence<Throwable>(failure) { it.cause }.take(6).toList()
     return when {
         failure is DotDnsResponseException -> "DNS_${failure.fault.name}"
         failure is javax.net.ssl.SSLHandshakeException -> "TLS_HANDSHAKE"
         failure is javax.net.ssl.SSLPeerUnverifiedException -> "TLS_PEER"
         causes.any { it is java.security.cert.CertificateException } -> "TLS_CERT"
-        failure is SocketTimeoutException -> "TIMEOUT"
+        deadlineCancelled -> "DEADLINE_CANCELLED"
+        failure is DotLaneInvalidatedException -> "LANE_INVALIDATED"
+        causes.any { it is SocketTimeoutException } -> "TIMEOUT"
         failure is InterruptedIOException -> "INTERRUPTED"
         failure is java.net.UnknownHostException -> "BOOTSTRAP"
         failure is javax.net.ssl.SSLException -> "TLS"
+        causes.any { it is java.net.NoRouteToHostException } -> "NO_ROUTE"
+        causes.any { it is java.net.ConnectException } -> "CONNECT_ERROR"
         causes.any { it is java.io.EOFException } -> "EOF"
         causes.any { it is java.net.SocketException } -> "SOCKET_IO"
         else -> "OTHER_IO"
@@ -214,6 +234,8 @@ internal class DotTransport(
         val started = System.nanoTime()
         val deadline = started + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
         var phase = "SLOT_WAIT"
+        val deadlineCancelled = AtomicBoolean(false)
+        var endpoint: InetAddress? = null
         var reused = false
         var reusedIdleMs: Long? = null
         var reusedAgeMs: Long? = null
@@ -232,7 +254,11 @@ internal class DotTransport(
             // A write or a multi-read TLS handshake can exceed a socket's
             // individual SO_TIMEOUT. Close only this leased lane at the deadline.
             val expiry = try {
-                deadlineExecutor.schedule({ lane.expire(token) }, remaining(), TimeUnit.MILLISECONDS)
+                // Schedule against the absolute nanosecond deadline, not a rounded
+                // millisecond remainder. The active lease alone can mark cancellation.
+                deadlineExecutor.schedule(
+                    { lane.expire(token) { deadlineCancelled.set(true) } },
+                    (deadline - System.nanoTime()).coerceAtLeast(0L), TimeUnit.NANOSECONDS)
             } catch (e: Exception) {
                 lane.finish(token, false)
                 throw e
@@ -248,6 +274,7 @@ internal class DotTransport(
                 lane.ensure(token)
                 reused = selection.cached != null
                 if (reused) {
+                    endpoint = selection.cached?.inetAddress
                     reusedIdleMs = selection.idleMs
                     reusedAgeMs = selection.ageMs
                 }
@@ -257,10 +284,12 @@ internal class DotTransport(
                     lane.ensure(token)
                     if (ips.isEmpty()) throw IOException("No DoT bootstrap")
                     phase = "TCP_CONNECT"
+                    val target = ips[Math.floorMod(next.getAndIncrement(), ips.size)]
+                    endpoint = target
                     val raw = ProtectedSocketFactory(protect).createSocket()
                     lane.attach(token, raw)
                     raw.soTimeout = socketTimeout()
-                    raw.connect(InetSocketAddress(ips[Math.floorMod(next.getAndIncrement(), ips.size)], port), socketTimeout())
+                    raw.connect(InetSocketAddress(target, port), socketTimeout())
                     phase = "TLS_HANDSHAKE"
                     val fresh = (SSLSocketFactory.getDefault() as SSLSocketFactory)
                         .createSocket(raw, host, port, true) as SSLSocket
@@ -302,17 +331,23 @@ internal class DotTransport(
                 lane.finish(token, success)
             }
         } } catch (failure: IOException) {
-            val kind = when (failure) {
-                is javax.net.ssl.SSLException -> "TLS"
-                is java.net.UnknownHostException -> "BOOTSTRAP"
-                is InterruptedIOException -> "TIMEOUT"
+            val cause = dotFailureCategory(failure, deadlineCancelled.get())
+            val kind = when {
+                cause == "DEADLINE_CANCELLED" || cause == "TIMEOUT" -> "TIMEOUT"
+                cause == "LANE_INVALIDATED" -> "CANCELLED"
+                failure is javax.net.ssl.SSLException -> "TLS"
+                failure is java.net.UnknownHostException -> "BOOTSTRAP"
+                failure is InterruptedIOException -> "INTERRUPTED"
                 else -> "IO"
             }
             val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
             DnsDiagnosis.detail("DoT", diagnosticStage, "$phase:$kind", elapsed)
             val mode = if (reused) "REUSED" else if (forceFresh) "FRESH_RETRY" else "FIRST"
-            val category = "$phase:${dotFailureCategory(failure)}:$mode"
+            val category = "$phase:$cause:$mode" +
+                if (diagnosticStage == "bootstrap-transport") ":${bootstrapEndpoint(endpoint)}" else ""
             DnsDiagnosis.detail("DoT", "$diagnosticStage-error", category, elapsed)
+            if (diagnosticStage == "bootstrap-transport")
+                DnsDiagnosis.detail("DoT", "bootstrap-attempt-budget", bootstrapEndpoint(endpoint), timeoutMs)
             reusedIdleMs?.let { DnsDiagnosis.detail("DoT", "$diagnosticStage-idle", category, it) }
             reusedAgeMs?.let { DnsDiagnosis.detail("DoT", "$diagnosticStage-age", category, it) }
             throw failure
@@ -382,17 +417,23 @@ internal class DotBootstrap(
             // returning SERVFAIL for every question after one failed handshake.
             var lastFailure: IOException? = null
             var immediateRetry = true
+            var retryAfterTransportFailure = false
+            var hadTransportFailure = false
             while (!closed && remaining() > 0) {
                 val epoch = networkEpoch.get()
                 val answer = try {
-                    val attemptBudget = minOf(remaining(), 1300L)
-                    lookupOverride?.invoke(query, attemptBudget) ?: resolver.query(query, attemptBudget)
+                    val attemptBudget = bootstrapAttemptBudget(remaining())
+                    lookupOverride?.invoke(query, attemptBudget) ?: if (retryAfterTransportFailure)
+                        resolver.retryQuery(query, attemptBudget) else resolver.query(query, attemptBudget)
                 } catch (failure: IOException) {
                     if (failure is javax.net.ssl.SSLException || Thread.currentThread().isInterrupted)
                         throw failure
                     lastFailure = failure
+                    retryAfterTransportFailure = true
+                    hadTransportFailure = true
                     null
                 }
+                if (answer != null) retryAfterTransportFailure = false
                 if (answer != null && !closed && remaining() > 0 && networkEpoch.get() == epoch) {
                     if (DnsMessage.rcode(answer) == DnsMessage.RCODE_SERVFAIL) {
                         lastFailure = IOException("Encrypted bootstrap returned SERVFAIL")
@@ -400,6 +441,8 @@ internal class DotBootstrap(
                         // An authenticated negative answer is not a transport failure.
                         val addresses = listAddresses(query, answer)
                         cache.put(query, answer)
+                        if (hadTransportFailure) DnsDiagnosis.detail("DoT", "bootstrap-recovery",
+                            "RECOVERED", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started))
                         return addresses
                     }
                 }

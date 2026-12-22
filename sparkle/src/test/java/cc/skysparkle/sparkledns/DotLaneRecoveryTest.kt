@@ -162,6 +162,33 @@ class DotLaneRecoveryTest {
         } finally { first.close(); fresh.close(); lane.detach()?.close() }
     }
 
+    @Test fun watchdogMarksOnlyActiveLeaseBeforeClosingSocket() {
+        val lane = DotLane({ false }) { 0L }
+        val token = Any()
+        val socket = tls()
+        var marked = false
+        try {
+            lane.begin(token)
+            lane.attach(token, socket)
+            lane.expire(Any()) { fail("Stale lease must not mark deadline") }
+            lane.expire(token) {
+                assertFalse(socket.isClosed)
+                marked = true
+            }
+            assertTrue(marked)
+            assertTrue(socket.isClosed)
+            assertEquals("DEADLINE_CANCELLED", dotFailureCategory(SocketException("closed"), marked))
+            lane.expire(token) { fail("Invalidated lease must not mark twice") }
+            lane.finish(token, false)
+            val second = Any()
+            lane.begin(second)
+            lane.detach()
+            lane.expire(second) { fail("Network-invalidated lease is not a deadline") }
+            assertEquals("LANE_INVALIDATED", dotFailureCategory(DotLaneInvalidatedException()))
+            lane.finish(second, false)
+        } finally { socket.close(); lane.detach()?.close() }
+    }
+
     @Test fun fixedFailureCategoriesSeparateTransportProtocolAndTlsWithoutSensitiveText() {
         val wrapped = SSLException("private host").apply { initCause(EOFException("private endpoint")) }
         val retryable = dotStreamFailure(wrapped, true, "RESPONSE")
@@ -170,6 +197,10 @@ class DotLaneRecoveryTest {
         assertEquals("SOCKET_IO", dotFailureCategory(SocketException("private host")))
         assertEquals("TIMEOUT", dotFailureCategory(SocketTimeoutException("private host")))
         assertEquals("TLS_HANDSHAKE", dotFailureCategory(SSLHandshakeException("private host")))
+        assertEquals("TLS_HANDSHAKE", dotFailureCategory(SSLHandshakeException("private host"), true))
+        assertEquals("TIMEOUT", dotFailureCategory(IOException(SocketTimeoutException("private host"))))
+        assertEquals("NO_ROUTE", dotFailureCategory(java.net.NoRouteToHostException()))
+        assertEquals("CONNECT_ERROR", dotFailureCategory(java.net.ConnectException()))
         assertEquals("DNS_SHORT", dotFailureCategory(DotDnsResponseException(DotDnsResponseFault.SHORT)))
         assertEquals("DNS_MISMATCH", dotFailureCategory(DotDnsResponseException(DotDnsResponseFault.MISMATCH)))
         assertEquals("OTHER_IO", dotFailureCategory(IOException("private host")))
