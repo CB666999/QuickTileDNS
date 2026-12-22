@@ -187,6 +187,13 @@ internal class DotLane(
         runCatching { old?.close() }
     }
 
+    @Synchronized fun detachIfAffected(loss: PhysicalPathLoss): Socket? {
+        // A not-yet-connected raw socket has no proven source. Let its
+        // bounded connect proceed on the surviving route.
+        val current = socket ?: return null
+        return if (loss.affects(current.localAddress)) detach() else null
+    }
+
     @Synchronized fun detach(): Socket? {
         invalid = true
         val old = socket
@@ -483,17 +490,22 @@ internal class DotTransport(
         }
     }
 
-    // A retry replaces only its leased connection. A real bearer loss
-    // invalidates all old physical connections, including in-flight leases.
-    override fun networkLost() {
-        // Retire the entire old generation before any retry can lease a lane.
-        // Socket close can block or wake workers, so do it outside the gate.
+    // A retry replaces only its leased connection. Physical loss
+    // invalidates only the affected sockets, including in-flight leases.
+    override fun networkLost() = networkLost(PhysicalPathLoss.ALL)
+
+    override fun networkLost(loss: PhysicalPathLoss) {
         val old = synchronized(handover) {
-            networkGeneration++
-            adaptiveIdle?.reset()
-            pressure?.reset()
-            (lanes + probeLane).mapNotNull { it.detach() }
+            if (loss.all) {
+                networkGeneration++
+                adaptiveIdle?.reset()
+                pressure?.reset()
+                (lanes + probeLane).mapNotNull { it.detach() }
+            } else {
+                (lanes + probeLane).mapNotNull { it.detachIfAffected(loss) }
+            }
         }
+        // Never block the lane/handover monitor while closing.
         old.forEach { socket -> runCatching { socket.close() } }
     }
 
@@ -604,12 +616,11 @@ internal class DotBootstrap(
         } finally { lock.unlock() }
     }
 
-    fun networkLost() {
-        // A TTL-valid authenticated hostname answer remains usable. New
-        // sockets still verify the selected DoT hostname; no stale TLS lease
-        // or expired address is reused. Discard in-flight old-epoch results.
-        networkEpoch.incrementAndGet()
-        resolver.networkLost()
+    fun networkLost(loss: PhysicalPathLoss = PhysicalPathLoss.ALL) {
+        // A TTL-valid authenticated hostname answer remains usable. Only a
+        // complete bearer loss invalidates the whole bootstrap generation.
+        if (loss.all) networkEpoch.incrementAndGet()
+        resolver.networkLost(loss)
     }
 
     fun shutdown() {

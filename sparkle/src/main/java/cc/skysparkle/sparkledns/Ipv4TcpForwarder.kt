@@ -173,7 +173,7 @@ internal class Ipv4TcpForwarder(
             synchronized(lock) {
                 if (stopped) return
                 reportFailure(code)
-                runCatching { emit(initial.reply(sent, expected, Ipv4TcpPacket.RST or Ipv4TcpPacket.ACK)) }
+                runCatching { emit(initial.reply(acknowledged, expected, Ipv4TcpPacket.RST or Ipv4TcpPacket.ACK)) }
                 stopped = true
                 lock.notifyAll()
             }
@@ -321,6 +321,15 @@ internal class Ipv4TcpForwarder(
             }
         }
 
+        fun affectedBy(loss: PhysicalPathLoss): Boolean =
+            initial.dport != 53 && loss.affects(socket.localAddress)
+
+        fun pathLost() {
+            // Previously reset() closed the proxy silently. Send a TCP RST
+            // on the TUN so a waiting TLS handshake can reconnect immediately.
+            fail("NETWORK_LOST")
+        }
+
         override fun close() {
             stopped = true
             runCatching { socket.close() }
@@ -328,8 +337,16 @@ internal class Ipv4TcpForwarder(
         }
     }
 
+    @Synchronized fun networkLost(loss: PhysicalPathLoss) {
+        val affected = flows.filterValues { it.affectedBy(loss) }
+        for ((key, flow) in affected) {
+            flows.remove(key)
+            flow.pathLost()
+        }
+    }
+
     @Synchronized fun reset() {
-        flows.values.forEach { it.close() }
+        flows.values.forEach { it.pathLost() }
         flows.clear()
     }
 

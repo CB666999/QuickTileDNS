@@ -92,12 +92,19 @@ internal class Ipv4UdpForwarder(
     }
 
     @Synchronized
-    fun reset() {
-        generation++
-        sender.queue.clear()
-        flows.values.forEach { it.close() }
-        flows.clear()
+    fun networkLost(loss: PhysicalPathLoss) {
+        if (loss.all) {
+            generation++
+            sender.queue.clear()
+        }
+        val affected = flows.filterValues { loss.affects(it.localAddress) }
+        for ((key, socket) in affected) {
+            flows.remove(key)
+            socket.close()
+        }
     }
+
+    fun reset() = networkLost(PhysicalPathLoss.ALL)
 
     @Synchronized
     override fun close() {

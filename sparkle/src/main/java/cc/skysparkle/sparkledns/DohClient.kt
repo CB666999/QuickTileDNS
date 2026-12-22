@@ -101,10 +101,12 @@ class DohClient(context: Context, provider: DohProvider, protectSocket: (Socket)
         return DnsMessage.withId(body, message)
     }
 
-    fun onPhysicalNetworkLost() {
+    fun onPhysicalNetworkLost() = onPhysicalNetworkLost(PhysicalPathLoss.ALL)
+
+    internal fun onPhysicalNetworkLost(loss: PhysicalPathLoss) {
         if (!closed.get()) {
-            if (transport.isInitialized()) transport.value.networkLost()
-            if (bootstrap.isInitialized()) bootstrap.value.networkLost()
+            if (transport.isInitialized()) transport.value.networkLost(loss)
+            if (bootstrap.isInitialized()) bootstrap.value.networkLost(loss)
         }
     }
 
@@ -134,6 +136,7 @@ internal interface Transport {
         if (fresh) retryQuery(message, timeoutMs) else query(message, timeoutMs)
     fun prepareRetry() = Unit
     fun networkLost() = Unit
+    fun networkLost(loss: PhysicalPathLoss) { if (loss.all) networkLost() }
     fun shutdown()
 }
 

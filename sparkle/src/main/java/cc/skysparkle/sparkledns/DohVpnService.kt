@@ -569,15 +569,44 @@ class DohVpnService : VpnService() {
             cm?.registerDefaultNetworkCallback(callback, mainHandler)
             strictMonitor = callback
             val physical = object : android.net.ConnectivityManager.NetworkCallback() {
-                // Registration replays every already-available physical network, and a
-                // secondary transport becoming available does not invalidate established
-                // sockets. Only a physical loss requires recycling the forwarding state.
-                // New protected connections can use the current route without a global reset.
+                private val addresses = HashMap<android.net.Network, Set<java.net.InetAddress>>()
+                private fun ipv4(links: android.net.LinkProperties?): Set<java.net.InetAddress> =
+                    links?.linkAddresses.orEmpty().map { it.address }
+                        .filterIsInstance<java.net.Inet4Address>().toSet()
+
+                override fun onLinkPropertiesChanged(network: android.net.Network, links: android.net.LinkProperties) {
+                    if (current()) addresses[network] = ipv4(links)
+                }
+
                 override fun onLost(network: android.net.Network) {
-                    if (current()) {
-                        DnsDiagnosis.route("physical-network-lost", provider.protocolName)
-                        next.resetForwarding()
-                    }
+                    if (!current()) return
+                    val lost = addresses.remove(network).orEmpty()
+                    // A callback for a secondary bearer is NOT a global
+                    // disconnect. Inspect surviving physical networks, even if
+                    // Android has not delivered their registration callbacks.
+                    val surviving = runCatching {
+                        cm?.allNetworks.orEmpty().filter { candidate ->
+                            candidate != network && cm?.getNetworkCapabilities(candidate)?.let { caps ->
+                                caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                                    caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                                    !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+                            } == true
+                        }.associateWith { candidate ->
+                            cm?.getLinkProperties(candidate)?.let { ipv4(it) }
+                                ?: addresses[candidate].orEmpty()
+                        }
+                    }.getOrNull()
+                    // If the snapshot itself failed, do not assert all paths
+                    // are lost. Socket-level I/O and deadlines still apply.
+                    val hasSurvivor = surviving?.isNotEmpty() ?: true
+                    val loss = PhysicalPathLoss.from(lost,
+                        surviving?.values?.flatten()?.toSet().orEmpty(), hasSurvivor)
+                    routeLog(when {
+                        loss.all -> "physical-network-lost-all"
+                        loss.hasAffectedPaths -> "physical-network-lost-selective"
+                        else -> "physical-network-lost-no-proven-source"
+                    })
+                    if (loss.hasAffectedPaths) next.resetForwarding(loss)
                 }
             }
             cm?.registerNetworkCallback(android.net.NetworkRequest.Builder()
@@ -1004,16 +1033,14 @@ private class Session(
     private val udp = Ipv4UdpForwarder(protectUdp, { emit(it) },
         reportFailure = { code -> DnsDiagnosis.detail("DoT", "ipv4-udp", code) })
 
-    // A physical network change must retire protected sockets from the old path.
-    fun resetForwarding() {
-        // A proven physical loss invalidates persistent DoT sockets, while
-        // keeping the verified TUN and the selected encrypted resolver.
+    // Retire only sockets on the lost source path; local DNS TCP flows have
+    // no physical socket and can still answer filters/cache during an outage.
+    fun resetForwarding(loss: PhysicalPathLoss) {
         val generation = resolver
-        generation.serverFailures.clear()
-        generation.client.onPhysicalNetworkLost()
-        generation.dnsTcp.reset()
-        tcp.reset()
-        udp.reset()
+        if (loss.all) generation.serverFailures.clear()
+        generation.client.onPhysicalNetworkLost(loss)
+        tcp.networkLost(loss)
+        udp.networkLost(loss)
     }
 
     // stop() closes the write end, which wakes the reader at once.
