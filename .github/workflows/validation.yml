@@ -113,7 +113,7 @@ jobs:
           script: bash scripts/weekly_device.sh ${{ matrix.transport }} ${{ github.event_name == 'pull_request' && 'quick' || 'full' }} ${{ matrix.repeat }}
       - name: Check packet capture internally and publish only summary
         if: always()
-        run: QT_QUICK=${{ github.event_name == 'pull_request' && '1' || '0' }} python3 scripts/check_probe.py ${{ matrix.transport }}
+        run: QT_QUICK=${{ github.event_name == 'pull_request' && '1' || '0' }} QT_LAN_AUDIT=${{ matrix.api == '37.0' && '1' || '0' }} python3 scripts/check_probe.py ${{ matrix.transport }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

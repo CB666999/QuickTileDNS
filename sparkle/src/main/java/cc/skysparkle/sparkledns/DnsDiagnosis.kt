@@ -246,7 +246,13 @@ object DnsDiagnosis {
         }
         val valid = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
         val privateDns = network?.let { cm?.getLinkProperties(it)?.isPrivateDnsActive } == true
-        return "network=$link;validated=$valid;vpn=$vpn;privateDns=$privateDns;filterReady=${Blocklist.ready.value};filterDamaged=${Blocklist.damaged.value}"
+        val lanAccess = when {
+            Build.VERSION.SDK_INT < 37 -> "legacy"
+            context.checkSelfPermission("android.permission.ACCESS_LOCAL_NETWORK") ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED -> "granted"
+            else -> "denied"
+        }
+        return "network=$link;validated=$valid;vpn=$vpn;privateDns=$privateDns;filterReady=${Blocklist.ready.value};filterDamaged=${Blocklist.damaged.value};lanAccess=$lanAccess"
     }
 
     private fun counts(c: DiagnosisLedger.Counts) = JSONObject()

@@ -124,3 +124,20 @@ class ProbeTests(unittest.TestCase):
                         start + end + b"\x04TEST\x07nextdns\x02io\x00"):
             with self.assertRaises(ValueError):
                 check_capture(payload)
+
+    def test_android37_lan_control_requires_granted_direct_and_vpn(self):
+        from check_probe import android37_lan_controls
+        capture = b"qt-lan-preflight qt-control-start qt-control-end"
+        logs = "lanPermission=denied_unreachable\nlanPermission=granted_direct_ok\nlanPermission=granted_vpn_ok"
+        self.assertIn("ungranted=unreachable", android37_lan_controls(capture, logs))
+        for bad in (logs.replace("granted_direct_ok", "failed"),
+                    logs.replace("granted_vpn_ok", "failed"),
+                    logs.replace("denied_unreachable", "unknown")):
+            with self.assertRaises(ValueError):
+                android37_lan_controls(capture, bad)
+        with self.assertRaises(ValueError):
+            android37_lan_controls(b"qt-control-start qt-lan-preflight qt-control-end", logs)
+        with self.assertRaises(ValueError):
+            android37_lan_controls(b"qt-lan-ungranted " + capture, logs)
+        self.assertIn("ungranted=reachable", android37_lan_controls(
+            b"qt-lan-ungranted " + capture, logs.replace("denied_unreachable", "denied_reachable")))

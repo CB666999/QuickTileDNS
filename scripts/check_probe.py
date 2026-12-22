@@ -14,6 +14,22 @@ def check_capture(data):
             raise ValueError("Unexpected egress: " + repr(marker))
 
 
+def android37_lan_controls(capture, metrics):
+    """Classify the permission experiment without dropping the VPN controls."""
+    denied = re.search(r"lanPermission=denied_(reachable|unreachable)\b", metrics)
+    if not denied or "lanPermission=granted_direct_ok" not in metrics or "lanPermission=granted_vpn_ok" not in metrics:
+        raise ValueError("Missing Android 37 LAN permission control results")
+    if denied[1] == "reachable":
+        if capture.find(b"qt-lan-ungranted") < 0:
+            raise ValueError("Missing ungranted LAN control in capture")
+    elif b"qt-lan-ungranted" in capture:
+        raise ValueError("Unreachable LAN control unexpectedly captured")
+    preflight, start = capture.find(b"qt-lan-preflight"), capture.find(b"qt-control-start")
+    if preflight < 0 or start <= preflight:
+        raise ValueError("Missing granted direct LAN control before VPN")
+    return "Android 37 LAN permission: ungranted=" + denied[1] + ", granted=direct and VPN OK"
+
+
 def dot_after_control(data):
     """Diagnostic only: publish counts, never IPs, payloads, or packet timestamps."""
     import struct
@@ -155,6 +171,8 @@ def report(native_control=False, expected_doh=False, expected_dot=False):
                *((dot_stop_recovery(metrics) + sustained_dot(metrics, os.getenv("QT_QUICK") == "1")) if expected_dot else []),
                *(sustained_dns(metrics) if expected_doh else []),
                match.group(), "Emulator computed drain (device, mAh): " + estimate[1]]
+    if os.getenv("QT_LAN_AUDIT") == "1":
+        summary.append(android37_lan_controls(capture, metrics))
     if float(estimate[1]) == 0:
         summary.append("No measurable emulator energy estimate. Use process CPU and wake-lock data as proxies.")
     print("\n".join(summary))
