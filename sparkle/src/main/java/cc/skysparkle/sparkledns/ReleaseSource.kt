@@ -9,7 +9,7 @@ import java.net.Proxy
 import java.util.concurrent.TimeUnit
 
 /** The credential is sent only to this repository's API, never to a URL from metadata. */
-class ReleaseSource(private val context: Context, private val repository: String, private val token: String, private val guard: TransferGuard) {
+class ReleaseSource(private val context: Context, private val repository: String, private val token: String?, private val guard: TransferGuard) {
     init { require(isValidRepository(repository)) }
 
     companion object {
@@ -35,7 +35,7 @@ class ReleaseSource(private val context: Context, private val repository: String
         val request = Request.Builder()
             .url("https://api.github.com/repos/$repository/contents/$path")
             .header("Accept", "application/vnd.github.raw+json")
-            .header("Authorization", "Bearer $token").build()
+            .apply { if (token != null) header("Authorization", "Bearer $token") }.build()
         val call = client.newCall(request)
         guard.run(context, call) {
             call.execute().use { response ->

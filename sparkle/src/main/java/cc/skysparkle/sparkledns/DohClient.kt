@@ -169,18 +169,16 @@ internal fun queryDohWithBudget(
         if (closed() || failure is javax.net.ssl.SSLException || failure is UnknownHostException ||
             failure is DohResponseException || remaining() <= 0) throw failure
         active.prepareRetry()
-        return attempt(Long.MAX_VALUE, retry = true)
+        val retried = attempt(Long.MAX_VALUE, retry = true)
+        // The retry delivered a validated transport response within the shared
+        // deadline. DNS reply errors (such as SERVFAIL) remain separately counted.
+        if (active.lastProtocol == "DoT")
+            DnsDiagnosis.detail("DoT", "transport-recovery", "RECOVERED", clock() - started)
+        return retried
     }
-    // SERVFAIL is transient server failure, unlike policy decisions such as
-    // NXDOMAIN or REFUSED. One retry at the SAME authenticated resolver,
-    // never a different provider or a third attempt, within the original budget.
-    if (active.lastProtocol == "DoT" && DnsMessage.isResponse(answer) &&
-        DnsMessage.rcode(answer) == DnsMessage.RCODE_SERVFAIL &&
-        remaining() > 0 && !closed()) {
-        DnsDiagnosis.detail("DoT", "upstream-dns", "SERVFAIL_RETRY")
-        active.prepareRetry()
-        return attempt(Long.MAX_VALUE, retry = true)
-    }
+    // A validated SERVFAIL is a DNS response, not a damaged TLS connection.
+    // Forward it as-is. Repeating every negative response amplifies bursts and
+    // can starve unrelated lookups; the service checks resolver health separately.
     return answer
 }
 
@@ -288,3 +286,4 @@ internal class ProtectedSocketFactory(private val protect: (Socket) -> Boolean) 
     override fun createSocket(host: InetAddress, port: Int): Socket = throw IOException("Use unconnected protected socket")
     override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket = throw IOException("Use unconnected protected socket")
 }
+

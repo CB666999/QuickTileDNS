@@ -34,10 +34,17 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TUN_ADDRESS = "10.111.222.1"
 private const val DNS_ADDRESS = "10.111.222.2"
+private const val DNS_IPV4 = 0x0A6FDE02 // 10.111.222.2 in network byte order
 private const val MTU = 4096
-private fun fullDnsRoute(links: android.net.LinkProperties?) =
+// Sparkle's DNS-only VPN needs the virtual DNS host route, not a default route.
+private fun dnsOnlyRoute(links: android.net.LinkProperties?) =
     links != null && links.dnsServers.singleOrNull()?.hostAddress == DNS_ADDRESS &&
-        links.routes.any { it.isDefaultRoute && it.destination.address is java.net.Inet4Address }
+        (listOf(DNS_ADDRESS) + DnsEgressPolicy.dedicatedResolverRoutes).all { address ->
+            links.routes.any { it.destination.address.hostAddress == address &&
+                it.destination.prefixLength == 32 && it.type == android.net.RouteInfo.RTN_UNICAST }
+        } &&
+        links.routes.none { it.isDefaultRoute && it.destination.address is java.net.Inet4Address &&
+            it.type == android.net.RouteInfo.RTN_UNICAST }
 // The link stamp deliberately omits unrelated properties (e.g. MTU or
 // metering changes). Only a change to the actual default DNS path invalidates
 // a pending resolver challenge.
@@ -54,7 +61,7 @@ private fun localDnsRoute(cm: android.net.ConnectivityManager?): LocalDnsRoute? 
     val caps = manager.getNetworkCapabilities(network) ?: return@runCatching null
     if (!caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) return@runCatching null
     val links = manager.getLinkProperties(network) ?: return@runCatching null
-    if (!fullDnsRoute(links) || manager.activeNetwork != network) return@runCatching null
+    if (!dnsOnlyRoute(links) || manager.activeNetwork != network) return@runCatching null
     LocalDnsRoute(network, links.interfaceName, links.isPrivateDnsActive, links.privateDnsServerName)
 }.getOrNull()
 
@@ -120,7 +127,7 @@ private const val UPDATE_CHECK_MS = 3 * 60 * 60 * 1000L
 // rather than on the main thread, where the service stops them
 private val closer = Executors.newSingleThreadExecutor { r -> Thread(r, "doh-close").apply { isDaemon = true } }
 
-// Local IPv4 full tunnel. Ordinary TCP/UDP uses protected sockets; all port 53 stays local.
+// DNS-only VPN: Android routes ordinary Internet traffic directly.
 enum class LiveResolverSwitch { UNSUPPORTED, FAILED, COMMITTED }
 
 class DohVpnService : VpnService() {
@@ -437,7 +444,7 @@ class DohVpnService : VpnService() {
         }
         routeLog("start")
 
-        // A nonfunctional full tunnel must not become an accidental permanent kill switch.
+        // A nonfunctional DNS tunnel must not leave the system resolver stranded.
         // Leave enough time for Android validation and for the explicit compatibility choice.
         fun armRouteDeadline() {
             if (routeDeadline != null) return
@@ -658,14 +665,16 @@ class DohVpnService : VpnService() {
         val builder = Builder()
             .setSession(provider.displayName(this))
             .addAddress(TUN_ADDRESS, 32)
-            .addRoute("0.0.0.0", 0)
             .addRoute(DNS_ADDRESS, 32)
             .addDnsServer(DNS_ADDRESS)
             .setMtu(MTU)
             .setBlocking(true)
-            // IPv4 full tunnel: Android blocks IPv6 for VPN-covered apps when no IPv6
-            // address, route, DNS server or allowFamily(AF_INET6) is configured.
+            // Restore Sparkle's original DNS-only routing. Ordinary IPv4 stays
+            // with Android; no IPv6 family, address or route is added.
             .allowFamily(OsConstants.AF_INET)
+        // Only dedicated public DNS addresses, never shared CDN subnets or a
+        // default route. Protected upstream DoT/bootstrap sockets bypass TUN.
+        DnsEgressPolicy.dedicatedResolverRoutes.forEach { builder.addRoute(it, 32) }
         builder.setMetered(false)
 
         // The new interface replaces the old one in place, so DNS never leaks during a server switch
@@ -680,7 +689,7 @@ class DohVpnService : VpnService() {
 
         val next = try {
             Session(tun, provider, DohClient(this, provider) { socket -> protect(socket) },
-                { socket -> protect(socket) }, { socket -> protect(socket) }, ::onSessionFailed) { source, generation, ok, reason ->
+                { socket -> protect(socket) }, ::onSessionFailed) { source, generation, ok, reason ->
                 mainHandler.post {
                     if (source === session && active.value == generation.provider && source.healthIsCurrent(generation, ok, reason)) {
                         DnsDiagnosis.health(generation.provider.protocolName, if (ok) null else reason?.name ?: "UNKNOWN")
@@ -934,15 +943,12 @@ private class Session(
     private val tun: ParcelFileDescriptor,
     provider: DohProvider,
     doh: DohClient,
-    protectUdp: (java.net.DatagramSocket) -> Boolean,
     private val protectTcp: (java.net.Socket) -> Boolean,
     private val onFailure: (Session) -> Unit,
     private val report: (Session, Session.ResolverGeneration, Boolean, DnsFailure?) -> Unit,
 ) {
     private val alive = AtomicBoolean(true)
     private val output = FileOutputStream(tun.fileDescriptor)
-    private val udp = Ipv4UdpForwarder(protectUdp) { emit(it) }
-    private val tcp = Ipv4TcpForwarder(protectTcp, { emit(it) }) { _, _ -> null }
 
     /** All resolver-specific state belongs to this generation. No response,
      * cached value, worker, TCP DNS flow or health notification from a retired
@@ -952,6 +958,8 @@ private class Session(
         val pool = createDnsExecutor(isDoh)
         val localPool = createLocalDnsExecutor()
         val cache = DnsCache()
+        val serverFailures = DnsServerFailureCache(SystemClock::elapsedRealtime)
+        val serverFailureProbe = ServerFailureProbeLimiter()
         val pendingUdp = DnsInflight<PendingUdp>()
         val healthy = OrderedResolverHealth<DnsHealth>()
         val probeGate = ResolverProbeGate()
@@ -963,6 +971,7 @@ private class Session(
             localPool.shutdownNow()
             pool.shutdownNow()
             pendingUdp.clear()
+            serverFailures.clear()
             closer.execute {
                 runCatching { dnsTcp.close() }
                 runCatching { client.shutdown() }
@@ -986,12 +995,13 @@ private class Session(
         old.retire()
     }
 
-    // Ordinary connections stay live across both resolver and physical handovers.
+    // Android owns ordinary connections; only encrypted DNS needs recovery.
     fun resetForwarding() {
-        tcp.reset(); udp.reset()
         // A proven physical loss invalidates persistent DoT sockets, while
         // keeping the verified TUN and the selected encrypted resolver.
-        resolver.client.onPhysicalNetworkLost()
+        val generation = resolver
+        generation.serverFailures.clear()
+        generation.client.onPhysicalNetworkLost()
     }
 
     // stop() closes the write end, which wakes the reader at once.
@@ -1026,6 +1036,27 @@ private class Session(
             Log.i(TAG, "DNS automatic recovery ok=${result.ok}")
             if (result.ok) RecoveryProbeResult.OK else RecoveryProbeResult.FAILED
         } ?: RecoveryProbeResult.SKIPPED
+    }
+
+    private fun checkServerFailure(generation: ResolverGeneration) {
+        if (!current(generation) || needsUpstreamRecovery() ||
+            !generation.serverFailureProbe.acquire(SystemClock.elapsedRealtime())) return
+        // Independent, rate-limited health probe. Ordinary successful queries
+        // can still establish health while a single domain fails.
+        Thread({
+            generation.probeGate.tryRun {
+                if (!current(generation)) return@tryRun RecoveryProbeResult.SKIPPED
+                val ticket = generation.healthy.begin()
+                val started = SystemClock.elapsedRealtime()
+                val result = probeResult(generation)
+                if (!current(generation)) return@tryRun RecoveryProbeResult.SKIPPED
+                DnsDiagnosis.detail(generation.provider.protocolName, "server-failure-probe",
+                    if (result.ok) "OK" else result.reason?.name ?: "UNKNOWN",
+                    SystemClock.elapsedRealtime() - started)
+                health(generation, ticket, result.ok, result.reason)
+                if (result.ok) RecoveryProbeResult.OK else RecoveryProbeResult.FAILED
+            }
+        }, "sparkle-server-check").start()
     }
 
     private fun health(generation: ResolverGeneration, ticket: Long, ok: Boolean,
@@ -1136,12 +1167,7 @@ private class Session(
         // possibly reused by something else
         if (Thread.currentThread() !== reader) runCatching { reader.join(READER_JOIN_MS) }
         runCatching { tun.close() }
-        // Release Android routing first; socket cleanup must not prolong an outage.
-        closer.execute {
-            udp.close()
-            tcp.close()
-            // Resolver-specific sockets and workers were retired separately.
-        }
+        // The resolver generation already retires its own sockets and workers.
     }
 
     private fun readLoop() {
@@ -1185,14 +1211,16 @@ private class Session(
                 try {
                     val datagram = Packet.parseUdp(buf, n)
                     if (datagram != null) {
-                        if (datagram.dstPort == 53) dispatch(datagram)
-                        else if (DnsEgressPolicy.blockUdp(datagram.dstIp, datagram.dstPort)) {
-                            // Fail prohibited QUIC/DoQ promptly instead of silently
-                            // dropping every handshake until the browser times out.
-                            Packet.udpPortUnreachable(buf, n)?.let { emit(it) }
-                        } else udp.forward(datagram)
+                        if (datagram.dstIp == DNS_IPV4 || DnsEgressPolicy.isDedicatedResolver(datagram.dstIp)) {
+                            if (datagram.dstPort == 53 && datagram.payload.isNotEmpty()) dispatch(datagram)
+                            else Packet.udpPortUnreachable(buf, n)?.let { emit(it) }
+                        }
                     } else Ipv4TcpPacket.parse(buf, n)?.let { segment ->
-                        if (segment.dport == 53) resolver.dnsTcp.forward(segment) else tcp.forward(segment)
+                        if (segment.dst == DNS_IPV4 || DnsEgressPolicy.isDedicatedResolver(segment.dst)) {
+                            // Keep TCP DNS support, but never start a general TCP proxy.
+                            val dnsTcp = resolver.dnsTcp
+                            if (segment.dport == 53) dnsTcp.forward(segment) else dnsTcp.abort(segment)
+                        }
                     }
                     badPackets = 0
                 } catch (e: RejectedExecutionException) {
@@ -1270,7 +1298,9 @@ private class Session(
                                     DnsDiagnosis.detail(generation.provider.protocolName, "local-dns", "COALESCED", elapsed)
                                     QueryLog.record(DnsMessage.question(message), status,
                                         elapsed.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), -1, rcode,
-                                        generation.provider.name, generation.provider.protocolName)
+                                        generation.provider.name, generation.provider.protocolName,
+                                        failureSource = if (status == QueryStatus.FAILED) "COALESCED" else null,
+                                        authenticatedResponse = if (status == QueryStatus.FAILED) answer else null)
                                     write(follower.packet, answer, generation)
                                 } else {
                                     localFailure(generation, message, follower.queued,
@@ -1308,7 +1338,7 @@ private class Session(
         val protocol = generation.provider.protocolName
         DnsDiagnosis.detail(protocol, "local-dns", reason, elapsed)
         QueryLog.record(DnsMessage.question(message), QueryStatus.FAILED, elapsed.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), -1,
-            resolver = generation.provider.name, protocol = protocol)
+            resolver = generation.provider.name, protocol = protocol, failureSource = "LOCAL")
         return DnsMessage.servfail(message)
     }
 
@@ -1328,12 +1358,30 @@ private class Session(
             it.set(true)
             return LocalReply(DnsMessage.errorReply(message, DnsMessage.RCODE_NXDOMAIN))
         }
+        // A browser may resolve its own DoH endpoint through the system first.
+        // Block known encrypted-DNS endpoint names before cache/filter lookup,
+        // without blocking ordinary Google or other shared HTTPS services.
+        if (DnsEgressPolicy.blockHost(question.name)) {
+            val rcode = DnsMessage.RCODE_NXDOMAIN
+            if (current(generation)) {
+                QueryLog.record(question, QueryStatus.BLOCKED, 0, -1, rcode,
+                    generation.provider.name, protocol, blockedBy = listOf("DNS-Umgehungsschutz"))
+                DnsDiagnosis.query(protocol, QueryStatus.BLOCKED, 0, question, rcode)
+            }
+            return LocalReply(DnsMessage.errorReply(message, rcode))
+        }
         Blocklist.localResponseCode(question, -1)?.let {
             if (current(generation)) DnsDiagnosis.query(protocol, QueryStatus.BLOCKED, 0, question, it)
             return LocalReply(DnsMessage.errorReply(message, it))
         }
         generation.cache.get(message)?.let {
             QueryLog.record(question, QueryStatus.CACHED, 0, -1, DnsMessage.rcode(it), generation.provider.name, protocol)
+            return LocalReply(it)
+        }
+        generation.serverFailures.get(message)?.let {
+            DnsDiagnosis.detail(protocol, "upstream-dns", "SERVFAIL_CACHE_HIT")
+            QueryLog.record(question, QueryStatus.FAILED, 0, -1, DnsMessage.RCODE_SERVFAIL,
+                generation.provider.name, protocol, failureSource = "CACHE", authenticatedResponse = it)
             return LocalReply(it)
         }
         return null
@@ -1353,26 +1401,38 @@ private class Session(
         if (queueMs >= 100) DnsDiagnosis.detail(protocol, "local-dns", "QUEUED", queueMs)
         val ticket = generation.healthy.begin()
         var status = QueryStatus.OK
+        var failureSource: String? = null
         val answer = try {
             generation.client.query(message, budget).also {
                 fromUpstream()
                 if (DnsMessage.rcode(it) == DnsMessage.RCODE_SERVFAIL) {
                     status = QueryStatus.FAILED
                     DnsDiagnosis.detail(protocol, "upstream-dns", "SERVER_FAILURE", SystemClock.elapsedRealtime() - start)
+                    failureSource = "UPSTREAM"
+                    if (current(generation)) {
+                        generation.serverFailures.put(message, it)
+                        checkServerFailure(generation)
+                    }
+                } else {
+                    health(generation, ticket, true)
+                    if (current(generation)) {
+                        generation.serverFailures.remove(message)
+                        generation.cache.put(message, it)
+                    }
                 }
-                health(generation, ticket, status == QueryStatus.OK, if (status == QueryStatus.OK) null else DnsFailure.SERVER_FAILURE)
-                if (current(generation)) generation.cache.put(message, it)
             }
         } catch (failure: Exception) {
             val reason = failureReason(failure)
             DnsDiagnosis.detail(protocol, "upstream-dns", reason.name, SystemClock.elapsedRealtime() - start)
             health(generation, ticket, false, reason)
             status = QueryStatus.FAILED
+            failureSource = "RESOLVER"
             DnsMessage.servfail(message)
         }
         if (!current(generation)) return null
         QueryLog.record(question, status, (SystemClock.elapsedRealtime() - queued).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
-            -1, answer?.let(DnsMessage::rcode), generation.provider.name, protocol)
+            -1, answer?.let(DnsMessage::rcode), generation.provider.name, protocol,
+            failureSource = failureSource, authenticatedResponse = if (failureSource == "UPSTREAM") answer else null)
         return answer?.let { DnsMessage.withId(it, message) }
     }
 

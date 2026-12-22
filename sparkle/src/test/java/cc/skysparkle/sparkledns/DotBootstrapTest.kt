@@ -51,6 +51,17 @@ class DotBootstrapTest {
         }
     }
 
+    @Test fun bootstrapBudgetAndEndpointLabelsRemainBounded() {
+        assertEquals(1300L, bootstrapAttemptBudget(3200L))
+        assertEquals(1300L, bootstrapAttemptBudget(1900L))
+        assertEquals(600L, bootstrapAttemptBudget(600L))
+        assertEquals(0L, bootstrapAttemptBudget(0L))
+        assertEquals("QUAD9_1", bootstrapEndpoint(java.net.InetAddress.getByAddress(byteArrayOf(9, 9, 9, 9))))
+        assertEquals("QUAD9_2", bootstrapEndpoint(java.net.InetAddress.getByAddress(byteArrayOf(149.toByte(), 112, 112, 112))))
+        assertEquals("UNKNOWN", bootstrapEndpoint(java.net.InetAddress.getByAddress(byteArrayOf(192.toByte(), 0, 2, 1))))
+        assertEquals("UNKNOWN", bootstrapEndpoint(null))
+    }
+
     @Test fun transientBootstrapFailureRecoversAllConcurrentRequests() {
         val calls = AtomicInteger()
         val now = AtomicLong(1000)

@@ -5,7 +5,7 @@ import java.util.Locale
 
 /** Dedicated public resolver addresses only. Shared CDN addresses must not be blocked wholesale. */
 internal object DnsEgressPolicy {
-    private val resolverIps = listOf(
+    val dedicatedResolverRoutes = listOf(
         "8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1", "1.1.1.2", "1.0.0.2",
         "1.1.1.3", "1.0.0.3", "9.9.9.9", "149.112.112.112", "9.9.9.10",
         "149.112.112.10", "9.9.9.11", "149.112.112.11",
@@ -13,7 +13,8 @@ internal object DnsEgressPolicy {
         "94.140.14.15", "94.140.15.16", "94.140.14.140", "94.140.14.141",
         "208.67.222.222", "208.67.220.220", "185.228.168.9", "185.228.169.9",
         "76.76.2.0", "76.76.10.0", "194.242.2.2"
-    ).map { ip -> ip.split('.').fold(0) { value, octet -> (value shl 8) or octet.toInt() } }.toSet()
+    )
+    private val resolverIps = dedicatedResolverRoutes.map { ip -> ip.split('.').fold(0) { value, octet -> (value shl 8) or octet.toInt() } }.toSet()
     private val hostSuffixes = setOf(
         "dns.google", "dns.google.com", "cloudflare-dns.com", "one.one.one.one",
         "dns.quad9.net", "dns.nextdns.io", "dns.adguard-dns.com", "dns.adguard.com",
@@ -25,6 +26,7 @@ internal object DnsEgressPolicy {
         val name = host.lowercase(Locale.ROOT).trimEnd('.')
         return hostSuffixes.any { name == it || name.endsWith(".$it") }
     }
+    fun isDedicatedResolver(address: Int) = address in resolverIps
     fun blockTcp(address: Int, port: Int) = port != 53 && (port == 853 || address in resolverIps)
     // UDP/443 is deliberately disabled in this mode so HTTP/3/DoH3 can fall back to
     // TCP/TLS, where the visible hostname can be checked. QUIC-only apps may fail.

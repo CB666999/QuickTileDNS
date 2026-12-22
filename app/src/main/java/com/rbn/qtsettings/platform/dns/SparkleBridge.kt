@@ -598,8 +598,8 @@ internal object SparkleBridge {
             RecoveryLease.release(context, keepLease = !restored)
         }
         // While a TUN exists, the service restores strict native DNS immediately before
-        // closing it. Do not start Android's DoT validation while our full-tunnel policy
-        // still intercepts port 853 and a stop intent is waiting to be processed.
+        // closing it. Keep the DNS ownership handover coordinated by the service
+        // instead of starting native validation while a stop intent is pending.
         stopRequested = active
         val stopping = runCatching {
             val intent = Intent(context, DohVpnService::class.java)

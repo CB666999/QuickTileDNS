@@ -49,7 +49,7 @@ class EncryptedQueryRetryTest {
         assertSame(handshake, dotStreamFailure(handshake, true, "RESPONSE"))
     }
 
-    @Test fun dotRetriesServfailOnlyOnceWithoutRetryingPolicyAnswers() {
+    @Test fun dotPreservesValidatedServfailAndNeverRetriesDnsResponses() {
         val query = DnsMessage.buildQuery("example.org")
         for (rcode in listOf(2, 3, 5, 0)) {
             var calls = 0
@@ -60,14 +60,44 @@ class EncryptedQueryRetryTest {
                 override fun query(message: ByteArray, timeoutMs: Long): ByteArray {
                     calls++
                     clock += 50
-                    return requireNotNull(DnsMessage.errorReply(message, if (calls == 1) rcode else 0))
+                    return requireNotNull(DnsMessage.errorReply(message, rcode))
                 }
+                override fun retryQuery(message: ByteArray, timeoutMs: Long): ByteArray =
+                    error("A DNS reply must not trigger transport retry")
+                override fun prepareRetry() = error("A DNS reply must not invalidate connections")
                 override fun shutdown() = Unit
             }
             val result = queryDohWithBudget(transport, query, 4500, { clock }) { false }
-            assertEquals(if (rcode == 2) 2 else 1, calls)
-            assertEquals(if (rcode == 2) 0 else rcode, DnsMessage.rcode(result))
+            assertEquals(1, calls)
+            assertEquals(rcode, DnsMessage.rcode(result))
         }
+    }
+
+    @Test fun twoBurstsOfServfailDoNotTriggerASecondLookupForEveryQuestion() {
+        var calls = 0
+        val transport = object : Transport {
+            override val lastProtocol = "DoT"
+            override fun query(message: ByteArray): ByteArray = error("Unbounded attempt")
+            override fun query(message: ByteArray, timeoutMs: Long): ByteArray {
+                calls++
+                val question = requireNotNull(DnsMessage.question(message))
+                return requireNotNull(DnsMessage.errorReply(message,
+                    if (question.name.endsWith(".example.invalid")) 2 else 0))
+            }
+            override fun prepareRetry() = error("Unexpected reconnect")
+            override fun shutdown() = Unit
+        }
+        repeat(251) { i ->
+            val failure = queryDohWithBudget(transport, DnsMessage.buildQuery("test-$i.example.invalid"),
+                4500, { 0L }) { false }
+            assertEquals(2, DnsMessage.rcode(failure))
+            if (i % 5 == 0) {
+                val healthy = queryDohWithBudget(transport, DnsMessage.buildQuery("example.org"),
+                    4500, { 0L }) { false }
+                assertEquals(0, DnsMessage.rcode(healthy))
+            }
+        }
+        assertEquals(302, calls)
     }
 
     @Test fun transientFailureResetsConnectionAndRetriesSameTransport() {

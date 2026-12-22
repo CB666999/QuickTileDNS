@@ -43,3 +43,15 @@ internal class DnsRecoveryBackoff {
     }
     fun reset() { next = 1000L }
 }
+
+/** A burst of valid DNS SERVFAIL replies warrants an independent health probe,
+ * not one recovery operation per question. Scope is one resolver generation. */
+internal class ServerFailureProbeLimiter(private val intervalMs: Long = 10_000L) {
+    private var last: Long? = null
+    @Synchronized fun acquire(now: Long): Boolean {
+        val previous = last
+        if (previous != null && now - previous < intervalMs) return false
+        last = now
+        return true
+    }
+}
