@@ -8,9 +8,9 @@ import kotlin.concurrent.withLock
 
 internal class DotAdmissionTimeout : SocketTimeoutException("DoT admission deadline")
 
-/** One shared admission policy per selected resolver. In contrast to idle
- * retirement, failures on fresh connections also reduce the load. Leases
- * already running are never cancelled by a pressure change. */
+/** Bound data requests and concurrent handshakes independently. Only
+ * fresh connection creation is throttled after actual connection faults;
+ * healthy/reused data lanes remain available. No retry-priority starvation. */
 internal class DotPressure(
     private val clock: () -> Long = { TimeUnit.NANOSECONDS.toMillis(System.nanoTime()) },
     private val normal: Int = 12, private val normalFresh: Int = 4,
@@ -19,8 +19,6 @@ internal class DotPressure(
     private val changed = lock.newCondition()
     private var active = 0
     private var fresh = 0
-    private var priorityData = 0
-    private var priorityFresh = 0
     private var failures = 0
     private var lastFailure = Long.MIN_VALUE
     private var constrained = false
@@ -28,34 +26,28 @@ internal class DotPressure(
 
     private fun limited() = constrained && clock() - lastFailure < 10_000L
     fun limits(): Pair<Int, Int> = lock.withLock {
-        if (limited()) 3 to 1 else normal to normalFresh
+        normal to (if (limited()) minOf(normalFresh, 2) else normalFresh)
     }
 
-    fun acquire(deadlineNanos: Long, newConnection: Boolean = false, priority: Boolean = false) {
+    fun acquire(deadlineNanos: Long, newConnection: Boolean = false) {
         lock.withLock {
-            if (priority) { if (newConnection) priorityFresh++ else priorityData++ }
-            try {
-                while (true) {
-                    val remaining = deadlineNanos - System.nanoTime()
-                    if (remaining <= 0) throw DotAdmissionTimeout()
-                    val cap = if (limited()) { if (newConnection) 1 else 3 }
-                        else if (newConnection) normalFresh else normal
-                    val waitingRetries = if (newConnection) priorityFresh else priorityData
-                    if ((priority || waitingRetries == 0) && (if (newConnection) fresh else active) < cap) {
-                        if (newConnection) fresh++ else active++
-                        return
-                    }
-                    val cooldown = if (limited()) TimeUnit.MILLISECONDS.toNanos(
-                        (10_000L - (clock() - lastFailure)).coerceAtLeast(1)) else remaining
-                    try { changed.awaitNanos(minOf(remaining, cooldown)) }
-                    catch (_: InterruptedException) {
-                        Thread.currentThread().interrupt()
-                        throw InterruptedIOException("DoT admission interrupted")
-                    }
+            while (true) {
+                val remaining = deadlineNanos - System.nanoTime()
+                if (remaining <= 0) throw DotAdmissionTimeout()
+                val cap = if (newConnection) {
+                    if (limited()) minOf(normalFresh, 2) else normalFresh
+                } else normal
+                if ((if (newConnection) fresh else active) < cap) {
+                    if (newConnection) fresh++ else active++
+                    return
                 }
-            } finally {
-                if (priority) { if (newConnection) priorityFresh-- else priorityData-- }
-                changed.signalAll()
+                val cooldown = if (newConnection && limited()) TimeUnit.MILLISECONDS.toNanos(
+                    (10_000L - (clock() - lastFailure)).coerceAtLeast(1)) else remaining
+                try { changed.awaitNanos(minOf(remaining, cooldown)) }
+                catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw InterruptedIOException("DoT admission interrupted")
+                }
             }
         }
     }
@@ -84,7 +76,7 @@ internal class DotPressure(
     fun success(): Boolean = lock.withLock {
         if (!limited()) return@withLock false
         successes++
-        if (successes < 4 || clock() - lastFailure < 2_000L) return@withLock false
+        if (successes < 4 || clock() - lastFailure < 500L) return@withLock false
         constrained = false
         failures = 0
         changed.signalAll()
