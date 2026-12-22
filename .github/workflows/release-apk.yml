@@ -25,6 +25,15 @@ jobs:
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c
       - run: chmod +x gradlew
 
+      # Keep one debug signing key across runs, so each new -debug APK installs
+      # as an update over the previous one. It is only a debug key, never the
+      # private release key, and it is never committed to the repository.
+      - name: Reuse the debug signing key
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ~/.android/debug.keystore
+          key: quicktiledns-debug-keystore-v1
+
       # Optional release signing. Only runs when the four secrets are present,
       # so the keystore and passwords never live in this repository.
       - name: Stage release signing material
@@ -79,7 +88,7 @@ jobs:
         run: |
           set -euo pipefail
           tag="test-${{ steps.collect.outputs.ver }}-${{ github.run_number }}"
-          notes="Automatischer Test-Build von QuickTileDNS ${{ steps.collect.outputs.ver }} (Branch ${{ github.ref_name }}, Commit ${{ github.sha }}). Experimentell. Die signierte Datei ohne Zusatz ist als Update installierbar; -debug ist direkt installierbar, erfordert aber Deinstallation der alten App; -unsigned muss mit dem eigenen Schluessel signiert werden."
+          notes="Automatischer Test-Build von QuickTileDNS ${{ steps.collect.outputs.ver }} (Branch ${{ github.ref_name }}, Commit ${{ github.sha }}). Experimentell. Die signierte Datei ohne Zusatz ist als Update installierbar; -debug ist direkt installierbar und ab diesem Build als Update ueber die vorige -debug installierbar (gleicher Debug-Schluessel); -unsigned muss mit dem eigenen Schluessel signiert werden."
           gh release create "$tag" out/*.apk \
             --repo "${{ github.repository }}" \
             --target "${{ github.sha }}" \
