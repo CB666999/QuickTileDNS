@@ -73,6 +73,8 @@ private const val NOTIFICATION_ID = 1
 // Separate channel with normal importance: losing protection must not go unnoticed
 private const val ALERT_CHANNEL_ID = "vpn_alerts"
 private const val ALERT_NOTIFICATION_ID = 2
+// Local failures that happen before or without the filter check never serve stale answers.
+private val NO_STALE_REASONS = setOf("INVALID_QUERY", "FILTER_UNAVAILABLE", "LOCAL_QUEUE_FULL")
 private const val MAX_BAD_PACKETS = 100
 private const val READER_JOIN_MS = 1000L
 // Bounded propagation interval, not a validation wait. No delay on revoke/failure.
@@ -1380,9 +1382,25 @@ private class Session(
         val elapsed = (SystemClock.elapsedRealtime() - queued).coerceAtLeast(0)
         val protocol = generation.provider.protocolName
         DnsDiagnosis.detail(protocol, "local-dns", reason, elapsed)
+        // Every path below has already passed the local filter for this query.
+        if (reason !in NO_STALE_REASONS) staleAnswer(generation, message, queued, reason)?.let { return it }
         QueryLog.record(DnsMessage.question(message), QueryStatus.FAILED, elapsed.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), -1,
             resolver = generation.provider.name, protocol = protocol, failureSource = "LOCAL")
         return DnsMessage.servfail(message)
+    }
+
+    /** RFC 8767: the last authenticated answer, with a 30 s TTL, beats SERVFAIL. */
+    private fun staleAnswer(generation: ResolverGeneration, message: ByteArray,
+        queued: Long, reason: String): ByteArray? {
+        if (!current(generation)) return null
+        val stale = generation.cache.getStale(message) ?: return null
+        val elapsed = (SystemClock.elapsedRealtime() - queued).coerceAtLeast(0)
+        val protocol = generation.provider.protocolName
+        DnsDiagnosis.detail(protocol, "stale-answer", reason, elapsed)
+        QueryLog.record(DnsMessage.question(message), QueryStatus.CACHED,
+            elapsed.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), -1, DnsMessage.rcode(stale),
+            generation.provider.name, protocol)
+        return DnsMessage.withId(stale, message)
     }
 
     data class PendingUdp(val packet: UdpPacket, val queued: Long)
@@ -1472,10 +1490,12 @@ private class Session(
             // schedule additional probes or make a coalesced group retry.
             return localFailure(generation, message, queued, "DOT_ADMISSION_DEADLINE")
         } catch (failure: Exception) {
-            replyOrigin(DnsReplyOrigin.RESOLVER_FAILURE)
             val reason = failureReason(failure)
             DnsDiagnosis.detail(protocol, "upstream-dns", reason.name, SystemClock.elapsedRealtime() - start)
             health(generation, ticket, false, reason)
+            // Followers fall back to the same stale answer via localFailure.
+            staleAnswer(generation, message, queued, "RESOLVER")?.let { return it }
+            replyOrigin(DnsReplyOrigin.RESOLVER_FAILURE)
             status = QueryStatus.FAILED
             failureSource = "RESOLVER"
             DnsMessage.servfail(message)

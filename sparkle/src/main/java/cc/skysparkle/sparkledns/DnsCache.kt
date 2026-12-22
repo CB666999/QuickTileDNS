@@ -25,16 +25,26 @@ class DnsCache(
     private fun Entry.cost(key: String) = response.size + 4L * ttls.size + 2L * key.length
     fun usage() = synchronized(map) { CacheUsage(map.size, bytes, peak, maxBytes, evictions) }
 
-    fun get(query: ByteArray): ByteArray? {
+    fun get(query: ByteArray): ByteArray? = lookup(query, stale = false)
+
+    /**
+     * RFC 8767 serve-stale: only after the encrypted resolver could not answer.
+     * An expired answer stays usable for [STALE_MAX_MS] and is handed out with a
+     * short TTL so clients ask again as soon as the resolver is reachable.
+     */
+    fun getStale(query: ByteArray): ByteArray? = lookup(query, stale = true)
+
+    private fun lookup(query: ByteArray, stale: Boolean): ByteArray? {
         val key = keyOf(query) ?: return null
         val now = clock()
         val entry = synchronized(map) {
             val e = map[key] ?: return null
-            if (now >= e.expiresAt) {
+            if (now >= e.expiresAt + STALE_MAX_MS) {
                 map.remove(key)
                 bytes -= e.cost(key)
                 return null
             }
+            if (!stale && now >= e.expiresAt) return null
             e
         }
         val out = entry.response.copyOf()
@@ -44,7 +54,8 @@ class DnsCache(
         val ttls = entry.ttls
         var i = 0
         while (i < ttls.size) {
-            put32(out, ttls[i], maxOf(ttls[i + 1] - elapsed, 0))
+            val left = ttls[i + 1] - elapsed
+            put32(out, ttls[i], if (left > 0) left else if (stale) STALE_TTL else 0)
             i += 2
         }
         return out
@@ -129,5 +140,8 @@ class DnsCache(
         const val TYPE_OPT = 41
         const val MAX_TTL = 3600
         const val NO_RECORDS_TTL = 30
+        // RFC 8767: recommended stale answer TTL and a bounded stale window.
+        const val STALE_TTL = 30
+        const val STALE_MAX_MS = 6L * 60 * 60 * 1000
     }
 }

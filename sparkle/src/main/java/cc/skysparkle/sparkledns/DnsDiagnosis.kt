@@ -88,7 +88,12 @@ object DnsDiagnosis {
         } catch (_: Exception) { state.value = View(storageError = true) }
     }
 
+    // Filled from the installed package; the report header must name the real build.
+    @Volatile private var appVersion = "unbekannt"
+
     @Synchronized fun start(context: Context, minutes: Int) {
+        runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }
+            .getOrNull()?.let { appVersion = it }
         require(minutes in durations)
         val app = context.applicationContext
         load(app)
@@ -274,7 +279,7 @@ object DnsDiagnosis {
             events.put(JSONObject().put("offset_ms", it.offsetMs).put("kind", it.kind)
                 .put("detail", it.detail).put("duration_ms", it.durationMs ?: JSONObject.NULL))
         }
-        return JSONObject().put("schema", 2).put("app_version", "2.7.7")
+        return JSONObject().put("schema", 2).put("app_version", appVersion)
             .put("state", status).put("complete", status == "completed")
             .put("started_epoch_ms", ledger.wallStart).put("planned_ms", ledger.durationMs).put("elapsed_ms", data.elapsed)
             .put("dot", counts(data.dot)).put("doh", counts(data.doh))
@@ -303,6 +308,9 @@ object DnsDiagnosis {
                 "max_sample_gap_ms", "events_dropped", "details", "servfail_replies", "servfail_ede_status", "servfail_ede_codes", "chatgpt_block_sources", "bootstrap_endpoint_legend", "limitations")) appendLine("$key: ${r.opt(key)}")
             r.optJSONObject("dot")?.takeIf { it.has("failed_dnssec_test") }?.let { c ->
                 appendLine("DoT – Fehlerübersicht:")
+                val real = (c.optLong("failed") - c.optLong("failed_dnssec_test") -
+                    c.optLong("failed_leak_test_servfail")).coerceAtLeast(0)
+                appendLine("  Echte Fehler für Apps (ohne DNSSEC- und Leak-Testdomains): $real von ${c.optLong("total")}")
                 appendLine("  DNSSEC-Testablehnungen: ${c.optLong("failed_dnssec_test")}")
                 appendLine("  DNS-Leak-Test-SERVFAIL (Teilmenge sonstiger Fehler): ${c.optLong("failed_leak_test_servfail")}")
                 appendLine("  Sonstige fehlgeschlagene DNS-Anfragen: ${c.optLong("failed_other")}")
