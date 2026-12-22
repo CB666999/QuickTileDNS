@@ -17,6 +17,12 @@ class NativeCauseTraceTest(unittest.TestCase):
         self.assertIn("net=104", self.line("QtCause", "scope=physical event=available net=104"))
         self.assertIsNone(self.line("QtCause", "scope=physical event=available net=104 secret.example"))
         self.assertIsNone(self.line("Other", "networkDestroy netId=104"))
+    def test_radio_recovery(self):
+        value = self.line("DSRM-0", "doRecovery(): cleanup all connections")
+        self.assertIn("system=radio-recovery", value)
+        self.assertIn("stall-cleanup", value)
+        self.assertNotIn("stall-detected", self.line("NetworkMonitor/100", "isDataStall: result=0"))
+        self.assertIn("stall-detected", self.line("NetworkMonitor/100", "isDataStall: result=1"))
     def test_refresh(self):
         self.assertIn("refresh-strict", self.line("QtHandover", "nativeRecovery=refresh-strict elapsedMs=10503"))
 

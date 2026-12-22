@@ -22,7 +22,12 @@ EVENTS = [
     ("network-destroyed", r"networkDestroy|destroyNativeNetwork|destroyed, awaiting replacement"),
     ("unneeded-teardown", r"unneeded.*tear|teardownUnneededNetwork|network unwanted|onNetworkUnwanted"),
     ("network-disconnected", r"disconnected, was satisfying|networkagent.*disconnect|data network.*disconnect|EVENT_NETWORK_AGENT_DISCONNECTED"),
-    ("data-stall", r"data stall|DATA_STALL|stall detected"),
+    ("stall-detected", r"isDataStall:\s*result=(?:[1-9]\d*|true)\b|notifyDataStallSuspected|CONSECUTIVE_DNS_TIMEOUT_FOUND|data stall detected"),
+    ("stall-cleanup", r"doRecovery\(\): cleanup all connections|cleanUpDataNetwork: notify clean up data network|TEARDOWN_REASON_DATA_STALL|onDataStallReestablishInternet"),
+    ("stall-radio-restart", r"doRecovery\(\): restarting radio|powerOffRadio: Restart radio"),
+    ("stall-modem-reset", r"doRecovery\(\): modem reset|rebootModem: reboot modem"),
+    ("stall-check-calls", r"doRecovery\(\): get data call list|getDataCallList: request data call list"),
+    ("data-stall", r"data[ _-]?stall|stall detected"),
     ("radio-lost", r"radio_not_available|lost_connection|radio.*(?:unavailable|off)"),
     ("data-deactivation", r"deactivateDataCall|tear[Dd]ownData|TEARDOWN_REASON|(?:deactivat|disconnect).*data call"),
     ("data-activation", r"setupDataCall|data network.*connected|data call.*active"),
@@ -47,6 +52,7 @@ SYSTEM_TAGS = {
     "EthernetTracker": "ethernet",
     "EthernetNetworkFactory": "ethernet",
     "DataNetworkController": "radio",
+    "DataStallRecoveryManager": "radio-recovery",
     "DataNetwork": "radio",
     "DataServiceManager": "radio",
     "RILJ": "radio",
@@ -68,7 +74,9 @@ def classify(line):
     source = SYSTEM_TAGS.get(tag)
     if monitor:
         source = "monitor"
-    elif re.fullmatch(r"(?:DataNetwork|DataNetworkController|DN|RILJ|DataServiceManager)[-_]?\d+", tag):
+    elif re.fullmatch(r"DSRM[-_]\d+", tag):
+        source = "radio-recovery"
+    elif re.fullmatch(r"(?:DataNetwork|DataNetworkController|DNC|DN|RILJ|DSM|DataServiceManager)[-_]?\d+", tag):
         source = "radio"
     elif re.fullmatch(r"Vpn(?:Jni)?(?:[/_-]\d+)?", tag):
         source = "vpn"
