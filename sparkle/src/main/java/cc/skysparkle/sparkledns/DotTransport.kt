@@ -287,8 +287,8 @@ internal class DotTransport(
     private val baseIdleLimitMs = idleLimitMs
     private val lanes = List(laneCount) { DotLane({ closed }, idleLimitMs) }
     private val slots = DotConnectionSlots(lanes)
-    private val pressure = if (diagnosticStage == "transport") DotPressure() else null
-    private val freshRecovery = if (diagnosticStage == "transport") DotFreshRecovery() else null
+    private val pressure = if (diagnosticStage == "transport") DotPressure(normal = 4, normalFresh = 1) else null
+    private val freshRecovery: DotFreshRecovery? = null
     private val endpointHealth = if (diagnosticStage == "transport") DotEndpointHealth() else null
     // Exactly one independent health lane, unused by data requests.
     private val probeLane = DotLane({ closed }, idleLimitMs)
