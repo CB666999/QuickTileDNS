@@ -78,7 +78,12 @@ class DohClient(context: Context, provider: DohProvider, protectSocket: (Socket)
 
     fun query(message: ByteArray): ByteArray = query(message, DOH_REQUEST_BUDGET_MS)
 
-    fun query(message: ByteArray, budgetMs: Long): ByteArray {
+    fun query(message: ByteArray, budgetMs: Long): ByteArray = execute(message, budgetMs, false, false)
+
+    fun probe(message: ByteArray, fresh: Boolean): ByteArray =
+        execute(message, DOH_REQUEST_BUDGET_MS, true, fresh)
+
+    private fun execute(message: ByteArray, budgetMs: Long, probe: Boolean, fresh: Boolean): ByteArray {
         val started = SystemClock.elapsedRealtime()
         if (closed.get()) throw IOException("Client closed")
         val active = transport.value
@@ -89,7 +94,7 @@ class DohClient(context: Context, provider: DohProvider, protectSocket: (Socket)
         }
         // The DoT query and retry share one end-to-end DNS deadline.
         val body = queryDohWithBudget(active, message, budgetMs - (SystemClock.elapsedRealtime() - started),
-            SystemClock::elapsedRealtime, closed::get)
+            SystemClock::elapsedRealtime, closed::get, probe, fresh)
         if (!DnsMessage.isResponse(body) || message.size < 12 ||
             DnsMessage.question(body) != DnsMessage.question(message)
         ) throw DohResponseException("Invalid DNS response")
@@ -125,6 +130,8 @@ internal interface Transport {
     fun firstAttemptBudget(remaining: Long): Long = minOf(remaining, DOH_FIRST_ATTEMPT_MS)
     /** Discard unusable idle connections without changing the configured resolver. */
     fun retryQuery(message: ByteArray, timeoutMs: Long): ByteArray = query(message, timeoutMs)
+    fun probeQuery(message: ByteArray, timeoutMs: Long, fresh: Boolean): ByteArray =
+        if (fresh) retryQuery(message, timeoutMs) else query(message, timeoutMs)
     fun prepareRetry() = Unit
     fun networkLost() = Unit
     fun shutdown()
@@ -151,6 +158,12 @@ internal fun queryEncryptedWithRetry(active: Transport, message: ByteArray, clos
 internal fun queryDohWithBudget(
     active: Transport, message: ByteArray, budgetMs: Long,
     clock: () -> Long, closed: () -> Boolean,
+): ByteArray = queryDohWithBudget(active, message, budgetMs, clock, closed, false, false)
+
+internal fun queryDohWithBudget(
+    active: Transport, message: ByteArray, budgetMs: Long,
+    clock: () -> Long, closed: () -> Boolean,
+    probe: Boolean, freshProbe: Boolean,
 ): ByteArray {
     val started = clock()
     fun remaining() = budgetMs - (clock() - started)
@@ -158,7 +171,8 @@ internal fun queryDohWithBudget(
         if (closed()) throw IOException("Client closed")
         val left = minOf(remaining(), cap)
         if (left <= 0) throw SocketTimeoutException("DNS budget exhausted")
-        val answer = if (retry) active.retryQuery(message, left) else active.query(message, left)
+        val answer = if (probe) active.probeQuery(message, left, freshProbe || retry)
+            else if (retry) active.retryQuery(message, left) else active.query(message, left)
         if (remaining() <= 0) throw SocketTimeoutException("DNS budget exhausted")
         if (closed()) throw IOException("Client closed")
         return answer
@@ -167,7 +181,8 @@ internal fun queryDohWithBudget(
         attempt(active.firstAttemptBudget(remaining()))
     } catch (failure: IOException) {
         if (closed() || failure is javax.net.ssl.SSLException || failure is UnknownHostException ||
-            failure is DohResponseException || remaining() <= 0) throw failure
+            failure is DohResponseException || failure is DotAdmissionTimeout ||
+            Thread.currentThread().isInterrupted || remaining() <= 0) throw failure
         active.prepareRetry()
         val retried = attempt(Long.MAX_VALUE, retry = true)
         // The retry delivered a validated transport response within the shared

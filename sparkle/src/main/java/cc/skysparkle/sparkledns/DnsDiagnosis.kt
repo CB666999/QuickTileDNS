@@ -44,6 +44,20 @@ internal fun diagnosisFailureType(type: Int): String = when (type) {
     2 -> "NS"; 16 -> "TXT"; 43 -> "DS"; 48 -> "DNSKEY"; else -> "OTHER"
 }
 
+// Public service endpoints only; arbitrary per-user/file subdomains stay redacted.
+internal fun diagnosticBlockedHost(name: String): String? {
+    val group = diagnosisServiceGroup(name) ?: return null
+    val host = name.lowercase(java.util.Locale.ROOT).trimEnd('.')
+    return if (host in setOf("chatgpt.com", "www.chatgpt.com", "ws.chatgpt.com",
+            "codex-cloud-backend.chatgpt.com", "openai.com", "api.openai.com", "auth.openai.com",
+            "files.openai.com", "cdn.platform.openai.com", "platform.openai.com",
+            "oaistatic.com", "cdn.oaistatic.com", "oaiusercontent.com", "challenges.cloudflare.com"))
+        host else "$group-SUBDOMAIN"
+}
+internal fun diagnosticFilterLabel(label: String): String =
+    if (label.length in 1..96 && label.all { it.isLetterOrDigit() || it in " _-+()." } &&
+        !label.contains("://") && !label.contains('@')) label else "FILTER_TITLE_REDACTED"
+
 /** Explicit opt-in; no callbacks, timers, probes or disk writes while inactive. */
 object DnsDiagnosis {
     enum class NativeEvent { REVALIDATION_BEGIN, NATIVE_ANSWER, NATIVE_UNAVAILABLE, DIRECT_TLS_ANSWER,
@@ -187,6 +201,21 @@ object DnsDiagnosis {
                 it.endObservation(time, stage)
         }
     }
+    internal fun wantsBlockedService(question: DnsMessage.Question): Boolean =
+        session != null && diagnosisServiceGroup(question.name) != null
+
+    /** Restrict exported detail to ChatGPT/OpenAI service groups and public
+     * known hosts. Dynamic subdomains may encode user/file identifiers.
+     * Filter display titles are retained only when they are plain labels. */
+    internal fun blockedService(protocol: String, question: DnsMessage.Question, sources: List<String>) {
+        val active = session ?: return
+        val host = diagnosticBlockedHost(question.name) ?: return
+        for (source in sources.distinct().take(32)) {
+            active.blockedService(now(), protocol,
+                "$host:${diagnosisFailureType(question.type)}:${diagnosticFilterLabel(source)}")
+        }
+    }
+
     internal fun detail(protocol: String, kind: String, code: String, duration: Long? = null) {
         session?.let { it.detail(now(), protocol, kind, code, duration) }
     }
@@ -239,7 +268,7 @@ object DnsDiagnosis {
             events.put(JSONObject().put("offset_ms", it.offsetMs).put("kind", it.kind)
                 .put("detail", it.detail).put("duration_ms", it.durationMs ?: JSONObject.NULL))
         }
-        return JSONObject().put("schema", 2).put("app_version", "2.7.4")
+        return JSONObject().put("schema", 2).put("app_version", "2.7.5")
             .put("state", status).put("complete", status == "completed")
             .put("started_epoch_ms", ledger.wallStart).put("planned_ms", ledger.durationMs).put("elapsed_ms", data.elapsed)
             .put("dot", counts(data.dot)).put("doh", counts(data.doh))
@@ -251,9 +280,10 @@ object DnsDiagnosis {
             .put("events_dropped", data.dropped).put("details", JSONObject(data.details))
             .put("servfail_replies", JSONObject(data.servfailReplies))
             .put("servfail_ede_status", JSONObject(data.servfailEdeStatus))
-            .put("servfail_ede_codes", JSONObject(data.servfailEdeCodes)).put("events", events)
+            .put("servfail_ede_codes", JSONObject(data.servfailEdeCodes))
+            .put("chatgpt_block_sources", JSONObject(data.blockedServiceSources)).put("events", events)
             .put("bootstrap_endpoint_legend", "QUAD9_1=9.9.9.9; QUAD9_2=149.112.112.112; UNKNOWN=no selected endpoint. DEADLINE_CANCELLED means the local deadline callback retired the active lease; it does not prove why the peer was slow.")
-            .put("limitations", "VPN resolver observations, not independent leak/IPv6 proof. Native DNS measured only during existing revalidation. Probe tests encrypted upstream, not complete Android DNS path. Android may suspend monitoring. Battery is whole-device charge. Resolver timing includes local queue wait; details distinguish local errors and transport phases. Failed counts include actual negative SERVFAIL replies, including intentional DNSSEC tests; servfail_replies separates upstream, cached and coalesced replies by test intent and reported EDE reason. No EDE means the precise cause is unknown. servfail_ede_status distinguishes missing OPT, OPT without EDE, malformed and truncated replies. servfail_ede_codes counts each distinct reported numeric code per response and source, not additional DNS failures; unknown/private codes are bounded. EDE is the provider's report, not independent proof, and provider extra text is omitted for privacy. The raw failed count is preserved: failed = failed_dnssec_test + failed_other. The latter includes other SERVFAIL, local, resolver and unclassified failures. Failed leak-test SERVFAIL is a subset of other SERVFAIL; the test domain alone does not establish policy or a harmless error. Transport and bootstrap attempt failures are independent observations (a retry may have succeeded), not additional failed queries. Transport recoveries count validated replies within the deadline, including authenticated negative DNS replies; DNS outcome counters remain independent.").toString(2)
+            .put("limitations", "VPN resolver observations, not independent leak/IPv6 proof. Native DNS measured only during existing revalidation. Probe tests encrypted upstream, not complete Android DNS path. Android may suspend monitoring. Battery is whole-device charge. Resolver timing includes local queue wait; details distinguish local errors and transport phases. Failed counts include actual negative SERVFAIL replies, including intentional DNSSEC tests; servfail_replies separates upstream, cached and coalesced replies by test intent and reported EDE reason. No EDE means the precise cause is unknown. servfail_ede_status distinguishes missing OPT, OPT without EDE, malformed and truncated replies. servfail_ede_codes counts each distinct reported numeric code per response and source, not additional DNS failures; unknown/private codes are bounded. EDE is the provider's report, not independent proof, and provider extra text is omitted for privacy. ChatGPT block-source details are opt-in, limited to public known hostnames (other subdomains grouped) and plain filter display labels; use local query history for exact dynamic hosts. The raw failed count is preserved: failed = failed_dnssec_test + failed_other. The latter includes other SERVFAIL, local, resolver and unclassified failures. Failed leak-test SERVFAIL is a subset of other SERVFAIL; the test domain alone does not establish policy or a harmless error. Transport and bootstrap attempt failures are independent observations (a retry may have succeeded), not additional failed queries. Transport recoveries count validated replies within the deadline, including authenticated negative DNS replies; DNS outcome counters remain independent.").toString(2)
     }
 
     /** TXT export is a readable summary followed by the same chronological evidence as JSON. */
@@ -264,7 +294,7 @@ object DnsDiagnosis {
             for (key in listOf("state", "planned_ms", "elapsed_ms", "dot", "doh", "encrypted_probes_ok",
                 "encrypted_probes_failed", "encrypted_probes_skipped", "longest_observed_resolver_failure_ms",
                 "resolver_failure_open", "battery_start_percent", "battery_last_percent", "environment_samples",
-                "max_sample_gap_ms", "events_dropped", "details", "servfail_replies", "servfail_ede_status", "servfail_ede_codes", "bootstrap_endpoint_legend", "limitations")) appendLine("$key: ${r.opt(key)}")
+                "max_sample_gap_ms", "events_dropped", "details", "servfail_replies", "servfail_ede_status", "servfail_ede_codes", "chatgpt_block_sources", "bootstrap_endpoint_legend", "limitations")) appendLine("$key: ${r.opt(key)}")
             r.optJSONObject("dot")?.takeIf { it.has("failed_dnssec_test") }?.let { c ->
                 appendLine("DoT – Fehlerübersicht:")
                 appendLine("  DNSSEC-Testablehnungen: ${c.optLong("failed_dnssec_test")}")

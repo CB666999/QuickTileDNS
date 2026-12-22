@@ -1039,7 +1039,7 @@ private class Session(
             if (!current(generation) || !needsUpstreamRecovery()) return@tryRun RecoveryProbeResult.SKIPPED
             val ticket = generation.healthy.begin()
             val started = SystemClock.elapsedRealtime()
-            val result = probeResult(generation)
+            val result = probeResult(generation, fresh = true)
             if (!current(generation)) return@tryRun RecoveryProbeResult.SKIPPED
             DnsDiagnosis.detail(generation.provider.protocolName, "recovery",
                 if (result.ok) "OK" else result.reason?.name ?: "UNKNOWN",
@@ -1131,8 +1131,8 @@ private class Session(
         }
     }
 
-    private fun probeResult(generation: ResolverGeneration): DnsHealth = try {
-        val reply = generation.client.query(DnsMessage.withDiagnosticEdns(DnsMessage.buildQuery("example.org")))
+    private fun probeResult(generation: ResolverGeneration, fresh: Boolean = false): DnsHealth = try {
+        val reply = generation.client.probe(DnsMessage.withDiagnosticEdns(DnsMessage.buildQuery("example.org")), fresh)
         if (DnsMessage.rcode(reply) == 0) DnsHealth(true, null)
         else DnsHealth(false, DnsFailure.SERVER_FAILURE)
     } catch (failure: Exception) {
@@ -1295,7 +1295,7 @@ private class Session(
                         // worker/queue slot. Followers retain their own packet/ID.
                         val batch = generation.pendingUdp.join(ordinaryDnsWireKey(query.payload), PendingUdp(query, queued))
                             ?: return@execute
-                        fun complete(answer: ByteArray?, upstream: Boolean = false) {
+                        fun complete(answer: ByteArray?, origin: DnsReplyOrigin = DnsReplyOrigin.LOCAL) {
                             val followers = generation.pendingUdp.complete(batch)
                             if (!current(generation)) return
                             answer?.let { write(query, it, generation) }
@@ -1305,7 +1305,7 @@ private class Session(
                                 val localNow = localReply(generation, message, follower.queued)
                                 if (localNow != null) {
                                     localNow.answer?.let { write(follower.packet, it, generation) }
-                                } else if (answer != null && upstream &&
+                                } else if (answer != null && origin != DnsReplyOrigin.LOCAL &&
                                     remainingDohBudget(follower.queued, SystemClock.elapsedRealtime()) > 0) {
                                     val elapsed = SystemClock.elapsedRealtime() - follower.queued
                                     val rcode = DnsMessage.rcode(answer)
@@ -1314,8 +1314,9 @@ private class Session(
                                     QueryLog.record(DnsMessage.question(message), status,
                                         elapsed.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), -1, rcode,
                                         generation.provider.name, generation.provider.protocolName,
-                                        failureSource = if (status == QueryStatus.FAILED) "COALESCED" else null,
-                                        authenticatedResponse = if (status == QueryStatus.FAILED) answer else null)
+                                        failureSource = if (status == QueryStatus.FAILED) origin.followerFailureSource else null,
+                                        authenticatedResponse = if (status == QueryStatus.FAILED &&
+                                            origin == DnsReplyOrigin.AUTHENTICATED) answer else null)
                                     write(follower.packet, answer, generation)
                                 } else {
                                     localFailure(generation, message, follower.queued,
@@ -1328,12 +1329,12 @@ private class Session(
                         try {
                             generation.pool.execute {
                                 var answer: ByteArray? = null
-                                var upstream = false
+                                var origin = DnsReplyOrigin.LOCAL
                                 try {
                                     // Recheck local policy after waiting, including
                                     // updated filters and the generation's cache.
-                                    answer = resolveDns(generation, query.payload, queued) { upstream = true }
-                                } finally { complete(answer, upstream) }
+                                    answer = resolveDns(generation, query.payload, queued) { origin = it }
+                                } finally { complete(answer, origin) }
                             }
                         } catch (_: RejectedExecutionException) {
                             complete(localFailure(generation, query.payload, queued, "UPSTREAM_QUEUE_FULL"))
@@ -1382,10 +1383,11 @@ private class Session(
                 QueryLog.record(question, QueryStatus.BLOCKED, 0, -1, rcode,
                     generation.provider.name, protocol, blockedBy = listOf("DNS-Umgehungsschutz"))
                 DnsDiagnosis.query(protocol, QueryStatus.BLOCKED, 0, question, rcode)
+                DnsDiagnosis.blockedService(protocol, question, listOf("DNS-Umgehungsschutz"))
             }
             return LocalReply(DnsMessage.errorReply(message, rcode))
         }
-        Blocklist.localResponseCode(question, -1)?.let {
+        Blocklist.localResponseCode(question, -1, protocol)?.let {
             if (current(generation)) DnsDiagnosis.query(protocol, QueryStatus.BLOCKED, 0, question, it)
             return LocalReply(DnsMessage.errorReply(message, it))
         }
@@ -1403,7 +1405,7 @@ private class Session(
     }
 
     private fun resolveDns(generation: ResolverGeneration, message: ByteArray, queued: Long,
-        fromUpstream: () -> Unit = {}): ByteArray? {
+        replyOrigin: (DnsReplyOrigin) -> Unit = {}): ByteArray? {
         if (!current(generation)) return null
         localReply(generation, message, queued)?.let { return it.answer }
         val question = DnsMessage.question(message)
@@ -1421,7 +1423,7 @@ private class Session(
             val upstreamQuery = if (diagnosticTestQuestion(message)) DnsMessage.withDiagnosticEdns(message) else message
             if (upstreamQuery !== message) DnsDiagnosis.detail(protocol, "edns-request", "DIAGNOSTIC_OPT_ADDED")
             generation.client.query(upstreamQuery, budget).also {
-                fromUpstream()
+                replyOrigin(DnsReplyOrigin.AUTHENTICATED)
                 if (DnsMessage.rcode(it) == DnsMessage.RCODE_SERVFAIL) {
                     status = QueryStatus.FAILED
                     DnsDiagnosis.detail(protocol, "upstream-dns", "SERVER_FAILURE", SystemClock.elapsedRealtime() - start)
@@ -1438,7 +1440,12 @@ private class Session(
                     }
                 }
             }
+        } catch (failure: DotAdmissionTimeout) {
+            // Local pressure is not proof of resolver failure and does not
+            // schedule additional probes or make a coalesced group retry.
+            return localFailure(generation, message, queued, "DOT_ADMISSION_DEADLINE")
         } catch (failure: Exception) {
+            replyOrigin(DnsReplyOrigin.RESOLVER_FAILURE)
             val reason = failureReason(failure)
             DnsDiagnosis.detail(protocol, "upstream-dns", reason.name, SystemClock.elapsedRealtime() - start)
             health(generation, ticket, false, reason)

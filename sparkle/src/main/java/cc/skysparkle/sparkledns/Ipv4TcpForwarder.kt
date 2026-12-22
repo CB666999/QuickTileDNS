@@ -22,6 +22,9 @@ internal class Ipv4TcpForwarder(
     private val readers = java.util.concurrent.ThreadPoolExecutor(maxFlows, maxFlows, 30,
         java.util.concurrent.TimeUnit.SECONDS, java.util.concurrent.ArrayBlockingQueue<Runnable>(maxFlows))
         .apply { allowCoreThreadTimeOut(true) }
+    private val writeWatchdog = java.util.concurrent.ScheduledThreadPoolExecutor(1) { task ->
+        Thread(task, "ipv4-upload-watchdog").apply { isDaemon = true }
+    }.apply { removeOnCancelPolicy = true }
     init { workers.setKeepAliveTime(30, java.util.concurrent.TimeUnit.SECONDS); workers.allowCoreThreadTimeOut(true) }
     private var closed = false
 
@@ -68,9 +71,9 @@ internal class Ipv4TcpForwarder(
     private inner class Flow(private val initial: Ipv4TcpPacket) : Closeable {
         private val socket = Socket(Proxy.NO_PROXY)
         private val lock = java.lang.Object()
-        private val inbound = java.util.concurrent.ArrayBlockingQueue<Ipv4TcpPacket>(32)
+        private val inbound = TcpUploadQueue(initial.seq + 1)
         @Volatile private var stopped = false
-        @Volatile private var expected = initial.seq + 1
+        private val expected get() = inbound.expected
         @Volatile private var next = Random.nextInt()
         private var acknowledged = next
         private var sent = next
@@ -91,13 +94,37 @@ internal class Ipv4TcpForwarder(
                     window = p.window
                 }
                 lock.notifyAll()
-            }
-            if (p.payload.isNotEmpty() || p.flags and Ipv4TcpPacket.FIN != 0) {
-                if (synchronized(lock) { established } && !inbound.offer(p)) {
-                    // Nothing was acknowledged. The client can retransmit
-                    // once the bounded upload queue drains.
-                    reportFailure("UPLOAD_BACKPRESSURE")
+                if (established && (p.payload.isNotEmpty() || p.flags and Ipv4TcpPacket.FIN != 0)) {
+                    if (inbound.offer(p) == TcpUploadQueue.Result.FULL)
+                        reportFailure("UPLOAD_BACKPRESSURE")
+                    // ACK retained contiguous bytes. Duplicate and gap ACKs
+                    // carry the actual remaining receive window, not a constant.
+                    if (!stopped) emit(initial.reply(sent, expected, Ipv4TcpPacket.ACK,
+                        advertisedWindow = inbound.window()))
                 }
+            }
+        }
+
+        // SO_TIMEOUT only bounds reads. Close this flow, not the VPN, if a
+        // remote peer leaves the protected TCP write blocked indefinitely.
+        private fun upload(data: ByteArray) {
+            if (data.isEmpty()) return
+            val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+            val timer = writeWatchdog.schedule({
+                if (finished.compareAndSet(false, true)) fail("UPLOAD_STALL")
+            }, 15, java.util.concurrent.TimeUnit.SECONDS)
+            try { socket.getOutputStream().write(data) }
+            finally { finished.set(true); timer.cancel(false) }
+        }
+
+        private fun consumed(p: Ipv4TcpPacket) {
+            synchronized(lock) {
+                val before = inbound.window()
+                inbound.consumed(p)
+                // Update a small/zero advertised window without generating a
+                // redundant second ACK for every small upload.
+                if (!stopped && before < 4096 && inbound.window() > before) emit(initial.reply(sent, expected, Ipv4TcpPacket.ACK,
+                    advertisedWindow = inbound.window()))
             }
         }
 
@@ -114,7 +141,7 @@ internal class Ipv4TcpForwarder(
                         if (window == 0) throw java.net.SocketTimeoutException("TCP zero window")
                     }
                     if (data.isEmpty()) {
-                        emit(initial.reply(sequence, expected, flags))
+                        emit(initial.reply(sequence, expected, flags, advertisedWindow = inbound.window()))
                         sent = next
                     } else {
                         // Bounded flight of TCP segments. Cumulative ACKs advance
@@ -126,7 +153,7 @@ internal class Ipv4TcpForwarder(
                         val allowed = minOf(data.size, offset + window)
                         while (offset < allowed) {
                             val end = minOf(offset + 1200, allowed)
-                            emit(initial.reply(sequence + offset, expected, flags, data.copyOfRange(offset, end)))
+                            emit(initial.reply(sequence + offset, expected, flags, data.copyOfRange(offset, end), inbound.window()))
                             if (sequence + end - sent > 0) sent = sequence + end
                             offset = end
                         }
@@ -210,11 +237,10 @@ internal class Ipv4TcpForwarder(
                 // client's download ACK. This prevents bidirectional stalls
                 // in long HTTPS connections, TLS handshakes and streaming.
                 while (!stopped && !(localFin && remoteFin)) {
-                    val p = inbound.poll(250, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    val p = inbound.poll(250)
                     if (p != null) {
-                        val overlap = expected - p.seq
-                        if (overlap in 0..p.payload.size && !localFin) {
-                            val data = p.payload.copyOfRange(overlap, p.payload.size)
+                        if (!localFin) {
+                            val data = p.payload
                             if (!socket.isConnected) {
                                 if (prefix.size() + data.size > 65536) throw java.io.IOException("TLS prefix too large")
                                 prefix.write(data)
@@ -222,22 +248,20 @@ internal class Ipv4TcpForwarder(
                                     TlsHelloGate.Decision.BLOCK -> { fail("TLS_ENDPOINT_BLOCKED"); return }
                                     TlsHelloGate.Decision.ALLOW -> {
                                         connect()
-                                        socket.getOutputStream().write(prefix.toByteArray())
+                                        upload(prefix.toByteArray())
                                         prefix.reset()
                                     }
                                     else -> Unit
                                 }
-                            } else socket.getOutputStream().write(data)
-                            expected += data.size
+                            } else upload(data)
                             if (p.flags and Ipv4TcpPacket.FIN != 0) {
-                                expected++
                                 if (!socket.isConnected) throw java.io.IOException("Incomplete TLS prefix")
                                 socket.shutdownOutput()
                                 localFin = true
                             }
                             lastActivity = System.nanoTime()
                         }
-                        synchronized(lock) { if (!stopped) emit(initial.reply(sent, expected, Ipv4TcpPacket.ACK)) }
+                        consumed(p)
                         if (socket.isConnected) startReader()
                     }
                     if (!socket.isConnected && System.nanoTime() > gateDeadline) {
@@ -259,21 +283,14 @@ internal class Ipv4TcpForwarder(
             var pending = ByteArray(0)
             var deadline = System.nanoTime() + 30_000_000_000L
             while (!stopped) {
-                val p = inbound.poll(250, java.util.concurrent.TimeUnit.MILLISECONDS) ?: run {
+                val p = inbound.poll(250) ?: run {
                     if (System.nanoTime() > deadline) throw java.io.IOException("DNS TCP flow idle")
                     null
                 } ?: continue
                 deadline = System.nanoTime() + 30_000_000_000L
-                val overlap = expected - p.seq
-                if (overlap !in 0..p.payload.size) {
-                    emit(initial.reply(next, expected, Ipv4TcpPacket.ACK))
-                    continue
-                }
-                if (pending.size + p.payload.size - overlap > 65537) return
-                pending += p.payload.copyOfRange(overlap, p.payload.size)
-                expected += p.payload.size - overlap
-                if (p.flags and Ipv4TcpPacket.FIN != 0) expected++
-                emit(initial.reply(next, expected, Ipv4TcpPacket.ACK))
+                if (pending.size + p.payload.size > 65537) return
+                pending += p.payload
+                consumed(p)
                 while (pending.size >= 2) {
                     val size = u16(pending, 0)
                     if (size < 12) return
@@ -322,5 +339,6 @@ internal class Ipv4TcpForwarder(
         flows.clear()
         workers.shutdownNow()
         readers.shutdownNow()
+        writeWatchdog.shutdownNow()
     }
 }

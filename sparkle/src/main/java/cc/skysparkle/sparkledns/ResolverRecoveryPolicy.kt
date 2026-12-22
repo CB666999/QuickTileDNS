@@ -36,7 +36,7 @@ internal class DnsRecoveryBackoff {
     fun delay(): Long = next
     fun completed(result: RecoveryProbeResult) {
         when (result) {
-            RecoveryProbeResult.FAILED -> next = (next * 2).coerceAtMost(8000L)
+            RecoveryProbeResult.FAILED -> next = (next * 2).coerceAtMost(4000L)
             RecoveryProbeResult.OK -> reset()
             RecoveryProbeResult.SKIPPED -> Unit
         }
