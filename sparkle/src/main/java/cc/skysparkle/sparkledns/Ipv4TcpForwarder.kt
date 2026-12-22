@@ -11,6 +11,37 @@ import kotlin.random.Random
 internal const val TCP_IDLE_TIMEOUT_MS = 30L * 60_000
 // Only a connection silent for this long may make room for a new one.
 internal const val TCP_EVICT_AFTER_MS = 60_000L
+// One outbound connect may bridge a short mobile outage instead of resetting
+// the app after 5 s. Unreachable networks are retried within this budget.
+internal const val TCP_CONNECT_BUDGET_MS = 15_000
+internal const val TCP_CONNECT_RETRY_PAUSE_MS = 500L
+
+/**
+ * Connects within one bounded budget. A refused connection is the server's
+ * answer and is never repeated; a timeout already used the remaining budget.
+ * Other I/O errors (no route, network unreachable) are retried after a pause.
+ */
+internal fun connectWithin(
+    budgetMs: Int,
+    pauseMs: Long,
+    stopped: () -> Boolean,
+    attempt: (timeoutMs: Int) -> Socket,
+): Socket {
+    val deadline = System.nanoTime() + budgetMs * 1_000_000L
+    while (true) {
+        val left = (deadline - System.nanoTime()) / 1_000_000L
+        if (left <= 0) throw java.net.SocketTimeoutException("TCP connect budget exhausted")
+        try {
+            return attempt(left.toInt())
+        } catch (e: java.net.SocketTimeoutException) {
+            throw e
+        } catch (e: java.io.IOException) {
+            if (stopped() || e.message?.contains("refused", ignoreCase = true) == true ||
+                (deadline - System.nanoTime()) / 1_000_000L <= pauseMs) throw e
+            Thread.sleep(pauseMs)
+        }
+    }
+}
 
 // Bounded local IPv4 TCP proxy, with independent upload and download workers.
 internal class Ipv4TcpForwarder(
@@ -87,7 +118,8 @@ internal class Ipv4TcpForwarder(
     }
 
     private inner class Flow(private val initial: Ipv4TcpPacket) : Closeable {
-        private val socket = Socket(Proxy.NO_PROXY)
+        // Replaced only by connect retries, before any reader or upload uses it.
+        @Volatile private var socket = Socket(Proxy.NO_PROXY)
         private val lock = java.lang.Object()
         private val inbound = TcpUploadQueue(initial.seq + 1)
         @Volatile private var stopped = false
@@ -236,10 +268,21 @@ internal class Ipv4TcpForwarder(
                 if (initial.dport == 53) { phase = "DNS_TCP"; runDns(); return }
                 fun connect() {
                     phase = "CONNECT"
-                    socket.bind(InetSocketAddress(0))
-                    if (!protect(socket)) throw java.io.IOException("VPN protection failed")
                     val address = InetAddress.getByAddress(ByteArray(4).also { put32(it, 0, initial.dst) })
-                    socket.connect(InetSocketAddress(address, initial.dport), 5000)
+                    var tries = 0
+                    connectWithin(TCP_CONNECT_BUDGET_MS, TCP_CONNECT_RETRY_PAUSE_MS, { stopped }) { timeoutMs ->
+                        // A failed connect leaves the socket unusable; use a fresh one.
+                        if (tries++ > 0) {
+                            runCatching { socket.close() }
+                            socket = Socket(Proxy.NO_PROXY)
+                            if (stopped) { runCatching { socket.close() }; throw java.io.IOException("Flow stopped") }
+                        }
+                        val s = socket
+                        s.bind(InetSocketAddress(0))
+                        if (!protect(s)) throw java.io.IOException("VPN protection failed")
+                        s.connect(InetSocketAddress(address, initial.dport), timeoutMs)
+                        s
+                    }
                     socket.soTimeout = 1000
                     socket.tcpNoDelay = true
                     phase = "UPLOAD"
