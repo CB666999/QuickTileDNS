@@ -72,11 +72,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        repeat: [1, 2]
-        transport: [dot]
         include:
           - repeat: 1
+            transport: dot
+            api: '35'
+          - repeat: 2
+            transport: dot
+            api: '37.0'
+          - repeat: 1
             transport: native
+            api: '35'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -99,7 +104,7 @@ jobs:
       - name: Full IPv4, HTTPS and restoration device test
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
-          api-level: 35
+          api-level: ${{ matrix.api }}
           arch: x86_64
           target: default
           profile: Nexus 6
