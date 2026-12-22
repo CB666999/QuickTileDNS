@@ -34,6 +34,9 @@ private const val MAX_DNS_SIZE = 65535
 private const val TAG = "SkysparkleDNS"
 internal const val DOH_REQUEST_BUDGET_MS = 4500L
 private const val DOH_FIRST_ATTEMPT_MS = 3200L
+// Extra DoT attempts after a lost stream, within the unchanged request budget.
+private val DOT_STREAM_RETRY_PAUSES_MS = longArrayOf(100L, 250L, 500L, 1000L)
+private const val DOT_STREAM_RETRY_MIN_LEFT_MS = 500L
 
 /** Leave enough of the unchanged Android DNS deadline for a new authenticated
  * path when the pooled socket stalls or a known alternate IPv4 route exists. */
@@ -196,7 +199,29 @@ internal fun queryDohWithBudget(
             return recovered
         }
         active.prepareRetry()
-        val retried = attempt(Long.MAX_VALUE, retry = true)
+        var extra = 0
+        var retried: ByteArray
+        while (true) {
+            try {
+                retried = attempt(Long.MAX_VALUE, retry = true)
+                break
+            } catch (again: IOException) {
+                // A short burst of closed DoT streams can hit both attempts. Try
+                // again only for a lost stream, with growing pauses, inside the
+                // same deadline. Timeouts, TLS and connect errors stay final.
+                val pause = DOT_STREAM_RETRY_PAUSES_MS.getOrNull(extra++)
+                if (pause == null || probe || active.lastProtocol != "DoT" || closed() ||
+                    dotFailureCategory(again) !in setOf("EOF", "SOCKET_IO") ||
+                    remaining() <= pause + DOT_STREAM_RETRY_MIN_LEFT_MS) throw again
+                try {
+                    Thread.sleep(pause)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw InterruptedIOException("DNS retry interrupted")
+                }
+                active.prepareRetry()
+            }
+        }
         // The retry delivered a validated transport response within the shared
         // deadline. DNS reply errors (such as SERVFAIL) remain separately counted.
         if (active.lastProtocol == "DoT")
