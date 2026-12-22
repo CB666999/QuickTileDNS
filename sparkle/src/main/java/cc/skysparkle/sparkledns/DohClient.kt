@@ -184,12 +184,17 @@ internal fun queryDohWithBudget(
         attempt(active.firstAttemptBudget(remaining()))
     } catch (failure: IOException) {
         if (closed() || failure is javax.net.ssl.SSLException || failure is UnknownHostException ||
-            failure is DohResponseException || failure is DotAdmissionTimeout ||
+            failure is DohResponseException ||
             Thread.currentThread().isInterrupted || remaining() <= 0) throw failure
-        // Waiting for a shared endpoint trial did not perform an I/O
-        // attempt. Use the remainder of the original request budget to
-        // await recovery once; the endpoint gate still prevents a storm.
-        if (failure is DotEndpointUnavailable) return attempt(Long.MAX_VALUE)
+        // Local admission did not send a DNS query. Re-enter fairly once
+        // within the original time budget without forcing a fresh TLS socket.
+        // Do not record this as a successful transport retry.
+        if (failure is DotAdmissionTimeout || failure is DotEndpointUnavailable) {
+            val recovered = attempt(Long.MAX_VALUE)
+            if (active.lastProtocol == "DoT")
+                DnsDiagnosis.detail("DoT", "local-admission-recovery", "RECOVERED", clock() - started)
+            return recovered
+        }
         active.prepareRetry()
         val retried = attempt(Long.MAX_VALUE, retry = true)
         // The retry delivered a validated transport response within the shared

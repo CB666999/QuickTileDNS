@@ -17,9 +17,9 @@ class ParallelStabilityRegressionTest {
         assertFalse(pressure.disconnect())
         now += 20
         assertTrue(pressure.disconnect())
-        assertEquals(3 to 1, pressure.limits())
+        assertEquals(12 to 2, pressure.limits())
         repeat(3) { assertFalse(pressure.success()) }
-        now += 2100
+        now += 600
         assertTrue(pressure.success())
         assertEquals(12 to 4, pressure.limits())
     }
@@ -34,15 +34,15 @@ class ParallelStabilityRegressionTest {
         val peak = AtomicInteger()
         val peakFresh = AtomicInteger()
         try {
-            val tasks = List(48) { n ->
+            val tasks = List(48) {
                 executor.submit {
                     start.await()
                     val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-                    pressure.acquire(deadline, priority = n % 2 == 0)
+                    pressure.acquire(deadline)
                     val running = active.incrementAndGet()
                     peak.updateAndGet { maxOf(it, running) }
                     try {
-                        pressure.acquire(deadline, newConnection = true, priority = n % 2 == 0)
+                        pressure.acquire(deadline, newConnection = true)
                         try {
                             val concurrent = fresh.incrementAndGet()
                             peakFresh.updateAndGet { maxOf(it, concurrent) }
@@ -59,14 +59,14 @@ class ParallelStabilityRegressionTest {
             }
             start.countDown()
             tasks.forEach { it.get(8, TimeUnit.SECONDS) }
-            assertTrue(peak.get() in 1..3)
-            assertEquals(1, peakFresh.get())
+            assertTrue(peak.get() in 1..12)
+            assertTrue(peakFresh.get() in 1..2)
             assertEquals(0, active.get())
             assertEquals(0, fresh.get())
         } finally { executor.shutdownNow() }
     }
 
-    @Test fun admissionTimeoutIsNotRetriedOrCountedAsSocketFault() {
+    @Test fun admissionTimeoutUsesOnlyRemainingBudgetAndDoesNotForceFreshSocket() {
         val pressure = DotPressure(normal = 1, normalFresh = 1)
         pressure.acquire(System.nanoTime() + TimeUnit.SECONDS.toNanos(1))
         try {
@@ -75,20 +75,65 @@ class ParallelStabilityRegressionTest {
             }
         } finally { pressure.release() }
         assertEquals("ADMISSION_TIMEOUT", dotFailureCategory(DotAdmissionTimeout()))
-        var calls = 0
+        var clock = 0L
+        val budgets = mutableListOf<Long>()
         val transport = object: Transport {
             override val lastProtocol = "DoT"
             override fun query(message: ByteArray): ByteArray = error("unbounded")
             override fun query(message: ByteArray, timeoutMs: Long): ByteArray {
-                calls++
-                throw DotAdmissionTimeout()
+                budgets.add(timeoutMs)
+                if (budgets.size == 1) {
+                    clock += timeoutMs
+                    throw DotAdmissionTimeout()
+                }
+                return message
             }
+            override fun retryQuery(message: ByteArray, timeoutMs: Long): ByteArray = error("not a socket fault")
             override fun shutdown() = Unit
         }
-        assertThrows(DotAdmissionTimeout::class.java) {
-            queryDohWithBudget(transport, byteArrayOf(1), 4500, { 0L }) { false }
+        val q = byteArrayOf(1)
+        assertArrayEquals(q, queryDohWithBudget(transport, q, 4500, { clock }) { false })
+        assertEquals(listOf(3200L, 1300L), budgets)
+    }
+
+    @Test fun localDeadlineAndStaleStreamDoNotPoisonEndpointHealth() {
+        for (phase in listOf("TCP_CONNECT", "TLS_HANDSHAKE", "REQUEST", "RESPONSE")) {
+            assertFalse(dotPathFault(phase, "DEADLINE_CANCELLED", false, true))
+            assertFalse(dotPathFault(phase, "EOF", true, true))
+            assertFalse(dotPathFault(phase, "TLS_CERT", false, true))
+            assertFalse(dotPathFault(phase, "TIMEOUT", false, false))
         }
-        assertEquals(1, calls)
+        assertFalse(dotPathFault("RESPONSE", "TIMEOUT", false, true))
+        assertFalse(dotPathFault("TLS_HANDSHAKE", "TIMEOUT", false, true))
+        assertFalse(dotPathFault("FRESH_ADMISSION", "SOCKET_IO", false, true))
+        assertTrue(dotPathFault("TCP_CONNECT", "TIMEOUT", false, true))
+        assertTrue(dotPathFault("TCP_CONNECT", "CONNECT_ERROR", false, true))
+        assertTrue(dotPathFault("RESPONSE", "EOF", false, true))
+    }
+
+    @Test fun freshHandshakeSlotsAreIndependentOfSlowDnsResponses() {
+        val pressure = DotPressure()
+        repeat(3) { pressure.disconnect() }
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+        // Keep 12 data exchanges in flight. A pressure change must not
+        // compress all data to three lanes or all handshakes to one.
+        repeat(12) {
+            pressure.acquire(deadline)
+            pressure.acquire(deadline, newConnection = true)
+            pressure.release(newConnection = true) // TLS authenticated
+            // The DNS response has not yet arrived.
+        }
+        repeat(12) { pressure.release() }
+        pressure.acquire(deadline, newConnection = true)
+        pressure.acquire(deadline, newConnection = true)
+        try {
+            assertThrows(DotAdmissionTimeout::class.java) {
+                pressure.acquire(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(20), newConnection = true)
+            }
+        } finally {
+            pressure.release(newConnection = true)
+            pressure.release(newConnection = true)
+        }
     }
 
     @Test fun probeUsesDedicatedPathAndFreshRecoveryWithinOriginalBudget() {

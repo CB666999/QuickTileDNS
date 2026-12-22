@@ -403,6 +403,9 @@ internal object SparkleBridge {
                     if (!strict || answeredNetwork != network) answeredNetwork = null
                     val sameSelection = mode(app) == DNS_MODE_ON && host(app) == expectedHost
                     val busy = stopRequested || requestId(app) != null || DohVpnService.startingOrActive
+                    if (policy.observePhysicalNetwork(if (physical) network?.networkHandle else null)) {
+                        android.util.Log.i("QtHandover", "nativeRevalidation=network-replaced attempts=${policy.attempts} elapsedMs=${now - started}")
+                    }
                     policy.observeStrictNetwork(if (strict) network?.networkHandle else null)
                     nativeRecoveryAttempt?.takeIf { !strict || it.network != network }?.let(::cancelNativeAttempt)
                     when (val decision = policy.next(now, sameSelection, busy, physical, strict, ready,

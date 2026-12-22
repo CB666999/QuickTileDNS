@@ -2,6 +2,7 @@ package com.rbn.qtsettings
 
 import android.net.ConnectivityManager
 import android.net.DnsResolver
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
@@ -1016,13 +1017,53 @@ class SparkleDnsInstrumentedTest {
         start: Long = SystemClock.elapsedRealtime(),
     ) {
         val deadline = start + 30_000
-        awaitState("Strict DNS route missing after $phase") {
-            val active = cm.activeNetwork ?: return@awaitState false
-            val links = cm.getLinkProperties(active) ?: return@awaitState false
-            cm.getNetworkCapabilities(active)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == false &&
-                links.isPrivateDnsActive && links.privateDnsServerName == host
+        val physicalTransports = listOf(
+            NetworkCapabilities.TRANSPORT_CELLULAR, NetworkCapabilities.TRANSPORT_WIFI,
+            NetworkCapabilities.TRANSPORT_ETHERNET, NetworkCapabilities.TRANSPORT_BLUETOOTH
+        )
+        var network: Network? = null
+        var interfaceName: String? = null
+        var transports: List<Int>? = null
+
+        // Network handles can be replaced by Android during strict DNS recovery.
+        // Never accept a cached/late answer from the retired route. The replacement
+        // must be the same physical bearer with unchanged strict configuration.
+        fun strictRoute(requireValidated: Boolean): Network? {
+            assertEquals("Native DNS selection changed after $phase", "hostname",
+                Settings.Global.getString(app.contentResolver, PRIVATE_DNS_MODE))
+            assertEquals(host, Settings.Global.getString(app.contentResolver, PRIVATE_DNS_SPECIFIER))
+            val current = cm.activeNetwork ?: return null
+            val caps = cm.getNetworkCapabilities(current) ?: return null
+            val links = cm.getLinkProperties(current) ?: return null
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ||
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ||
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return null
+            val currentInterface = links.interfaceName ?: return null
+            val currentTransports = physicalTransports.filter { caps.hasTransport(it) }
+            if (network != null) {
+                assertEquals("Physical interface changed after $phase", interfaceName, currentInterface)
+                assertEquals("Physical transport changed after $phase", transports, currentTransports)
+            }
+            if (!links.isPrivateDnsActive || links.privateDnsServerName != host) return null
+            if (network == null) {
+                interfaceName = currentInterface
+                transports = currentTransports
+            } else if (network != current) {
+                android.util.Log.i("QtWeekly", "strictDns=$phase event=networkRecreated elapsedMs=${SystemClock.elapsedRealtime() - start}")
+            }
+            network = current
+            return if (!requireValidated || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))
+                current else null
         }
-        val network = requireNotNull(cm.activeNetwork)
+
+        fun awaitRoute(requireValidated: Boolean): Network? {
+            while (SystemClock.elapsedRealtime() < deadline) {
+                strictRoute(requireValidated)?.let { return it }
+                SystemClock.sleep(200)
+            }
+            return null
+        }
+
         fun routeDiagnostic(event: String) {
             val current = cm.activeNetwork
             val links = cm.getLinkProperties(current)
@@ -1032,23 +1073,18 @@ class SparkleDnsInstrumentedTest {
                 " validated=${caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true}" +
                 " dnsServers=${links?.dnsServers?.size ?: 0}")
         }
+        val initial = awaitRoute(false)
+        assertNotNull("Strict DNS route missing after $phase", initial)
         routeDiagnostic("routeReady")
-        // Private DNS readiness and general Internet validation are distinct.
-        // If the latter is delayed, record a real explicitly bound DNS answer
-        // before validation (without relaxing the original validation gate).
-        // The capture still rejects cleartext queries for this name.
+        // Record an early explicitly bound DNS result if Android has not yet
+        // validated Internet connectivity; this is diagnostic only.
         val earlyCancel = android.os.CancellationSignal()
         val earlyResult = CompletableFuture<Pair<String, Long>>()
-        val unvalidated = cm.getNetworkCapabilities(network)
+        val unvalidated = cm.getNetworkCapabilities(initial)
             ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) != true
         if (unvalidated) {
-            val currentLinks = requireNotNull(cm.getLinkProperties(network))
-            assertTrue(currentLinks.isPrivateDnsActive)
-            assertEquals(host, currentLinks.privateDnsServerName)
-            assertEquals("hostname", Settings.Global.getString(app.contentResolver, PRIVATE_DNS_MODE))
-            assertEquals(host, Settings.Global.getString(app.contentResolver, PRIVATE_DNS_SPECIFIER))
             runCatching { DnsResolver.getInstance().query(
-                network, name, DnsResolver.TYPE_A,
+                requireNotNull(initial), name, DnsResolver.TYPE_A,
                 DnsResolver.FLAG_NO_CACHE_LOOKUP or DnsResolver.FLAG_NO_CACHE_STORE,
                 Executor { it.run() }, earlyCancel, object : DnsResolver.Callback<List<InetAddress>> {
                     override fun onAnswer(answer: List<InetAddress>, rcode: Int) {
@@ -1064,76 +1100,76 @@ class SparkleDnsInstrumentedTest {
             ) }.onFailure { earlyResult.complete("error" to (SystemClock.elapsedRealtime() - start)) }
         }
         try {
-            // The original full validation and uncached A-answer gates remain.
-            while (SystemClock.elapsedRealtime() < deadline &&
-                cm.getNetworkCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) != true) {
-                assertEquals("Physical network changed after $phase", network, cm.activeNetwork)
-                SystemClock.sleep(200)
-            }
+            assertNotNull("Physical network never validated strict DNS after $phase", awaitRoute(true))
         } finally {
             if (unvalidated) {
                 val early = earlyResult.getNow(null)
-                android.util.Log.i("QtWeekly", "strictDns=$phase earlyDns=${early?.first ?: "pending"} elapsedMs=${early?.second ?: (SystemClock.elapsedRealtime() - start)}")
+                val status = if (cm.activeNetwork != initial) "retired-route" else early?.first ?: "pending"
+                android.util.Log.i("QtWeekly", "strictDns=$phase earlyDns=$status elapsedMs=${early?.second ?: (SystemClock.elapsedRealtime() - start)}")
             }
             earlyCancel.cancel()
         }
         routeDiagnostic("validationReady")
-        assertTrue("Physical network never validated strict DNS after $phase",
-            cm.getNetworkCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true)
-        fun assertNativeRoute() {
-            assertEquals("Physical network changed after $phase", network, cm.activeNetwork)
-            val links = requireNotNull(cm.getLinkProperties(network))
-            assertTrue("Strict DNS became inactive after $phase", links.isPrivateDnsActive)
-            assertEquals(host, links.privateDnsServerName)
-            assertFalse(cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != false)
-        }
+
         var attempt = 0
         while (SystemClock.elapsedRealtime() < deadline && attempt < 3) {
-            assertNativeRoute()
+            val bound = awaitRoute(true) ?: break
             attempt++
             routeDiagnostic("attempt$attempt")
             val result = CompletableFuture<Boolean>()
             val cancel = android.os.CancellationSignal()
-            DnsResolver.getInstance().query(
-                network, name, DnsResolver.TYPE_A,
-                DnsResolver.FLAG_NO_CACHE_LOOKUP or DnsResolver.FLAG_NO_CACHE_STORE,
-                Executor { it.run() }, cancel, object : DnsResolver.Callback<List<InetAddress>> {
-                    override fun onAnswer(answer: List<InetAddress>, rcode: Int) {
-                        result.complete(rcode == 0 && answer.any {
-                            it is Inet4Address && !it.isAnyLocalAddress && !it.isLoopbackAddress
-                        })
-                    }
-                    override fun onError(error: DnsResolver.DnsException) {
-                        result.completeExceptionally(error)
-                    }
-                }
-            )
             try {
-                val remaining = (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(1)
-                val success = result.get(minOf(remaining, 10_000L), TimeUnit.MILLISECONDS)
-                assertTrue("No fresh IPv4 answer after $phase", success)
-                assertNativeRoute()
-                val elapsed = SystemClock.elapsedRealtime() - start
-                assertTrue("DNS recovery exceeded 30 seconds after $phase", elapsed <= 30_000)
-                android.util.Log.i("QtWeekly", "strictDns=$phase uncachedA=ok elapsedMs=$elapsed attempts=$attempt")
-                return
-            } catch (e: java.util.concurrent.TimeoutException) {
-                routeDiagnostic("timeout$attempt")
+                DnsResolver.getInstance().query(
+                    bound, name, DnsResolver.TYPE_A,
+                    DnsResolver.FLAG_NO_CACHE_LOOKUP or DnsResolver.FLAG_NO_CACHE_STORE,
+                    Executor { it.run() }, cancel, object : DnsResolver.Callback<List<InetAddress>> {
+                        override fun onAnswer(answer: List<InetAddress>, rcode: Int) {
+                            result.complete(rcode == 0 && answer.any {
+                                it is Inet4Address && !it.isAnyLocalAddress && !it.isLoopbackAddress
+                            })
+                        }
+                        override fun onError(error: DnsResolver.DnsException) {
+                            result.completeExceptionally(error)
+                        }
+                    }
+                )
+                val queryDeadline = minOf(deadline, SystemClock.elapsedRealtime() + 10_000L)
+                // Do not wait out a retired handle's resolver timeout.
+                while (!result.isDone && cm.activeNetwork == bound &&
+                    SystemClock.elapsedRealtime() < queryDeadline) SystemClock.sleep(100)
+                if (cm.activeNetwork != bound) {
+                    routeDiagnostic("retiredAttempt$attempt")
+                } else if (!result.isDone) {
+                    routeDiagnostic("timeout$attempt")
+                } else {
+                    val success = result.get()
+                    val current = strictRoute(true)
+                    if (current == bound && cm.activeNetwork == bound) {
+                        assertTrue("No fresh IPv4 answer after $phase", success)
+                        val elapsed = SystemClock.elapsedRealtime() - start
+                        assertTrue("DNS recovery exceeded 30 seconds after $phase", elapsed <= 30_000)
+                        android.util.Log.i("QtWeekly", "strictDns=$phase uncachedA=ok elapsedMs=$elapsed attempts=$attempt")
+                        return
+                    }
+                    routeDiagnostic("discardedAttempt$attempt")
+                }
             } catch (e: java.util.concurrent.ExecutionException) {
                 if (e.cause !is DnsResolver.DnsException) throw e
                 val error = e.cause as DnsResolver.DnsException
                 routeDiagnostic("resolverError${attempt}Code${error.code}")
+            } catch (e: RuntimeException) {
+                if (cm.activeNetwork == bound) throw e
+                routeDiagnostic("retiredAttempt$attempt")
             } finally {
                 cancel.cancel()
             }
-            // Android can temporarily lose validation during native DNS revalidation.
-            // A fast resolver error must not consume all three attempts in the first
-            // half of the 30s recovery window. Start retries at roughly 10s and 20s,
-            // while requiring the same strict route before every fresh query.
+            // Preserve the same three attempts and 30-second recovery window.
+            // Retry immediately on an actual replacement; otherwise space
+            // attempts to avoid exhausting the budget on fast transient errors.
             if (attempt < 3) {
-                val nextAttemptAt = start + attempt * 10_000L
-                val delay = (minOf(nextAttemptAt, deadline) - SystemClock.elapsedRealtime()).coerceAtLeast(0)
-                if (delay > 0) SystemClock.sleep(delay)
+                val nextAttemptAt = minOf(start + attempt * 10_000L, deadline)
+                while (SystemClock.elapsedRealtime() < nextAttemptAt && cm.activeNetwork == bound)
+                    SystemClock.sleep(100)
             }
         }
         routeDiagnostic("failed")

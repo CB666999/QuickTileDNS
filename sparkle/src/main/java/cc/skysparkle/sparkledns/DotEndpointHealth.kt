@@ -1,33 +1,33 @@
 package cc.skysparkle.sparkledns
 
 import java.io.IOException
-import java.io.InterruptedIOException
 import java.net.InetAddress
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
-/** All callers share the same per-resolver path state. A known failing path
- * gets one fresh trial after a short cooldown rather than a retry storm.
- * Healthy alternatives remain usable; no new resolver or plaintext fallback.
- * A ticket from before a quarantine/reset cannot undo a newer observation. */
-internal class DotEndpointUnavailable : IOException("DoT endpoints recovering")
+/** Endpoint health is a preference, not an availability gate. In particular
+ * simultaneous failures must not prevent both endpoints from being tried.
+ * The data admission/handshake budgets bound connection concurrency; the
+ * independent probe never waits for a data trial. Only current tickets may
+ * change health. No alternative DNS provider or plaintext fallback. */
+internal class DotEndpointUnavailable : IOException("DoT endpoint selection unavailable")
 
 internal class DotEndpointHealth(
     private val clock: () -> Long = { TimeUnit.NANOSECONDS.toMillis(System.nanoTime()) },
 ) {
     internal data class Ticket(val address: InetAddress, val slot: String, val epoch: Long,
-        val revision: Long, val trial: Boolean)
+        val revision: Long, val trial: Boolean, val trialSerial: Long)
     private class State(val slot: String) {
         var revision = 0L
         var faults = 0
         var lastFault = Long.MIN_VALUE
         var until: Long? = null
         var trial = false
+        var trialSerial = 0L
         var cooldown = 1000L
     }
     private val lock = ReentrantLock(true)
-    private val changed = lock.newCondition()
     private val paths = LinkedHashMap<InetAddress, State>()
     private var epoch = 0L
     private var nextSlot = 0
@@ -44,55 +44,52 @@ internal class DotEndpointHealth(
         return State("SLOT_" + (++nextSlot)).also { paths[ip] = it }
     }
     private fun ticket(ip: InetAddress, s: State, trial: Boolean) =
-        Ticket(ip, s.slot, epoch, s.revision, trial)
+        Ticket(ip, s.slot, epoch, s.revision, trial, s.trialSerial)
     private fun current(t: Ticket): State? = paths[t.address]?.takeIf {
-        t.epoch == epoch && t.slot == it.slot && t.revision == it.revision
+        t.epoch == epoch && t.slot == it.slot && t.revision == it.revision &&
+            (!t.trial || (it.trial && t.trialSerial == it.trialSerial))
     }
 
-    fun reuse(ip: InetAddress): Ticket? = lock.withLock {
+    // A valid authenticated socket can still answer even if a different
+    // connection to the same IP failed. Do not retire usable streams.
+    fun reuse(ip: InetAddress): Ticket = lock.withLock {
         val s = state(ip)
-        if (s.until != null) null else ticket(ip, s, false)
+        ticket(ip, s, false)
     }
 
     fun acquire(ordered: List<InetAddress>, avoid: InetAddress?, deadlineNanos: Long,
         probe: Boolean = false): Ticket = lock.withLock {
         require(ordered.isNotEmpty())
-        val initialEpoch = epoch
-        val candidates = ordered.distinct().sortedBy { it == avoid }.take(64)
-        while (true) {
-            if (initialEpoch != epoch) throw DotLaneInvalidatedException()
-            val remaining = deadlineNanos - System.nanoTime()
-            if (remaining <= 0) throw DotEndpointUnavailable()
-            val now = clock()
-            val choices = candidates.map { it to state(it) }
-            val due = choices.firstOrNull { (_, s) -> s.until?.let { now >= it } == true && !s.trial }
-            val healthy = choices.firstOrNull { (_, s) -> s.until == null }
-            val choice = if (probe) due ?: healthy else healthy ?: due
-            if (choice != null) {
-                val (ip, s) = choice
-                val trial = s.until != null
-                if (trial) s.trial = true
-                return@withLock ticket(ip, s, trial)
-            }
-            // No busy loop and no extra time beyond this query's existing budget.
-            val waitMs = choices.mapNotNull { (_, s) -> if (s.trial) null else s.until?.minus(now) }
-                .minOrNull()?.coerceAtLeast(1)
-            try {
-                changed.awaitNanos(if (waitMs == null) remaining else
-                    minOf(remaining, TimeUnit.MILLISECONDS.toNanos(waitMs)))
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                throw InterruptedIOException("DoT endpoint wait interrupted")
-            }
+        if (deadlineNanos - System.nanoTime() <= 0) throw DotEndpointUnavailable()
+        val now = clock()
+        val choices = ordered.distinct().sortedBy { it == avoid }.take(64)
+            .map { it to state(it) }
+        val healthy = choices.firstOrNull { (_, s) -> s.until == null }
+        val due = choices.firstOrNull { (_, s) ->
+            s.until?.let { now >= it } == true && !s.trial
         }
-        @Suppress("UNREACHABLE_CODE")
-        throw DotEndpointUnavailable()
+        // While a healthy path exists, prefer it for ordinary traffic.
+        // On simultaneous degradation, allow an early bounded trial on
+        // either endpoint instead of burning the request's time in a gate.
+        val early = choices.firstOrNull { !it.second.trial }
+        val choice = if (probe) due ?: healthy ?: early ?: choices.first()
+            else healthy ?: due ?: early ?: choices.first()
+        val (ip, state) = choice
+        // An already active trial must not block a dedicated probe or other
+        // available handshake slots. Such fallback tickets may prove success
+        // but cannot extend cooldown on additional failures.
+        val trial = state.until != null && !state.trial
+        if (trial) {
+            state.trial = true
+            state.trialSerial++
+        }
+        ticket(ip, state, trial)
     }
 
     /** Valid authenticated DNS response (including a negative DNS answer). */
     fun success(t: Ticket): Boolean = lock.withLock {
         val s = current(t) ?: return@withLock false
-        val recovered = t.trial
+        val recovered = s.until != null
         s.faults = 0
         s.lastFault = Long.MIN_VALUE
         if (recovered) {
@@ -101,14 +98,16 @@ internal class DotEndpointHealth(
             s.trial = false
             s.cooldown = 1000L
         }
-        changed.signalAll()
         recovered
     }
 
     /** Only actual socket-path errors, never admission/intentional cancellation
-     * or certificate/response validation failures, can quarantine an endpoint. */
+     * or certificate/response validation failures, can deprioritize an endpoint. */
     fun failure(t: Ticket): Boolean = lock.withLock {
         val s = current(t) ?: return@withLock false
+        // Extra failures during an existing cooldown are not independent
+        // recovery trials and must not extend it.
+        if (s.until != null && !t.trial) return@withLock false
         val now = clock()
         s.faults = if (s.lastFault != Long.MIN_VALUE && now - s.lastFault in 0..5000L)
             s.faults + 1 else 1
@@ -118,23 +117,20 @@ internal class DotEndpointHealth(
         s.revision++
         s.until = now + s.cooldown
         s.trial = false
-        changed.signalAll()
         true
     }
 
     fun cancel(t: Ticket) = lock.withLock {
         val s = current(t) ?: return@withLock
         if (t.trial) {
-            s.revision++
             s.trial = false
-            s.until = clock() + s.cooldown
-            changed.signalAll()
+            // Do not restart cooldown or invalidate independent fallback
+            // tickets merely because a different request was cancelled.
         }
     }
 
     fun reset() = lock.withLock {
         epoch++
         paths.clear()
-        changed.signalAll()
     }
 }

@@ -17,12 +17,11 @@ class DotEndpointHealthTest {
         assertTrue(h.failure(h.acquire(listOf(ip), null, deadline())))
     }
 
-    @Test fun failedPathIsIsolatedAndHealthyAlternativeRemainsUsable() {
+    @Test fun failedPathIsDeprioritizedAndHealthyAlternativeRemainsUsable() {
         var now = 100L
         val h = DotEndpointHealth { now }
-        val stale = h.reuse(a)!!
+        val stale = h.reuse(a)
         quarantine(h, a)
-        assertNull(h.reuse(a))
         assertFalse(h.success(stale))
         assertFalse(h.failure(stale))
         repeat(200) {
@@ -40,57 +39,48 @@ class DotEndpointHealthTest {
         assertNotNull(h.reuse(a))
     }
 
-    @Test fun repeatedFreshEofFromBothEndpointsAllowsOneTrialPerPath() {
-        var now = 0L
-        val h = DotEndpointHealth { now }
+    @Test fun simultaneousDegradationCannotBlockIndependentProbeOrData() {
+        // Recreate the 2.7.6 dead period: both paths in cooldown, and a
+        // data trial is still outstanding on each. There must be no gate.
+        val h = DotEndpointHealth { 100L }
         quarantine(h,a)
         quarantine(h,b)
-        now += 1000
+        val heldA = h.acquire(listOf(a,b), null, deadline())
+        val heldB = h.acquire(listOf(a,b), a, deadline())
+        assertTrue(heldA.trial)
+        assertTrue(heldB.trial)
+        assertNotEquals(heldA.address, heldB.address)
         val pool = Executors.newFixedThreadPool(24)
         val start = CountDownLatch(1)
-        val acquired = CountDownLatch(2)
-        val done = CountDownLatch(1)
-        val trials = AtomicInteger()
-        val timedOut = AtomicInteger()
+        val finished = AtomicInteger()
         try {
             val tasks = List(48) {
                 pool.submit {
                     start.await()
-                    try {
-                        val t = h.acquire(listOf(a,b), null, deadline(180))
-                        assertTrue(t.trial)
-                        trials.incrementAndGet()
-                        acquired.countDown()
-                        done.await(3, TimeUnit.SECONDS)
-                        h.failure(t)
-                    } catch (_: DotEndpointUnavailable) {
-                        timedOut.incrementAndGet()
-                    }
+                    val fallback = h.acquire(listOf(a,b), null, deadline(500))
+                    assertFalse(fallback.trial)
+                    // Non-owner failures cannot keep a path quarantined.
+                    assertFalse(h.failure(fallback))
+                    finished.incrementAndGet()
                 }
             }
             start.countDown()
-            assertTrue(acquired.await(3, TimeUnit.SECONDS))
-            // The held trials prevent every other current and queued caller
-            // from opening a fresh TLS connection during this simulated outage.
-            val waitUntil = deadline(3000)
-            while (timedOut.get() < 46 && System.nanoTime() < waitUntil) Thread.sleep(5)
-            assertEquals(46, timedOut.get())
-            assertEquals(2, trials.get())
-            done.countDown()
             tasks.forEach { it.get(3, TimeUnit.SECONDS) }
-            now += 1999
-            assertThrows(DotEndpointUnavailable::class.java) {
-                h.acquire(listOf(a,b), null, deadline(20))
-            }
-            now++
-            val recovered = h.acquire(listOf(a,b), null, deadline())
-            assertTrue(recovered.trial)
-            assertTrue(h.success(recovered))
-            assertNotNull(h.reuse(recovered.address))
-        } finally {
-            done.countDown()
-            pool.shutdownNow()
-        }
+            assertEquals(48, finished.get())
+            val probe = h.acquire(listOf(a,b), null, deadline(500), probe = true)
+            assertTrue(h.success(probe))
+            assertEquals(probe.address, h.acquire(listOf(a,b), null, deadline()).address)
+            // The late result of the original trial cannot undo restoration.
+            val stale = if (heldA.address == probe.address) heldA else heldB
+            assertFalse(h.failure(stale))
+        } finally { pool.shutdownNow() }
+    }
+
+    @Test fun validEstablishedStreamCanRestoreADeprioritizedEndpoint() {
+        val h = DotEndpointHealth { 100L }
+        quarantine(h,a)
+        assertTrue(h.success(h.reuse(a)))
+        assertEquals(a, h.acquire(listOf(a,b), null, deadline()).address)
     }
 
     @Test fun retryAvoidsFailedPathButDoesNotWaitWhenOnlyOtherPathIsQuarantined() {
@@ -100,19 +90,28 @@ class DotEndpointHealthTest {
         assertEquals(a, h.acquire(listOf(a,b), a, deadline()).address)
     }
 
-    @Test fun cancelledTrialAndNetworkResetCannotPoisonNewPath() {
-        var now = 0L
-        val h = DotEndpointHealth { now }
+    @Test fun cancelledTrialDoesNotRequarantineOrInvalidateIndependentReply() {
+        val h = DotEndpointHealth { 100L }
         quarantine(h,a)
-        now += 1000
         val trial = h.acquire(listOf(a), null, deadline())
+        val fallback = h.reuse(a)
         h.cancel(trial)
-        assertNull(h.reuse(a))
         assertFalse(h.failure(trial))
+        val next = h.acquire(listOf(a), null, deadline())
+        assertTrue(next.trial)
+        assertFalse(h.failure(trial))
+        assertTrue(h.success(fallback))
         h.reset()
-        assertFalse(h.success(trial))
-        assertFalse(h.failure(trial))
+        assertFalse(h.success(next))
+        assertFalse(h.failure(next))
         assertNotNull(h.reuse(a))
+    }
+
+    @Test fun expiredDeadlineCannotStartANewConnection() {
+        val h = DotEndpointHealth()
+        assertThrows(DotEndpointUnavailable::class.java) {
+            h.acquire(listOf(a,b), null, System.nanoTime() - 1)
+        }
     }
 
     @Test fun waitingForRecoveryUsesOnlyRemainingOriginalBudget() {

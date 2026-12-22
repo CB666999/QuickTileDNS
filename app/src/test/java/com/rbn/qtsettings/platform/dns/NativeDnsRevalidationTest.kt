@@ -112,6 +112,39 @@ class NativeDnsRevalidationTest {
         org.junit.Assert.assertFalse(p.allowStrictRefresh())
     }
 
+    @Test fun replacementGetsOneFreshProbeEvenAfterOriginalBudgetIsExhausted() {
+        val p = NativeDnsRevalidation(0)
+        org.junit.Assert.assertFalse(p.observePhysicalNetwork(100))
+        p.observeStrictNetwork(100)
+        assertEquals(Decision.PROBE, p.at(100))
+        assertEquals(Decision.PROBE, p.at(6_100))
+        assertEquals(Decision.PROBE, p.at(12_100))
+        assertEquals(Decision.WAIT, p.at(18_100))
+        org.junit.Assert.assertTrue(p.observePhysicalNetwork(104))
+        p.observeStrictNetwork(null)
+        assertEquals(Decision.WAIT, p.at(19_000, strict = false))
+        p.observeStrictNetwork(104)
+        assertEquals(Decision.WAIT, p.at(19_050, inFlight = true))
+        assertEquals(Decision.PROBE, p.at(19_100))
+        org.junit.Assert.assertTrue(p.observePhysicalNetwork(105))
+        assertEquals(Decision.WAIT, p.at(20_000))
+        assertEquals(Decision.EXPIRED, p.at(23_000))
+        assertEquals(4, p.attempts)
+    }
+
+    @Test fun missingCapabilitiesAndSameHandleDoNotResetRetryBudget() {
+        val p = NativeDnsRevalidation(0)
+        org.junit.Assert.assertFalse(p.observePhysicalNetwork(100))
+        assertEquals(Decision.PROBE, p.at(100))
+        org.junit.Assert.assertFalse(p.observePhysicalNetwork(null))
+        org.junit.Assert.assertFalse(p.observePhysicalNetwork(100))
+        assertEquals(Decision.WAIT, p.at(200))
+        assertEquals(Decision.PROBE, p.at(6_100))
+        assertEquals(Decision.PROBE, p.at(12_100))
+        assertEquals(Decision.WAIT, p.at(22_999))
+        assertEquals(3, p.attempts)
+    }
+
     @Test fun noPhysicalNetworkNeverProbes() {
         val p = NativeDnsRevalidation(0)
         assertEquals(Decision.WAIT, p.at(7_750, physical = false))
