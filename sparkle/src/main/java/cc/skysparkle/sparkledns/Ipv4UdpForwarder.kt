@@ -14,7 +14,8 @@ internal class Ipv4UdpForwarder(
     private val reportFailure: (String) -> Unit = {},
 ) : Closeable {
     private data class Key(val src: Int, val dst: Int, val sport: Int, val dport: Int)
-    private val flows = HashMap<Key, DatagramSocket>()
+    // Access order: the least recently used mapping comes first, as in a NAT table.
+    private val flows = LinkedHashMap<Key, DatagramSocket>(64, 0.75f, true)
     private val readers = java.util.concurrent.ThreadPoolExecutor(64, 64, 30,
         java.util.concurrent.TimeUnit.SECONDS, java.util.concurrent.ArrayBlockingQueue<Runnable>(64))
         .apply { allowCoreThreadTimeOut(true) }
@@ -41,7 +42,14 @@ internal class Ipv4UdpForwarder(
         val key = Key(packet.srcIp, packet.dstIp, packet.srcPort, packet.dstPort)
         var socket = flows[key]
         if (socket == null) {
-            if (flows.size >= 64) { reportFailure("FLOW_LIMIT"); return }
+            if (flows.size >= 64) {
+                // Replace the oldest mapping instead of dropping every new one.
+                val entries = flows.entries.iterator()
+                val oldest = entries.next().value
+                entries.remove()
+                oldest.close()
+                reportFailure("FLOW_EVICTED")
+            }
             val created = try { DatagramSocket(null) } catch (_: Exception) { return }
             try {
                 created.bind(InetSocketAddress(0))

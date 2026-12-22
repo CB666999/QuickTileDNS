@@ -7,12 +7,18 @@ import java.net.Proxy
 import java.net.Socket
 import kotlin.random.Random
 
+// Push connections send heartbeats up to about every 28 minutes.
+internal const val TCP_IDLE_TIMEOUT_MS = 30L * 60_000
+// Only a connection silent for this long may make room for a new one.
+internal const val TCP_EVICT_AFTER_MS = 60_000L
+
 // Bounded local IPv4 TCP proxy, with independent upload and download workers.
 internal class Ipv4TcpForwarder(
     private val protect: (Socket) -> Boolean,
     private val emit: (ByteArray) -> Unit,
     private val maxFlows: Int = 64,
     private val reportFailure: (String) -> Unit = {},
+    private val evictAfterMs: Long = TCP_EVICT_AFTER_MS,
     private val resolveDns: (Ipv4TcpPacket, ByteArray) -> ByteArray?,
 ) : Closeable {
     private data class Key(val src: Int, val dst: Int, val sport: Int, val dport: Int)
@@ -46,6 +52,8 @@ internal class Ipv4TcpForwarder(
         val key = Key(p.src, p.dst, p.sport, p.dport)
         flows[key]?.let { it.accept(p); return }
         if (p.flags and Ipv4TcpPacket.RST != 0) return
+        if (flows.size >= maxFlows && p.flags and Ipv4TcpPacket.SYN != 0 &&
+            p.flags and Ipv4TcpPacket.ACK == 0 && !DnsEgressPolicy.blockTcp(p.dst, p.dport)) evictIdle()
         if (DnsEgressPolicy.blockTcp(p.dst, p.dport) || flows.size >= maxFlows ||
             p.flags and Ipv4TcpPacket.SYN == 0 ||
             p.flags and Ipv4TcpPacket.ACK != 0) {
@@ -68,6 +76,16 @@ internal class Ipv4TcpForwarder(
         }
     }
 
+    // Caller holds the forwarder lock. The longest silent flow gets a TCP reset.
+    private fun evictIdle() {
+        val now = System.nanoTime()
+        val oldest = flows.entries.maxByOrNull { now - it.value.lastActivity } ?: return
+        if (now - oldest.value.lastActivity < evictAfterMs * 1_000_000) return
+        val flow = oldest.value
+        flows.remove(oldest.key)
+        flow.evict()
+    }
+
     private inner class Flow(private val initial: Ipv4TcpPacket) : Closeable {
         private val socket = Socket(Proxy.NO_PROXY)
         private val lock = java.lang.Object()
@@ -81,7 +99,8 @@ internal class Ipv4TcpForwarder(
         private var established = false
         @Volatile private var localFin = false
         @Volatile private var remoteFin = false
-        @Volatile private var lastActivity = System.nanoTime()
+        @Volatile var lastActivity = System.nanoTime()
+            private set
         private var readerStarted = false
 
         fun accept(p: Ipv4TcpPacket) {
@@ -267,7 +286,7 @@ internal class Ipv4TcpForwarder(
                     if (!socket.isConnected && System.nanoTime() > gateDeadline) {
                         fail("TLS_PREFIX_TIMEOUT"); return
                     }
-                    if (System.nanoTime() - lastActivity > 300_000_000_000L) {
+                    if (System.nanoTime() - lastActivity > TCP_IDLE_TIMEOUT_MS * 1_000_000) {
                         fail("FLOW_IDLE"); return
                     }
                 }
@@ -320,6 +339,8 @@ internal class Ipv4TcpForwarder(
                 }
             }
         }
+
+        fun evict() = fail("FLOW_EVICTED")
 
         fun affectedBy(loss: PhysicalPathLoss): Boolean =
             initial.dport != 53 && loss.affects(socket.localAddress)

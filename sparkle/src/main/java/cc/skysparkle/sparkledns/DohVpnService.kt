@@ -1026,7 +1026,7 @@ private class Session(
 
     // Independent of the selected DNS generation. A resolver switch must not
     // tear down an unrelated HTTPS stream.
-    private val tcp = Ipv4TcpForwarder(protectTcp, { emit(it) }, maxFlows = 96,
+    private val tcp = Ipv4TcpForwarder(protectTcp, { emit(it) }, maxFlows = 160,
         reportFailure = { code -> DnsDiagnosis.detail("DoT", "ipv4-tcp", code) }) { _, _ ->
         error("TCP/53 must use the resolver generation")
     }
