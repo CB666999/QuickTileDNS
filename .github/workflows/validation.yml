@@ -1,7 +1,7 @@
 name: QuickTileDNS validation
 on:
   push:
-    branches: [main, 'test/dns-only-2.6.8', 'test/full-ipv4-2.7.4', 'test/full-ipv4-2.7.5']
+    branches: [main, 'test/dns-only-2.6.8', 'test/full-ipv4-2.7.4', 'test/full-ipv4-2.7.5', 'test/full-ipv4-2.7.6']
   pull_request:
     branches: [main, 'fix/dot-only-2.6.2', 'test/dns-only-2.6.8']
   workflow_dispatch:

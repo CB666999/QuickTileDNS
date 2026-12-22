@@ -186,6 +186,10 @@ internal fun queryDohWithBudget(
         if (closed() || failure is javax.net.ssl.SSLException || failure is UnknownHostException ||
             failure is DohResponseException || failure is DotAdmissionTimeout ||
             Thread.currentThread().isInterrupted || remaining() <= 0) throw failure
+        // Waiting for a shared endpoint trial did not perform an I/O
+        // attempt. Use the remainder of the original request budget to
+        // await recovery once; the endpoint gate still prevents a storm.
+        if (failure is DotEndpointUnavailable) return attempt(Long.MAX_VALUE)
         active.prepareRetry()
         val retried = attempt(Long.MAX_VALUE, retry = true)
         // The retry delivered a validated transport response within the shared
