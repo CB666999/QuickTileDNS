@@ -277,11 +277,10 @@ internal class Ipv4TcpForwarder(
                             socket = Socket(Proxy.NO_PROXY)
                             if (stopped) { runCatching { socket.close() }; throw java.io.IOException("Flow stopped") }
                         }
-                        val s = socket
-                        s.bind(InetSocketAddress(0))
-                        if (!protect(s)) throw java.io.IOException("VPN protection failed")
-                        s.connect(InetSocketAddress(address, initial.dport), timeoutMs)
-                        s
+                        socket.bind(InetSocketAddress(0))
+                        if (!protect(socket)) throw java.io.IOException("VPN protection failed")
+                        socket.connect(InetSocketAddress(address, initial.dport), timeoutMs)
+                        socket
                     }
                     socket.soTimeout = 1000
                     socket.tcpNoDelay = true
