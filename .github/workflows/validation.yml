@@ -1,7 +1,7 @@
 name: QuickTileDNS validation
 on:
   push:
-    branches: [main, 'test/dns-only-2.6.8', 'test/full-ipv4-2.7.4', 'test/full-ipv4-2.7.5']
+    branches: [main, 'test/dns-only-2.6.8', 'test/full-ipv4-2.7.4', 'test/full-ipv4-2.7.5', 'test/full-ipv4-2.7.6']
   pull_request:
     branches: [main, 'fix/dot-only-2.6.2', 'test/dns-only-2.6.8']
   workflow_dispatch:
@@ -72,11 +72,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        repeat: [1, 2]
-        transport: [dot]
         include:
           - repeat: 1
+            transport: dot
+            api: '35'
+          - repeat: 2
+            transport: dot
+            api: '37.0'
+          - repeat: 1
             transport: native
+            api: '35'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -99,7 +104,7 @@ jobs:
       - name: Full IPv4, HTTPS and restoration device test
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
-          api-level: 35
+          api-level: ${{ matrix.api }}
           arch: x86_64
           target: default
           profile: Nexus 6
@@ -108,7 +113,7 @@ jobs:
           script: bash scripts/weekly_device.sh ${{ matrix.transport }} ${{ github.event_name == 'pull_request' && 'quick' || 'full' }} ${{ matrix.repeat }}
       - name: Check packet capture internally and publish only summary
         if: always()
-        run: QT_QUICK=${{ github.event_name == 'pull_request' && '1' || '0' }} python3 scripts/check_probe.py ${{ matrix.transport }}
+        run: QT_QUICK=${{ github.event_name == 'pull_request' && '1' || '0' }} QT_LAN_AUDIT=${{ matrix.api == '37.0' && '1' || '0' }} python3 scripts/check_probe.py ${{ matrix.transport }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

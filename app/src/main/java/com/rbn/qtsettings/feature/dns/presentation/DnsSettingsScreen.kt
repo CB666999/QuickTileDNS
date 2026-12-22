@@ -1,6 +1,11 @@
 package com.rbn.qtsettings.feature.dns.presentation
 
 import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import android.net.VpnService
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -20,6 +25,7 @@ import androidx.compose.material.icons.outlined.SettingsEthernet
 import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -27,6 +33,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import cc.skysparkle.sparkledns.Blocklist
 import cc.skysparkle.sparkledns.Prefs
 import cc.skysparkle.sparkledns.QueryLog
@@ -187,7 +196,9 @@ internal fun LocalFilterSettings(onGrantSettings: (() -> Unit)? = null) {
     val diagnosis by cc.skysparkle.sparkledns.DnsDiagnosis.view.collectAsState()
     val count = lists.count { it.enabled }
     LaunchedEffect(Unit) { withContext(Dispatchers.IO) { Blocklist.ensureLoaded(context) } }
-    SettingsGroup(items = listOf(0, 1, 8, 9, 2, 3, 4, 6), itemKey = { it }) { item ->
+    val items = if (Build.VERSION.SDK_INT >= 37) listOf(0, 10, 1, 8, 9, 2, 3, 4, 6)
+        else listOf(0, 1, 8, 9, 2, 3, 4, 6)
+    SettingsGroup(items = items, itemKey = { it }) { item ->
         when (item) {
             0 -> SettingsSwitchRow("Lokale Filterlisten", enabled, { value ->
                 if (value) requestFilterStart() else {
@@ -205,6 +216,7 @@ internal fun LocalFilterSettings(onGrantSettings: (() -> Unit)? = null) {
                 enabled -> "VPN inaktiv · DoT-Hostname wählen und unter „System und Sicherung“ verbinden"
                 else -> "DNS-over-TLS · mit lokaler VPN-Freigabe"
             }, icon = Icons.Outlined.Dns)
+            10 -> LocalNetworkPermissionRow()
             1 -> SettingsNavigationRow("Filterlisten", Icons.Outlined.Dns, { page = "lists" },
                 summary = when {
                     busy != null -> "Aktualisierung läuft …"
@@ -239,4 +251,41 @@ internal fun LocalFilterSettings(onGrantSettings: (() -> Unit)? = null) {
         "diagnosis" -> DiagnosisDialog(close)
         "system" -> FilterSystem({ requestFilterStart() }, close, onGrantSettings)
     }
+}
+
+/** Android 17 treats a VPN forwarder's LAN sockets like other local sockets.
+ * Keep permission optional: public Internet and encrypted DNS must not be
+ * gated on it, and only the user may authorize local device access. */
+@Composable
+private fun LocalNetworkPermissionRow() {
+    if (Build.VERSION.SDK_INT < 37) return
+    val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val permission = "android.permission.ACCESS_LOCAL_NETWORK"
+    fun permitted() = context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+    var granted by remember(context) { mutableStateOf(permitted()) }
+    var requestedAndDenied by remember { mutableStateOf(false) }
+    val request = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+        granted = allowed && permitted()
+        requestedAndDenied = !granted
+    }
+    DisposableEffect(lifecycle, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) granted = permitted()
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    SettingsNavigationRow(
+        "Zugriff auf lokales Netzwerk",
+        Icons.Outlined.SettingsEthernet,
+        {
+            if (permitted() || requestedAndDenied) {
+                context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", context.packageName, null)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            } else request.launch(permission)
+        },
+        status = if (granted) "Erlaubt" else "Nicht erlaubt",
+        summary = "Optional für Router, NAS und andere lokale Geräte im IPv4-Tunnel. Internet und DoT funktionieren auch ohne diese Freigabe."
+    )
 }

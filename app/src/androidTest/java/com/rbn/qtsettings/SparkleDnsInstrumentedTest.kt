@@ -689,6 +689,7 @@ class SparkleDnsInstrumentedTest {
                 assertTrue(Settings.Global.putString(resolver, PRIVATE_DNS_SPECIFIER, target.value))
                 assertTrue(Settings.Global.putString(resolver, PRIVATE_DNS_MODE, "hostname"))
                 verifyRestoredDns(cm, target.value, "baseline", "my.nextdns.io")
+                if (Build.VERSION.SDK_INT >= 37) verifyAndroid37LanAccessWithoutVpn(cm)
             }
             // This scenario specifically tests borrowing Android DNS and the recovery lease.
             assertTrue(SparkleBridge.setKeepStrict(app, false))
@@ -962,6 +963,43 @@ class SparkleDnsInstrumentedTest {
         }
     }
 
+    /** Same local endpoint, same emulator, no VPN: separate OS permission
+     * enforcement from the subsequent real TUN forwarding controls. Only
+     * the disposable weekly emulator invokes this test-only shell grant. */
+    private fun verifyAndroid37LanAccessWithoutVpn(cm: ConnectivityManager) {
+        val permission = "android.permission.ACCESS_LOCAL_NETWORK"
+        val denied = android.content.pm.PackageManager.PERMISSION_DENIED
+        val allowed = android.content.pm.PackageManager.PERMISSION_GRANTED
+        assertEquals("Android 37 LAN audit must start without permission", denied, app.checkSelfPermission(permission))
+        assertFalse("LAN permission control must use the physical network",
+            cm.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true)
+        val address = java.net.InetSocketAddress("10.0.2.2", 18987)
+        java.net.Socket().use { socket ->
+            socket.soTimeout = 5000
+            val connected = try {
+                socket.connect(address, 2500)
+                true
+            } catch (_: java.io.IOException) { false }
+            if (connected) {
+                socket.getOutputStream().write("qt-lan-ungranted".toByteArray())
+                assertEquals(42, socket.getInputStream().read())
+            }
+            // An OS exception or an exempt emulator route is visible separately.
+            android.util.Log.i("QtWeekly", "lanPermission=denied_${if (connected) "reachable" else "unreachable"}")
+        }
+        shell("pm grant ${app.packageName} $permission")
+        awaitState("Android 37 LAN permission was not granted") {
+            app.checkSelfPermission(permission) == allowed
+        }
+        java.net.Socket().use { socket ->
+            socket.soTimeout = 5000
+            socket.connect(address, 5000)
+            socket.getOutputStream().write("qt-lan-preflight".toByteArray())
+            assertEquals(42, socket.getInputStream().read())
+        }
+        android.util.Log.i("QtWeekly", "lanPermission=granted_direct_ok")
+    }
+
     private fun captureControl(phase: String) {
         java.net.Socket().use { socket ->
             socket.soTimeout = 5000
@@ -1147,6 +1185,11 @@ class SparkleDnsInstrumentedTest {
             socket.connect(java.net.InetSocketAddress("10.0.2.2", 18987), 5000)
             socket.getOutputStream().write("qt-control-start".toByteArray())
             assertEquals(42, socket.getInputStream().read())
+        }
+        if (Build.VERSION.SDK_INT >= 37) {
+            assertEquals(android.content.pm.PackageManager.PERMISSION_GRANTED,
+                app.checkSelfPermission("android.permission.ACCESS_LOCAL_NETWORK"))
+            android.util.Log.i("QtWeekly", "lanPermission=granted_vpn_ok")
         }
         val sustainedFailure = sustainedNetwork?.let { sustainedDohAudit(it, domain) }
         val ipv6 = InetAddress.getByName("2001:db8::17")

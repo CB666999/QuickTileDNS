@@ -246,7 +246,13 @@ object DnsDiagnosis {
         }
         val valid = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
         val privateDns = network?.let { cm?.getLinkProperties(it)?.isPrivateDnsActive } == true
-        return "network=$link;validated=$valid;vpn=$vpn;privateDns=$privateDns;filterReady=${Blocklist.ready.value};filterDamaged=${Blocklist.damaged.value}"
+        val lanAccess = when {
+            Build.VERSION.SDK_INT < 37 -> "legacy"
+            context.checkSelfPermission("android.permission.ACCESS_LOCAL_NETWORK") ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED -> "granted"
+            else -> "denied"
+        }
+        return "network=$link;validated=$valid;vpn=$vpn;privateDns=$privateDns;filterReady=${Blocklist.ready.value};filterDamaged=${Blocklist.damaged.value};lanAccess=$lanAccess"
     }
 
     private fun counts(c: DiagnosisLedger.Counts) = JSONObject()
@@ -268,7 +274,7 @@ object DnsDiagnosis {
             events.put(JSONObject().put("offset_ms", it.offsetMs).put("kind", it.kind)
                 .put("detail", it.detail).put("duration_ms", it.durationMs ?: JSONObject.NULL))
         }
-        return JSONObject().put("schema", 2).put("app_version", "2.7.5")
+        return JSONObject().put("schema", 2).put("app_version", "2.7.6")
             .put("state", status).put("complete", status == "completed")
             .put("started_epoch_ms", ledger.wallStart).put("planned_ms", ledger.durationMs).put("elapsed_ms", data.elapsed)
             .put("dot", counts(data.dot)).put("doh", counts(data.doh))

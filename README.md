@@ -2,7 +2,7 @@
 
 Experimental Android app combining the QuickTile Private DNS tile with local DNS filtering and the SparkleDNS VPN service. Android 10 or later.
 
-This project began as a clean source snapshot of the experimental 2.5.8 IPv4 full-tunnel implementation. Version 2.7.5 is an experimental full IPv4 tunnel based on 2.7.4; Samsung physical-device stability has not yet been established. It does not contain the previous repository's history, APKs, signing keys or private update channel. The existing Android application ID is retained for compatibility; installing a test APK over an existing app still requires a matching signing certificate.
+This project began as a clean source snapshot of the experimental 2.5.8 IPv4 full-tunnel implementation. Version 2.7.6 is an experimental full IPv4 tunnel based on 2.7.5 with coordinated endpoint recovery; Samsung physical-device stability has not yet been established. It does not contain the previous repository's history, APKs, signing keys or private update channel. The existing Android application ID is retained for compatibility; installing a test APK over an existing app still requires a matching signing certificate.
 
 ## Functions
 

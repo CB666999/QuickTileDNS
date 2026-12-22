@@ -141,6 +141,8 @@ internal class DotLane(
             throw DotLaneInvalidatedException()
     }
 
+    @Synchronized fun isValid(token: Any): Boolean = !closed() && owner === token && !invalid
+
     @Synchronized fun select(token: Any, forceFresh: Boolean, effectiveIdleLimitMs: Long = idleLimitMs): DotLaneSelection {
         ensure(token)
         val old = socket ?: return DotLaneSelection()
@@ -228,6 +230,7 @@ internal fun dotFailureCategory(failure: IOException, deadlineCancelled: Boolean
     val causes = generateSequence<Throwable>(failure) { it.cause }.take(6).toList()
     return when {
         failure is DotAdmissionTimeout -> "ADMISSION_TIMEOUT"
+        failure is DotEndpointUnavailable -> "ENDPOINT_RECOVERY_DEADLINE"
         failure is DotDnsResponseException -> "DNS_${failure.fault.name}"
         failure is javax.net.ssl.SSLHandshakeException -> "TLS_HANDSHAKE"
         failure is javax.net.ssl.SSLPeerUnverifiedException -> "TLS_PEER"
@@ -274,6 +277,7 @@ internal class DotTransport(
     private val lanes = List(laneCount) { DotLane({ closed }, idleLimitMs) }
     private val slots = DotConnectionSlots(lanes)
     private val pressure = if (diagnosticStage == "transport") DotPressure() else null
+    private val endpointHealth = if (diagnosticStage == "transport") DotEndpointHealth() else null
     // Exactly one independent health lane, unused by data requests.
     private val probeLane = DotLane({ closed }, idleLimitMs)
     private val probeSlots = DotConnectionSlots(listOf(probeLane))
@@ -311,6 +315,10 @@ internal class DotTransport(
         var endpoint: InetAddress? = null
         var endpointSlot = "UNKNOWN"
         var connectStarted: Long? = null
+        var pathTicket: DotEndpointHealth.Ticket? = null
+        var pathInvalidated = false
+        var readStage = "LENGTH"
+        var handshakeStarted: Long? = null
         var exchangeGeneration: Long? = null
         var reused = false
         var reusedIdleMs: Long? = null
@@ -353,7 +361,15 @@ internal class DotTransport(
             }
             try {
                 phase = "SOCKET_REUSE"
-                val selection = lane.select(token, forceFresh, adaptiveIdle?.limitMs() ?: baseIdleLimitMs)
+                var selection = lane.select(token, forceFresh, adaptiveIdle?.limitMs() ?: baseIdleLimitMs)
+                if (endpointHealth != null && selection.cached != null) {
+                    pathTicket = endpointHealth.reuse(requireNotNull(selection.cached?.inetAddress))
+                    if (pathTicket == null) {
+                        // Never send another ordinary query on a quarantined path.
+                        selection = lane.select(token, true)
+                        DnsDiagnosis.detail("DoT", "endpoint-recovery", "RETIRE_QUARANTINED")
+                    }
+                }
                 selection.retired?.let { old ->
                     runCatching { old.close() }
                     DnsDiagnosis.detail("DoT", "$diagnosticStage-refresh",
@@ -363,6 +379,7 @@ internal class DotTransport(
                 reused = selection.cached != null
                 if (reused) {
                     endpoint = selection.cached?.inetAddress
+                    endpointSlot = pathTicket?.slot ?: "UNKNOWN"
                     reusedIdleMs = selection.idleMs
                     reusedAgeMs = selection.ageMs
                 }
@@ -377,24 +394,36 @@ internal class DotTransport(
                         freshAdmitted = true
                         lane.ensure(token)
                     }
-                    phase = "TCP_CONNECT"
-                    val candidates = if (diagnosticStage == "transport") dotRetryCandidates(ips, avoid) else ips
-                    val target = candidates[Math.floorMod(next.getAndIncrement(), candidates.size)]
+                    val offset = Math.floorMod(next.getAndIncrement(), ips.size)
+                    val candidates = ips.drop(offset) + ips.take(offset)
+                    if (endpointHealth != null) {
+                        phase = "ENDPOINT_WAIT"
+                        // Every data/retry/probe lane shares the endpoint gate.
+                        // A single trial per quarantined path may pass it.
+                        pathTicket = endpointHealth.acquire(candidates, avoid, deadline, probe)
+                        if (pathTicket?.trial == true)
+                            DnsDiagnosis.detail("DoT", "endpoint-recovery", "${pathTicket?.slot}:TRIAL")
+                        lane.ensure(token)
+                    }
+                    val target = pathTicket?.address ?: candidates.first()
                     endpoint = target
-                    endpointSlot = "SLOT_" + (ips.indexOf(target) + 1)
+                    endpointSlot = pathTicket?.slot ?: "SLOT_" + (ips.indexOf(target) + 1)
+                    phase = if (endpointHealth == null) "TCP_CONNECT" else "SOCKET_SETUP"
                     val raw = ProtectedSocketFactory(protect).createSocket()
                     lane.attach(token, raw)
                     raw.soTimeout = socketTimeout()
-                    connectStarted = System.nanoTime()
                     // Leave time for the single fresh retry on a different
                     // authenticated IPv4 address. Bootstrap keeps its existing
                     // 1300 ms budget and selection completely unchanged.
                     val connectBudget = dotTcpConnectBudget(socketTimeout(), diagnosticStage == "transport", forceFresh, ips.size > 1)
+                    phase = "TCP_CONNECT"
+                    connectStarted = System.nanoTime()
                     raw.connect(InetSocketAddress(target, port), connectBudget)
                     if (diagnosticStage == "transport")
                         DnsDiagnosis.detail("DoT", "tcp-connect", "$endpointSlot:OK",
                             TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - (connectStarted ?: started)))
                     phase = "TLS_HANDSHAKE"
+                    handshakeStarted = System.nanoTime()
                     val fresh = (SSLSocketFactory.getDefault() as SSLSocketFactory)
                         .createSocket(raw, host, port, true) as SSLSocket
                     lane.attach(token, fresh)
@@ -404,22 +433,37 @@ internal class DotTransport(
                     }
                     fresh.soTimeout = socketTimeout()
                     fresh.startHandshake()
+                    if (endpointHealth != null)
+                        DnsDiagnosis.detail("DoT", "tls-handshake", "$endpointSlot:OK",
+                            handshakeStarted?.let { TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - it) })
                     fresh
                 }
                 lane.ensure(token)
                 tls.soTimeout = socketTimeout()
                 phase = "REQUEST"
                 val out = DataOutputStream(tls.outputStream)
-                out.writeShort(message.size)
-                out.write(message)
+                if (endpointHealth != null) {
+                    // RFC 7858 framing: write the two-byte length and message
+                    // together, rather than issuing separate TLS writes.
+                    val frame = ByteArray(message.size + 2)
+                    frame[0] = (message.size ushr 8).toByte()
+                    frame[1] = message.size.toByte()
+                    message.copyInto(frame, 2)
+                    out.write(frame)
+                } else {
+                    out.writeShort(message.size)
+                    out.write(message)
+                }
                 out.flush()
                 tls.soTimeout = socketTimeout()
                 phase = "RESPONSE"
                 val input = DataInputStream(tls.inputStream)
                 val length = input.readUnsignedShort()
                 if (length < 12) throw DotDnsResponseException(DotDnsResponseFault.SHORT)
+                readStage = "BODY"
                 val answer = ByteArray(length)
                 input.readFully(answer)
+                readStage = "VALIDATION"
                 if (u16(answer, 0) != u16(message, 0) || !DnsMessage.isResponse(answer) ||
                     DnsMessage.question(answer) != DnsMessage.question(message)) throw DotDnsResponseException(DotDnsResponseFault.MISMATCH)
                 remaining()
@@ -428,7 +472,13 @@ internal class DotTransport(
                 // authenticated stream usable. Only I/O/protocol faults retire it.
                 success = true
                 val restored = synchronized(handover) {
-                    exchangeGeneration == networkGeneration && pressure?.success() == true
+                    if (exchangeGeneration != networkGeneration) false else {
+                        pathTicket?.let {
+                            if (endpointHealth?.success(it) == true)
+                                DnsDiagnosis.detail("DoT", "endpoint-recovery", "${it.slot}:RESTORED")
+                        }
+                        pressure?.success() == true
+                    }
                 }
                 if (restored) DnsDiagnosis.detail("DoT", "transport-pressure", "RESTORED")
                 answer
@@ -436,10 +486,16 @@ internal class DotTransport(
                 throw if (diagnosticStage == "transport" || reused) dotStreamFailure(failure, reused, phase) else failure
             } finally {
                 expiry.cancel(false)
+                pathInvalidated = !lane.isValid(token) && !deadlineCancelled.get()
                 lane.finish(token, success)
             }
         } } catch (failure: IOException) {
-            val cause = dotFailureCategory(failure, deadlineCancelled.get())
+            val cause = if (pathInvalidated) "LANE_INVALIDATED" else dotFailureCategory(failure, deadlineCancelled.get())
+            if (failure is DotEndpointUnavailable) {
+                DnsDiagnosis.detail("DoT", "endpoint-recovery", "WAIT_DEADLINE",
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started))
+                throw failure
+            }
             if (cause == "ADMISSION_TIMEOUT") {
                 if (failure is InterruptedIOException && Thread.currentThread().isInterrupted) throw failure
                 DnsDiagnosis.detail("DoT", "transport-pressure", "ADMISSION_DEADLINE",
@@ -449,7 +505,13 @@ internal class DotTransport(
             val constrained = if (phase in setOf("TCP_CONNECT", "TLS_HANDSHAKE", "REQUEST", "RESPONSE") &&
                 cause in setOf("EOF", "SOCKET_IO", "CONNECT_ERROR", "NO_ROUTE", "TIMEOUT", "DEADLINE_CANCELLED", "OTHER_IO")) {
                 synchronized(handover) {
-                    exchangeGeneration == networkGeneration && pressure?.disconnect() == true
+                    if (exchangeGeneration != networkGeneration) false else {
+                        pathTicket?.let {
+                            if (endpointHealth?.failure(it) == true)
+                                DnsDiagnosis.detail("DoT", "endpoint-recovery", "${it.slot}:QUARANTINED")
+                        }
+                        pressure?.disconnect() == true
+                    }
                 }
             } else false
             if (constrained) DnsDiagnosis.detail("DoT", "transport-pressure", "LIMIT_3_FRESH_1")
@@ -473,6 +535,11 @@ internal class DotTransport(
             if (diagnosticStage == "transport" && phase == "TCP_CONNECT")
                 DnsDiagnosis.detail("DoT", "tcp-connect", "$endpointSlot:$cause",
                     connectStarted?.let { TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - it) })
+            if (endpointHealth != null && pathTicket != null) {
+                DnsDiagnosis.detail("DoT", "endpoint-error", "$endpointSlot:$phase:$cause", elapsed)
+                if (phase == "RESPONSE")
+                    DnsDiagnosis.detail("DoT", "transport-read-error", "$endpointSlot:$readStage:$cause", elapsed)
+            }
             if (stricterIdle) DnsDiagnosis.detail("DoT", "transport-idle-policy", "STRICT_5S", 5000L)
             DnsDiagnosis.detail("DoT", diagnosticStage, "$phase:$kind", elapsed)
             val mode = if (reused) "REUSED" else if (forceFresh) "FRESH_RETRY" else "FIRST"
@@ -485,6 +552,7 @@ internal class DotTransport(
             reusedAgeMs?.let { DnsDiagnosis.detail("DoT", "$diagnosticStage-age", category, it) }
             throw failure
         } finally {
+            pathTicket?.let { endpointHealth?.cancel(it) }
             if (freshAdmitted) pressure?.release(newConnection = true)
             if (admitted) pressure?.release()
         }
@@ -500,6 +568,7 @@ internal class DotTransport(
                 networkGeneration++
                 adaptiveIdle?.reset()
                 pressure?.reset()
+                endpointHealth?.reset()
                 (lanes + probeLane).mapNotNull { it.detach() }
             } else {
                 (lanes + probeLane).mapNotNull { it.detachIfAffected(loss) }
