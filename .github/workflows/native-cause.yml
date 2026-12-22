@@ -1,0 +1,97 @@
+name: QuickTileDNS native DNS cause
+on:
+  push:
+    branches: ['test/native-dns-cause-2.7.7']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c
+      - run: python3 scripts/check_security.py
+      - run: python3 -m unittest discover -s scripts -p 'test_weekly.py'
+      - run: python3 -m unittest discover -s scripts -p 'test_native_cause_trace.py'
+      - run: chmod +x gradlew
+      - run: ./gradlew :sparkle:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --stacktrace
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: QuickTileDNS-debug
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: instrumentation-apk
+          path: app/build/outputs/apk/androidTest/debug/*.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: unit-test-results
+          path: |
+            app/build/test-results/testDebugUnitTest/
+            sparkle/build/test-results/testDebugUnitTest/
+          if-no-files-found: warn
+  device:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - repeat: 1
+            transport: dot
+            api: '35'
+          - repeat: 1
+            transport: native
+            api: '35'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: QuickTileDNS-debug
+          path: app/build/outputs/apk/debug/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: instrumentation-apk
+          path: app/build/outputs/apk/androidTest/debug/
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Full IPv4, HTTPS and restoration device test
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: ${{ matrix.api }}
+          arch: x86_64
+          target: default
+          profile: Nexus 6
+          emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-metrics -tcpdump /tmp/quicktile.pcap
+          disable-animations: true
+          script: bash scripts/weekly_device.sh ${{ matrix.transport }} ${{ github.event_name == 'pull_request' && 'quick' || 'full' }} ${{ matrix.repeat }}
+      - name: Check packet capture internally and publish only summary
+        if: always()
+        run: QT_QUICK=${{ github.event_name == 'pull_request' && '1' || '0' }} QT_LAN_AUDIT=${{ matrix.api == '37.0' && '1' || '0' }} python3 scripts/check_probe.py ${{ matrix.transport }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: full-tunnel-test-summary-${{ matrix.transport }}-${{ matrix.repeat }}
+          path: |
+            audit/probe.md
+            audit/device.txt
+            audit/metrics.txt
+            audit/burst.txt
+            audit/native-cause.txt
+          if-no-files-found: warn

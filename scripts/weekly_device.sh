@@ -44,7 +44,8 @@ if ! adb shell ip -4 route show table all | grep -Eq "^default .*dev (rmnet|radi
 fi
 adb shell dumpsys battery unplug
 adb shell dumpsys batterystats --reset
-adb logcat -c
+adb logcat -b main -b system -b radio -G 16M || true
+adb logcat -b main -b system -b radio -c
 python3 -u - "${1:-dot}" "$lan_audit" <<'PY' &
 import socket
 import sys
@@ -85,6 +86,9 @@ cleanup() {
   grep -E 'lanPermission=|strictDns=(baseline|stop|stop-repeat-[1-3]|client-loss) |sustained(Normal|Independent|Bound)?Doh=ok queries=50 elapsedMs=[0-9]+|measuredDotBurst=ok queries=164 elapsedMs=[0-9]+|sustainedDot=ok intervals=61 parallelQueries=36 elapsedMs=[0-9]+|nativeIndependentDot=ok' audit/metrics.txt || true
   # Only fixed handover event names, a boolean and elapsed milliseconds.
   adb logcat -d -s QtHandover:I | grep -E 'nativeSettingStrict=(true|false) elapsedMs=[0-9]+|tunCloseReturned elapsedMs=[0-9]+|nativeRevalidation=(probe|ready|cancelled|expired) attempts=[0-9]+ elapsedMs=[0-9]+|nativeProbe=(answer|unavailable) validated=(true|false) elapsedMs=[0-9]+|nativeDotProbe=(answer|unavailable) reason=(answer|dns_error|bootstrap|tls|timeout|io|cancelled|error) validated=(true|false) elapsedMs=[0-9]+|nativeConnectivityHint=(true|false) elapsedMs=[0-9]+|nativeRecovery=(refresh-strict|both-unavailable) elapsedMs=[0-9]+' || true
+  # Only allowlisted event classifications are persisted and uploaded.
+  adb logcat -d -b main -b system -b radio -v threadtime | python3 scripts/native_cause_trace.py >audit/native-cause.txt || true
+  cat audit/native-cause.txt
   adb shell dumpsys meminfo "$package" >audit/meminfo.txt
   adb shell dumpsys batterystats "$package" >audit/battery.txt
   adb shell dumpsys battery reset

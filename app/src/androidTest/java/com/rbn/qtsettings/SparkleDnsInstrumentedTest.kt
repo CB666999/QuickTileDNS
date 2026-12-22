@@ -664,6 +664,50 @@ class SparkleDnsInstrumentedTest {
         cc.skysparkle.sparkledns.DotBurstBenchmark.run(lanes)
     }
 
+    // Diagnostic-only passive listeners: no requestNetwork, no network changes.
+    // Log just numeric emulator network IDs, capability booleans and fixed events.
+    private fun startCauseTrace(cm: ConnectivityManager): () -> Unit {
+        fun event(scope: String, kind: String, net: Network, details: String = "") {
+            val id = net.toString().toIntOrNull() ?: return
+            android.util.Log.i("QtCause", "scope=$scope event=$kind net=$id$details")
+        }
+        fun observer(scope: String) = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = event(scope, "available", network)
+            override fun onLost(network: Network) = event(scope, "lost", network)
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                val bearer = when {
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "vpn"
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+                    else -> "other"
+                }
+                event(scope, "capabilities", network,
+                    " bearer=$bearer validated=${caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)}" +
+                    " internet=${caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)}")
+            }
+            override fun onLinkPropertiesChanged(network: Network, links: android.net.LinkProperties) =
+                event(scope, "link", network, " strict=${links.isPrivateDnsActive && links.privateDnsServerName != null}")
+        }
+        val physical = observer("physical")
+        val default = observer("default")
+        val request = android.net.NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
+        cm.registerNetworkCallback(request, physical)
+        try {
+            cm.registerDefaultNetworkCallback(default)
+        } catch (e: RuntimeException) {
+            cm.unregisterNetworkCallback(physical)
+            throw e
+        }
+        return {
+            runCatching { cm.unregisterNetworkCallback(default) }
+            runCatching { cm.unregisterNetworkCallback(physical) }
+            Unit
+        }
+    }
+
     @Test fun emulatorFullRoutingLocalDnsAndRestore() {
         // Only change app-ops on the disposable AOSP emulator.
         assumeTrue(Build.HARDWARE in setOf("ranchu", "goldfish"))
@@ -680,6 +724,7 @@ class SparkleDnsInstrumentedTest {
         val domain = "local-block.example.org"
         val dns = InetAddress.getByName("10.111.222.2")
         shell("pm grant ${app.packageName} android.permission.WRITE_SECURE_SETTINGS")
+        val stopCauseTrace = startCauseTrace(cm)
         try {
             shell("appops set ${app.packageName} ACTIVATE_VPN allow")
             assertNull(VpnService.prepare(app))
@@ -890,6 +935,7 @@ class SparkleDnsInstrumentedTest {
             if (weekly) verifyRestoredDns(cm, target.value, "client-loss", "test.nextdns.io", lossStarted)
             sustainedFailure?.let { throw it }
         } finally {
+            stopCauseTrace()
             SparkleBridge.setEnabled(app, false)
             SparkleBridge.stop(app)
             RecoveryLease.release(app)
@@ -916,6 +962,7 @@ class SparkleDnsInstrumentedTest {
         val oldHost = Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER)
         val target = "abc123.dns.nextdns.io"
         shell("pm grant ${app.packageName} android.permission.WRITE_SECURE_SETTINGS")
+        val stopCauseTrace = startCauseTrace(cm)
         try {
             assertFalse(DohVpnService.startingOrActive)
             assertFalse(cm.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true)
@@ -938,6 +985,31 @@ class SparkleDnsInstrumentedTest {
             }
             assertEquals(target, Settings.Global.getString(resolver, PRIVATE_DNS_SPECIFIER))
             verifyRestoredDns(cm, target, "client-loss", "test.nextdns.io", lossStarted)
+            // Match the three additional stop cycles without a VPN. The
+            // original control and capture assertions remain mandatory.
+            repeat(3) { index ->
+                val cycle = index + 1
+                assertFalse(DohVpnService.startingOrActive)
+                assertFalse(cm.getNetworkCapabilities(cm.activeNetwork)
+                    ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true)
+                android.util.Log.i("QtCause", "control=native-toggle-off cycle=$cycle")
+                assertTrue(Settings.Global.putString(resolver, PRIVATE_DNS_MODE, "off"))
+                awaitState("Native repeat Private DNS never disengaged") {
+                    cm.getLinkProperties(cm.activeNetwork)?.isPrivateDnsActive == false
+                }
+                SystemClock.sleep(3000)
+                val repeatStarted = SystemClock.elapsedRealtime()
+                android.util.Log.i("QtCause", "control=native-toggle-restore cycle=$cycle")
+                assertTrue(Settings.Global.putString(resolver, PRIVATE_DNS_MODE, "hostname"))
+                verifyRestoredDns(cm, target, "native-repeat-$cycle", "my.nextdns.io", repeatStarted)
+            }
+            // Isolate the settings notification from mode changes and VPN
+            // teardown. It does not write settings or relax strict DNS.
+            android.util.Log.i("QtCause", "control=notification-only cycle=1")
+            resolver.notifyChange(Settings.Global.getUriFor(PRIVATE_DNS_MODE), null, 0)
+            verifyRestoredDns(cm, target, "notification-only", "my.nextdns.io")
+            SystemClock.sleep(12_000)
+            verifyRestoredDns(cm, target, "notification-later", "my.nextdns.io")
             // Exercise the new independent TLS path even on a fast native
             // recovery. Unlike the native query above, this probe never asks
             // Android's resolver and must succeed on the same physical network.
@@ -958,6 +1030,7 @@ class SparkleDnsInstrumentedTest {
             } finally { direct.cancel() }
             captureControl("end")
         } finally {
+            stopCauseTrace()
             RecoveryLease.release(app)
             Settings.Global.putString(resolver, PRIVATE_DNS_SPECIFIER, oldHost)
             Settings.Global.putString(resolver, PRIVATE_DNS_MODE, oldMode)

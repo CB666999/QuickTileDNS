@@ -147,7 +147,7 @@ def report(native_control=False, expected_doh=False, expected_dot=False):
     folder = Path("audit")
     metrics = (folder/"metrics.txt").read_text()
     if native_control:
-        summary = ["Native strict DNS control (no VPN started)", *restored_dns(metrics, ("baseline", "client-loss"))]
+        summary = ["Native strict DNS control (no VPN started)", *restored_dns(metrics, ("baseline", "client-loss", "native-repeat-1", "native-repeat-2", "native-repeat-3", "notification-only", "notification-later"))]
         print("\n".join(summary))
         (folder/"probe.md").write_text("\n\n".join(summary) + "\n")
         return
