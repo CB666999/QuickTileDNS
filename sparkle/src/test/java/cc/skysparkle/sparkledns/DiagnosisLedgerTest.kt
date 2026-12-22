@@ -20,6 +20,19 @@ class DiagnosisLedgerTest {
         assertEquals(0L, snapshot.dot.total)
     }
 
+    @Test fun leakTestServfailIsSeparateButRemainsAnActualFailure() {
+        val stats = DiagnosisLedger(0, 10_000, 0)
+        stats.query(1, "DoT", QueryStatus.FAILED, 10, "UPSTREAM", "UNSPECIFIED",
+            EdeReport(EdeStatus.NO_OPT), leakTest = true)
+        stats.query(2, "DoT", QueryStatus.FAILED, 20, "RESOLVER", leakTest = true)
+        val counts = stats.snapshot(3).dot
+        assertEquals(1L, counts.leakTestServfail)
+        assertEquals(1L, counts.otherServfail)
+        assertEquals(1L, counts.resolverFailed)
+        assertEquals(2L, counts.otherFailed)
+        assertEquals(2L, counts.failed)
+    }
+
     @Test fun countsByTransportAndKeepsLocalBlocksSeparateFromErrors() {
         val stats = DiagnosisLedger(100, 1000, 0)
         stats.query(110, "DoT", QueryStatus.OK, 40)

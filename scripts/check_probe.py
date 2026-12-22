@@ -150,7 +150,7 @@ def report(native_control=False, expected_doh=False, expected_dot=False):
         raise ValueError("Emulator workload exceeded 50 mAh")
     summary = ["Ordinary HTTPS with local filtering: OK",
                "IPv4 control exchange OK, no cleartext probe names or IPv6 marker captured",
-               "Scope: known dedicated resolver IPs and hostnames tested; unknown external endpoints can bypass",
+               "Scope: full IPv4 routing and arbitrary IPv4 port 53 interception; known encrypted DNS endpoints tested. Unknown HTTPS DNS endpoints may evade filtering",
                *restored_dns(metrics),
                *((dot_stop_recovery(metrics) + sustained_dot(metrics, os.getenv("QT_QUICK") == "1")) if expected_dot else []),
                *(sustained_dns(metrics) if expected_doh else []),

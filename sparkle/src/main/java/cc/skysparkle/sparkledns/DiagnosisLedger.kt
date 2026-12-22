@@ -5,7 +5,7 @@ internal class DiagnosisLedger(val startedAt: Long, val durationMs: Long, val wa
     data class Event(val offsetMs: Long, val kind: String, val detail: String, val durationMs: Long?)
     data class Counts(val ok: Long = 0, val cached: Long = 0, val blocked: Long = 0, val failed: Long = 0,
         val latencySum: Long = 0, val latencyMax: Int = 0,
-        val dnssecTest: Long = 0, val otherServfail: Long = 0,
+        val dnssecTest: Long = 0, val otherServfail: Long = 0, val leakTestServfail: Long = 0,
         val localFailed: Long = 0, val resolverFailed: Long = 0, val unclassifiedFailed: Long = 0,
         val transportAttemptsFailed: Long = 0, val bootstrapAttemptsFailed: Long = 0, val bootstrapRecoveries: Long = 0, val transportRecoveries: Long = 0) {
         val otherFailed get() = failed - dnssecTest
@@ -45,7 +45,7 @@ internal class DiagnosisLedger(val startedAt: Long, val durationMs: Long, val wa
     // The total and its classification are updated under the same lock.
     // A snapshot/session boundary can never subtract an uncounted test reply.
     @Synchronized fun query(now: Long, protocol: String, status: QueryStatus, latency: Int,
-        failureSource: String? = null, replyCause: String? = null, edeReport: EdeReport? = null) {
+        failureSource: String? = null, replyCause: String? = null, edeReport: EdeReport? = null, leakTest: Boolean = false) {
         if (!accepts(now)) return
         val existing = counts[protocol] ?: return
         val ms = latency.coerceAtLeast(0)
@@ -77,6 +77,7 @@ internal class DiagnosisLedger(val startedAt: Long, val durationMs: Long, val wa
                     latencyMax = maxOf(existing.latencyMax, ms),
                     dnssecTest = existing.dnssecTest + if (test) 1 else 0,
                     otherServfail = existing.otherServfail + if (authenticated && !test) 1 else 0,
+                    leakTestServfail = existing.leakTestServfail + if (authenticated && !test && leakTest) 1 else 0,
                     localFailed = existing.localFailed + if (failureSource == "LOCAL") 1 else 0,
                     resolverFailed = existing.resolverFailed + if (failureSource == "RESOLVER") 1 else 0,
                     unclassifiedFailed = existing.unclassifiedFailed +

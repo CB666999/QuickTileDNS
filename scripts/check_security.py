@@ -70,7 +70,7 @@ for path, terms in {
 check('class OkHttpTransport' not in (dns/'DohClient.kt').read_text(), 'HTTP DNS transport reintroduced')
 # A retry MUST not reuse another idle TLS socket after a failed exchange.
 dot = (dns/'DotTransport.kt').read_text()
-check('exchange(message, timeoutMs, forceFresh = true)' in dot and
+check('exchange(message, timeoutMs, forceFresh = true, avoid = previous)' in dot and
       'exchange(message, timeoutMs, forceFresh = false)' in dot and
       'lane.select(token, forceFresh, adaptiveIdle?.limitMs() ?: baseIdleLimitMs)' in dot and
       'DOT_MAX_IDLE_MS = 10_000L' in dot and
@@ -79,21 +79,28 @@ check('exchange(message, timeoutMs, forceFresh = true)' in dot and
       'idle >= effectiveIdleLimitMs' in dot and
       'if (diagnosticStage == "transport") DotIdlePolicy(idleLimitMs) else null' in dot,
       'DoT retry or idle-connection safety policy changed')
-# Sparkle DNS-only routing is intentional. Do not silently restore the
-# full IPv4 proxy or let non-DNS packets enter its local TCP handler.
+# Require the full IPv4 route and independent forwarding paths. No split
+# routing or apps excluded, DNS/53 only goes to the local resolver.
 service = (dns/'DohVpnService.kt').read_text()
-check(re.findall(r'\.addRoute\(([^\n]*)\)', service) == ['DNS_ADDRESS, 32', 'it, 32'],
-      'Expected only virtual DNS and dedicated IPv4 resolver host routes')
-check('dnsOnlyRoute(links)' in service and 'it.destination.prefixLength == 32' in service and
-      'DnsEgressPolicy.dedicatedResolverRoutes.forEach { builder.addRoute(it, 32) }' in service,
-      'Activation must validate the DNS-only host route')
-check('Ipv4UdpForwarder(' not in service and service.count('Ipv4TcpForwarder(') == 1,
-      'Ordinary Internet forwarding reintroduced')
-check('datagram.dstIp == DNS_IPV4' in service and 'segment.dst == DNS_IPV4' in service and
-      'if (segment.dport == 53) dnsTcp.forward(segment)' in service,
-      'Virtual DNS destination or TCP DNS port guard missing')
-check('allowFamily(OsConstants.AF_INET6)' not in service,
-      'IPv6 family enabled in the DNS-only VPN')
+check(re.findall(r'\.addRoute\(([^\n]*)\)', service) == ['DNS_ADDRESS, 32', '"0.0.0.0", 0'],
+      'Expected virtual DNS and full IPv4 default route')
+check('fullIpv4Route(links)' in service and 'it.isDefaultRoute' in service and
+      'it.destination.address is java.net.Inet4Address' in service,
+      'Activation must validate full IPv4 route')
+check('Ipv4UdpForwarder(protectUdp' in service and service.count('Ipv4TcpForwarder(') == 2,
+      'Independent TCP DNS and ordinary IPv4 forwards missing')
+check('datagram.dstPort == 53 && datagram.payload.isNotEmpty()) dispatch(datagram)' in service and
+      'if (segment.dport == 53) resolver.dnsTcp.forward(segment)' in service and
+      'DnsEgressPolicy.blockUdp(datagram.dstIp, datagram.dstPort)' in service,
+      'Local DNS/egress guard missing')
+check('allowFamily(OsConstants.AF_INET6)' not in service and
+      'addDisallowedApplication(' not in service and 'addAllowedApplication(' not in service and
+      'allowBypass(' not in service, 'IPv6 or split-routing bypass enabled')
+tcp = (dns/'Ipv4TcpForwarder.kt').read_text()
+udp = (dns/'Ipv4UdpForwarder.kt').read_text()
+check('if (!protect(socket))' in tcp and 'DnsEgressPolicy.blockTcp' in tcp and
+      'if (!protect(created))' in udp and 'packet.dstPort == 53' in udp and
+      'DnsEgressPolicy.blockUdp' in udp, 'Protected IPv4 socket / egress policy missing')
 
 if errors:
     raise SystemExit('\n'.join(errors))
