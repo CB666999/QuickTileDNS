@@ -42,6 +42,52 @@ class ServfailDiagnosisTest {
             servfailCause("expiredsig.test.dnscheck.tools", answer(23)))
     }
 
+    @Test fun allReportedCodesAndAbsentOptionsAreDistinguished() {
+        val report = servfailEdeReport(answer(23, 7, 23, 0, 31, 60000))
+        assertEquals(EdeStatus.PRESENT, report.status)
+        assertEquals(listOf(23, 7, 0, 31, 60000), report.codes)
+        assertEquals(7, report.primary)
+        assertEquals("EDE_23:NETWORK_ERROR", edeLabel(23))
+        assertEquals("EDE_31:RATE_LIMITED", edeLabel(31))
+        assertEquals("EDE_60000:PRIVATE_USE", edeLabel(60000))
+        assertEquals("EDE_999:UNKNOWN", edeLabel(999))
+        assertEquals(EdeStatus.NO_OPT, servfailEdeReport(answer()).status)
+        val emptyOpt = answer(6).copyOf(answer(6).size - 6).apply { put16(this, size - 2, 0) }
+        assertEquals(EdeStatus.OPT_WITHOUT_EDE, servfailEdeReport(emptyOpt).status)
+        val truncated = answer(6).apply { this[2] = (this[2].toInt() or 2).toByte() }
+        assertEquals(EdeStatus.TRUNCATED, servfailEdeReport(truncated).status)
+        assertEquals(EdeStatus.MALFORMED, servfailEdeReport(answer(6).copyOf(answer(6).size - 1)).status)
+        assertEquals(EdeStatus.PRESENT, servfailEdeReport(answer(0)).status)
+        val withText = (answer(23) + "private.example".toByteArray()).apply {
+            val oldSize = answer(23).size
+            val extra = size - oldSize
+            put16(this, oldSize - 8, 6 + extra) // OPT RDLENGTH
+            put16(this, oldSize - 4, 2 + extra) // EDE OPTION-LENGTH
+        }
+        assertEquals(listOf(23), servfailEdeReport(withText).codes)
+        assertFalse(servfailEdeReport(withText).toString().contains("private.example"))
+    }
+
+    @Test fun perCodeStatisticsSeparateSourcesAndNeverChangeDnsCounts() {
+        val ledger = DiagnosisLedger(0, 1000, 0)
+        val report = servfailEdeReport(answer(23, 6, 23))
+        for (source in listOf("UPSTREAM", "CACHE", "COALESCED")) {
+            ledger.query(10, "DoT", QueryStatus.FAILED, 0, source, servfailCause("example.org", report), report)
+        }
+        val absent = servfailEdeReport(answer())
+        ledger.query(11, "DoT", QueryStatus.FAILED, 0, "UPSTREAM", servfailCause("example.org", absent), absent)
+        ledger.query(12, "DoT", QueryStatus.FAILED, 0, "LOCAL", "UNSPECIFIED", report)
+        val snapshot = ledger.snapshot(20)
+        assertEquals(5L, snapshot.dot.failed)
+        assertEquals(4L, snapshot.dot.otherServfail)
+        assertEquals(1L, snapshot.dot.localFailed)
+        assertEquals(4L, snapshot.servfailEdeStatus.values.sum())
+        assertEquals(6L, snapshot.servfailEdeCodes.values.sum())
+        assertEquals(1L, snapshot.servfailEdeCodes["DoT:UPSTREAM:EDE_23:NETWORK_ERROR"])
+        assertEquals(1L, snapshot.servfailEdeCodes["DoT:CACHE:EDE_6:DNSSEC_BOGUS"])
+        assertEquals(1L, snapshot.servfailEdeStatus["DoT:UPSTREAM:NO_OPT"])
+    }
+
     @Test fun malformedOptionsCannotBeMistakenForDnssecErrors() {
         val valid = answer(6)
         for (size in 0 until valid.size) assertNull(servfailEde(valid.copyOf(size)))

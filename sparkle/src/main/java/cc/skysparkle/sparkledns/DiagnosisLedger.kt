@@ -16,13 +16,16 @@ internal class DiagnosisLedger(val startedAt: Long, val durationMs: Long, val wa
         val dropped: Long, val probeOk: Long, val probeFailed: Long, val probeSkipped: Long,
         val firstBattery: Int?, val lastBattery: Int?, val longestFailure: Long, val failureOpen: Boolean,
         val samples: Long, val maxSampleGap: Long, val details: Map<String, Long>,
-        val servfailReplies: Map<String, Long>)
+        val servfailReplies: Map<String, Long>,
+        val servfailEdeStatus: Map<String, Long>, val servfailEdeCodes: Map<String, Long>)
 
     private val counts = mutableMapOf("DoT" to Counts(), "DoH" to Counts())
     private val events = ArrayDeque<Event>()
     private val details = linkedMapOf<String, Long>()
     // Fixed source and cause labels, independent of the general detail cap.
     private val servfailReplies = linkedMapOf<String, Long>()
+    private val servfailEdeStatus = linkedMapOf<String, Long>()
+    private val servfailEdeCodes = linkedMapOf<String, Long>()
     private var dropped = 0L
     private var probeOk = 0L
     private var probeFailed = 0L
@@ -42,7 +45,7 @@ internal class DiagnosisLedger(val startedAt: Long, val durationMs: Long, val wa
     // The total and its classification are updated under the same lock.
     // A snapshot/session boundary can never subtract an uncounted test reply.
     @Synchronized fun query(now: Long, protocol: String, status: QueryStatus, latency: Int,
-        failureSource: String? = null, replyCause: String? = null) {
+        failureSource: String? = null, replyCause: String? = null, edeReport: EdeReport? = null) {
         if (!accepts(now)) return
         val existing = counts[protocol] ?: return
         val ms = latency.coerceAtLeast(0)
@@ -55,6 +58,20 @@ internal class DiagnosisLedger(val startedAt: Long, val durationMs: Long, val wa
                 if (authenticated) {
                     val key = "$protocol:$failureSource:$replyCause"
                     servfailReplies[key] = (servfailReplies[key] ?: 0L) + 1
+                    edeReport?.let { report ->
+                        val statusKey = "$protocol:$failureSource:${report.status.name}"
+                        servfailEdeStatus[statusKey] = (servfailEdeStatus[statusKey] ?: 0L) + 1
+                        // Independent per-code statistics. Multi-code replies can
+                        // contribute to multiple buckets but never inflate failures.
+                        for (code in report.codes.distinct()) {
+                            val label = "$protocol:$failureSource:${edeLabel(code)}"
+                            // Always retain registered codes; bound unknown/private
+                            // codes so hostile responses cannot grow the report.
+                            val bucket = if (code in 0..35 || label in servfailEdeCodes ||
+                                servfailEdeCodes.size < 512) label else "$protocol:$failureSource:EDE_OVERFLOW"
+                            servfailEdeCodes[bucket] = (servfailEdeCodes[bucket] ?: 0L) + 1
+                        }
+                    }
                 }
                 existing.copy(failed = existing.failed + 1, latencySum = existing.latencySum + ms,
                     latencyMax = maxOf(existing.latencyMax, ms),
@@ -154,6 +171,7 @@ internal class DiagnosisLedger(val startedAt: Long, val durationMs: Long, val wa
         val openSpan = failureSince?.let { (startedAt + elapsed - it).coerceAtLeast(0) } ?: 0L
         return Snapshot(elapsed, counts.getValue("DoT"), counts.getValue("DoH"), events.toList(),
             dropped, probeOk, probeFailed, probeSkipped, firstBattery, lastBattery,
-            maxOf(longestFailure, openSpan), failureSince != null, samples, maxSampleGap, details.toMap(), servfailReplies.toMap())
+            maxOf(longestFailure, openSpan), failureSince != null, samples, maxSampleGap, details.toMap(), servfailReplies.toMap(),
+            servfailEdeStatus.toMap(), servfailEdeCodes.toMap())
     }
 }

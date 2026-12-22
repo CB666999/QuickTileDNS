@@ -154,12 +154,13 @@ object DnsDiagnosis {
         failureSource: String? = null, authenticatedResponse: ByteArray? = null) {
         session?.let {
             val time = now()
-            val replyCause = if (status == QueryStatus.FAILED &&
+            val edeReport = if (status == QueryStatus.FAILED &&
                 failureSource in setOf("UPSTREAM", "CACHE", "COALESCED") &&
                 authenticatedResponse != null && DnsMessage.isResponse(authenticatedResponse) &&
                 DnsMessage.rcode(authenticatedResponse) == DnsMessage.RCODE_SERVFAIL)
-                servfailCause(question?.name.orEmpty(), authenticatedResponse) else null
-            it.query(time, protocol, status, latency, failureSource, replyCause)
+                servfailEdeReport(authenticatedResponse) else null
+            val replyCause = edeReport?.let { report -> servfailCause(question?.name.orEmpty(), report) }
+            it.query(time, protocol, status, latency, failureSource, replyCause, edeReport)
             // Opt-in diagnostic only. Store fixed service labels, never the
             // actual full host, browsing history, profile or user identifier.
             if (status == QueryStatus.FAILED && question != null) {
@@ -236,7 +237,7 @@ object DnsDiagnosis {
             events.put(JSONObject().put("offset_ms", it.offsetMs).put("kind", it.kind)
                 .put("detail", it.detail).put("duration_ms", it.durationMs ?: JSONObject.NULL))
         }
-        return JSONObject().put("schema", 2).put("app_version", "2.7.2")
+        return JSONObject().put("schema", 2).put("app_version", "2.7.3")
             .put("state", status).put("complete", status == "completed")
             .put("started_epoch_ms", ledger.wallStart).put("planned_ms", ledger.durationMs).put("elapsed_ms", data.elapsed)
             .put("dot", counts(data.dot)).put("doh", counts(data.doh))
@@ -246,9 +247,11 @@ object DnsDiagnosis {
             .put("battery_start_percent", data.firstBattery ?: JSONObject.NULL).put("battery_last_percent", data.lastBattery ?: JSONObject.NULL)
             .put("environment_samples", data.samples).put("max_sample_gap_ms", data.maxSampleGap)
             .put("events_dropped", data.dropped).put("details", JSONObject(data.details))
-            .put("servfail_replies", JSONObject(data.servfailReplies)).put("events", events)
+            .put("servfail_replies", JSONObject(data.servfailReplies))
+            .put("servfail_ede_status", JSONObject(data.servfailEdeStatus))
+            .put("servfail_ede_codes", JSONObject(data.servfailEdeCodes)).put("events", events)
             .put("bootstrap_endpoint_legend", "QUAD9_1=9.9.9.9; QUAD9_2=149.112.112.112; UNKNOWN=no selected endpoint. DEADLINE_CANCELLED means the local deadline callback retired the active lease; it does not prove why the peer was slow.")
-            .put("limitations", "VPN resolver observations, not independent leak/IPv6 proof. Native DNS measured only during existing revalidation. Probe tests encrypted upstream, not complete Android DNS path. Android may suspend monitoring. Battery is whole-device charge. Resolver timing includes local queue wait; details distinguish local errors and transport phases. Failed counts include actual negative SERVFAIL replies, including intentional DNSSEC tests; servfail_replies separates upstream, cached and coalesced replies by test intent and reported EDE reason. No EDE means the precise cause is unknown. The raw failed count is preserved: failed = failed_dnssec_test + failed_other. The latter includes other SERVFAIL, local, resolver and unclassified failures. Transport and bootstrap attempt failures are independent observations (a retry may have succeeded), not additional failed queries. Transport recoveries count validated replies within the deadline, including authenticated negative DNS replies; DNS outcome counters remain independent.").toString(2)
+            .put("limitations", "VPN resolver observations, not independent leak/IPv6 proof. Native DNS measured only during existing revalidation. Probe tests encrypted upstream, not complete Android DNS path. Android may suspend monitoring. Battery is whole-device charge. Resolver timing includes local queue wait; details distinguish local errors and transport phases. Failed counts include actual negative SERVFAIL replies, including intentional DNSSEC tests; servfail_replies separates upstream, cached and coalesced replies by test intent and reported EDE reason. No EDE means the precise cause is unknown. servfail_ede_status distinguishes missing OPT, OPT without EDE, malformed and truncated replies. servfail_ede_codes counts each distinct reported numeric code per response and source, not additional DNS failures; unknown/private codes are bounded. EDE is the provider's report, not independent proof, and provider extra text is omitted for privacy. The raw failed count is preserved: failed = failed_dnssec_test + failed_other. The latter includes other SERVFAIL, local, resolver and unclassified failures. Transport and bootstrap attempt failures are independent observations (a retry may have succeeded), not additional failed queries. Transport recoveries count validated replies within the deadline, including authenticated negative DNS replies; DNS outcome counters remain independent.").toString(2)
     }
 
     /** TXT export is a readable summary followed by the same chronological evidence as JSON. */
@@ -259,7 +262,7 @@ object DnsDiagnosis {
             for (key in listOf("state", "planned_ms", "elapsed_ms", "dot", "doh", "encrypted_probes_ok",
                 "encrypted_probes_failed", "encrypted_probes_skipped", "longest_observed_resolver_failure_ms",
                 "resolver_failure_open", "battery_start_percent", "battery_last_percent", "environment_samples",
-                "max_sample_gap_ms", "events_dropped", "details", "servfail_replies", "bootstrap_endpoint_legend", "limitations")) appendLine("$key: ${r.opt(key)}")
+                "max_sample_gap_ms", "events_dropped", "details", "servfail_replies", "servfail_ede_status", "servfail_ede_codes", "bootstrap_endpoint_legend", "limitations")) appendLine("$key: ${r.opt(key)}")
             r.optJSONObject("dot")?.takeIf { it.has("failed_dnssec_test") }?.let { c ->
                 appendLine("DoT – Fehlerübersicht:")
                 appendLine("  DNSSEC-Testablehnungen: ${c.optLong("failed_dnssec_test")}")
