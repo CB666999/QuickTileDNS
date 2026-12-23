@@ -162,6 +162,10 @@ class DohVpnService : VpnService() {
         val routeConflict: StateFlow<Boolean> = _routeConflict
         var onReady: (String) -> Boolean = { false }
         var requestId: () -> String? = { null }
+        // Android "Always-on VPN" start without an app request: the app module
+        // records a request from the saved configuration (no second service
+        // start) and returns true when the tunnel may open.
+        var alwaysOnStart: () -> Boolean = { false }
         var beforeReconnect: (String?) -> Boolean = { false }
         var onStopping: (String?) -> Boolean = { false }
         var onReleased: (String?) -> Unit = {}
@@ -322,7 +326,14 @@ class DohVpnService : VpnService() {
             return START_NOT_STICKY
         }
         // A cancelled or stale Android restart must never open an unsolicited tunnel.
-        val requestedId = requestId()
+        // Only the system's Always-on VPN start may create a request here, from
+        // the saved configuration; in lockdown nothing passes until it is up.
+        var requestedId = requestId()
+        if (requestedId == null && intent?.action == VpnService.SERVICE_INTERFACE) {
+            val claimed = runCatching { alwaysOnStart() }.getOrDefault(false)
+            DnsDiagnosis.route(if (claimed) "always-on-start" else "always-on-refused")
+            if (claimed) requestedId = requestId()
+        }
         if (requestedId == null) {
             stopSession()
             stopSelf(startId)

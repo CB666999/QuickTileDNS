@@ -44,18 +44,26 @@ internal object SparkleBridge {
     }
 
     fun resumeAfterBoot(context: Context) {
+        if (!Prefs(context).boot) return
+        resumeSaved(context, launch = true)
+    }
+
+    /**
+     * Android started the VPN as "Always-on VPN" (boot, crash, update). Record a
+     * request from the saved configuration without starting the service again;
+     * the calling service opens the tunnel itself. False keeps it closed.
+     */
+    fun claimAlwaysOn(context: Context): Boolean = resumeSaved(context, launch = false)
+
+    private fun resumeSaved(context: Context, launch: Boolean): Boolean {
         val config = Prefs(context)
-        if (!config.boot || !enabled(context)) return
-        if (config.selectedDohId() != null) {
-            startIndependent(context)
-            return
-        }
-        if (mode(context) != DNS_MODE_ON) return
-        val name = host(context) ?: return
-        if (Prefs(context).provider(name) == null) return
-        if (android.net.VpnService.prepare(context) == null && !VpnDetectionUtils.isVpnActive(context)) {
-            start(context, name)
-        }
+        if (!enabled(context)) return false
+        if (config.selectedDohId() != null) return startIndependent(context, launch)
+        if (mode(context) != DNS_MODE_ON) return false
+        val name = host(context) ?: return false
+        if (Prefs(context).provider(name) == null) return false
+        if (android.net.VpnService.prepare(context) != null || VpnDetectionUtils.isVpnActive(context)) return false
+        return start(context, name, launch)
     }
 
     fun profile(host: String) = cc.skysparkle.sparkledns.ResolverCatalog.profile(host)
@@ -627,7 +635,7 @@ internal object SparkleBridge {
     }
 
     /** Start a selected DoH profile even if Android has no native strict hostname. */
-    @Synchronized fun startIndependent(context: Context): Boolean {
+    @Synchronized fun startIndependent(context: Context, launch: Boolean = true): Boolean {
         if (stopRequested || !enabled(context)) return false
         val config = Prefs(context)
         val provider = config.selectedDohProvider() ?: return false
@@ -646,14 +654,14 @@ internal object SparkleBridge {
                         .putString("standaloneMode", nativeMode).putString("requestId", id)
                         .putString("requestDohId", profileId).putString("requestDohUrl", provider.url)
                 }) return@runCatching false
-            context.startForegroundService(Intent(context, DohVpnService::class.java)
+            !launch || context.startForegroundService(Intent(context, DohVpnService::class.java)
                 .setAction(DohVpnService.ACTION_START)) != null
         }.getOrDefault(false)
         if (!started) stop(context)
         return started
     }
 
-    @Synchronized fun start(context: Context, hostname: String): Boolean {
+    @Synchronized fun start(context: Context, hostname: String, launch: Boolean = true): Boolean {
         if (stopRequested) return false
         val config = Prefs(context)
         val provider = config.filterProvider(hostname) ?: return false
@@ -677,7 +685,7 @@ internal object SparkleBridge {
                         .putString("requestDohId", config.selectedDohId())
                         .putString("requestDohUrl", provider.url)
                 }) return@runCatching false
-            context.startForegroundService(Intent(context, DohVpnService::class.java)
+            !launch || context.startForegroundService(Intent(context, DohVpnService::class.java)
                 .setAction(DohVpnService.ACTION_START)) != null
         }.getOrDefault(false)
         if (!started) stop(context)

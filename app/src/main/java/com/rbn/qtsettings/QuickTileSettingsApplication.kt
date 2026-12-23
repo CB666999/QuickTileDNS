@@ -23,6 +23,7 @@ class QuickTileSettingsApplication : Application() {
         SparkleBridge.recoverAtLaunch(this)
         DohVpnService.strictStillSelected = { SparkleBridge.strictStillSelected(this) }
         DohVpnService.requestId = { SparkleBridge.activeRequestId(this) }
+        DohVpnService.alwaysOnStart = { SparkleBridge.claimAlwaysOn(this) }
         DohVpnService.onReady = { SparkleBridge.connected(this, it, requireLease = true) }
         DohVpnService.beforeReconnect = { id ->
             synchronized(SparkleBridge) {

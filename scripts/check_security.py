@@ -90,6 +90,11 @@ check('exchange(message, timeoutMs, forceFresh = true, avoid = previous)' in dot
 # routing or apps excluded, DNS/53 only goes to the local resolver.
 service = (dns/'DohVpnService.kt').read_text()
 check('setMetered(false)' not in service, 'VPN must not report mobile data as unmetered')
+# Always-on VPN: only the system start (BIND_VPN_SERVICE, not exported) may record a
+# request from the saved configuration; any other start without a request stays closed.
+check('if (requestedId == null && intent?.action == VpnService.SERVICE_INTERFACE) {' in service and
+      'android:exported="false" android:foregroundServiceType="systemExempted" android:permission="android.permission.BIND_VPN_SERVICE"' in
+      (sparkle / 'AndroidManifest.xml').read_text(), 'Always-on start must be limited to the system VPN binding')
 check(re.findall(r'\.addRoute\(([^\n]*)\)', service) == ['DNS_ADDRESS, 32', '"0.0.0.0", 0'],
       'Expected virtual DNS and full IPv4 default route')
 check('fullIpv4Route(links)' in service and 'it.isDefaultRoute' in service and
