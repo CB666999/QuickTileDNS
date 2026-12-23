@@ -75,7 +75,7 @@ private const val ALERT_CHANNEL_ID = "vpn_alerts"
 private const val ALERT_NOTIFICATION_ID = 2
 /** Bounded stop reason for the diagnosis report; unknown senders stay UNKNOWN. */
 internal fun stopReasonLabel(raw: String?): String =
-    raw?.takeIf { it.length <= 24 && it.all { c -> c.isUpperCase() || c == '_' } } ?: "UNKNOWN"
+    raw?.takeIf { it.length in 1..24 && it.all { c -> c in 'A'..'Z' || c == '_' } } ?: "UNKNOWN"
 
 /** The emergency DoH path for a DoT resolver, as configured on the filter settings page. */
 internal fun dohFallbackFor(context: android.content.Context, provider: DohProvider): DohProvider? {
