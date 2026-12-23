@@ -725,7 +725,9 @@ class DohVpnService : VpnService() {
             // IPv6 is intentionally not enabled. Protected IPv4 sockets exit
             // over the physical network; all unprotected IPv4 enters the TUN.
             .allowFamily(OsConstants.AF_INET)
-        builder.setMetered(false)
+        // Metered follows the underlying physical network (Android 10+ default).
+        // Forcing unmetered made mobile data look like Wi-Fi, so "Wi-Fi only"
+        // downloads and backups could use the mobile data plan.
 
         // The new interface replaces the old one in place, so DNS never leaks during a server switch
         val tun = runCatching { builder.establish() }.onFailure { Log.e(TAG, "Cannot establish the VPN", it) }.getOrNull()

@@ -89,6 +89,7 @@ check('exchange(message, timeoutMs, forceFresh = true, avoid = previous)' in dot
 # Require the full IPv4 route and independent forwarding paths. No split
 # routing or apps excluded, DNS/53 only goes to the local resolver.
 service = (dns/'DohVpnService.kt').read_text()
+check('setMetered(false)' not in service, 'VPN must not report mobile data as unmetered')
 check(re.findall(r'\.addRoute\(([^\n]*)\)', service) == ['DNS_ADDRESS, 32', '"0.0.0.0", 0'],
       'Expected virtual DNS and full IPv4 default route')
 check('fullIpv4Route(links)' in service and 'it.isDefaultRoute' in service and
