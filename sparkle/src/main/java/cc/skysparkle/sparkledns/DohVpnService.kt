@@ -73,9 +73,20 @@ private const val NOTIFICATION_ID = 1
 // Separate channel with normal importance: losing protection must not go unnoticed
 private const val ALERT_CHANNEL_ID = "vpn_alerts"
 private const val ALERT_NOTIFICATION_ID = 2
+/** The emergency DoH path for a DoT resolver, as configured on the filter settings page. */
+internal fun dohFallbackFor(context: android.content.Context, provider: DohProvider): DohProvider? {
+    val prefs = Prefs(context)
+    return if (provider.isDot && prefs.dohFallback) DohFallbackPlan.provider(provider.name, prefs.dohFallbackUrl) else null
+}
+
 // Local failures that happen before or without the filter check never serve stale answers.
 private val NO_STALE_REASONS = setOf("INVALID_QUERY", "FILTER_UNAVAILABLE", "LOCAL_QUEUE_FULL")
 private const val STALE_CLIENT_TIMEOUT_MS = 1800L
+// DoH emergency path: first try while DoT is known down, short try after the
+// stale timer, and no attempt with too little time left for a TLS handshake.
+private const val DOH_FALLBACK_FIRST_MS = 2500L
+private const val DOH_FALLBACK_AFTER_STALE_MS = 1000L
+private const val DOH_FALLBACK_MIN_MS = 400L
 private const val MAX_BAD_PACKETS = 100
 private const val READER_JOIN_MS = 1000L
 // Bounded propagation interval, not a validation wait. No delay on revoke/failure.
@@ -220,7 +231,7 @@ class DohVpnService : VpnService() {
                 LivePreparation(vpn, reader, old, route)
             } ?: return LiveResolverSwitch.UNSUPPORTED
 
-            val client = DohClient(prepared.vpn, candidate) { socket ->
+            val client = DohClient(prepared.vpn, candidate, dohFallbackFor(prepared.vpn, candidate)) { socket ->
                 service === prepared.vpn && prepared.vpn.session === prepared.reader &&
                     requestId() == id && prepared.vpn.protect(socket)
             }
@@ -719,7 +730,7 @@ class DohVpnService : VpnService() {
         }
 
         val next = try {
-            Session(tun, provider, DohClient(this, provider) { socket -> protect(socket) },
+            Session(tun, provider, DohClient(this, provider, dohFallbackFor(this, provider)) { socket -> protect(socket) },
                 { socket -> protect(socket) }, { socket -> protect(socket) }, ::onSessionFailed) { source, generation, ok, reason ->
                 mainHandler.post {
                     if (source === session && active.value == generation.provider && source.healthIsCurrent(generation, ok, reason)) {
@@ -994,6 +1005,7 @@ private class Session(
         val serverFailureProbe = ServerFailureProbeLimiter()
         val staleRefreshPool = createStaleRefreshExecutor()
         val staleRefresh = StaleRefresher(staleRefreshPool)
+        val dohFallback = DohFallbackState(SystemClock::elapsedRealtime)
         val pendingUdp = DnsInflight<PendingUdp>()
         val healthy = OrderedResolverHealth<DnsHealth>()
         val probeGate = ResolverProbeGate()
@@ -1108,6 +1120,8 @@ private class Session(
         reason: DnsFailure? = null, forceReport: Boolean = false) {
         val state = DnsHealth(ok, reason)
         if (!current(generation)) return
+        // Any authenticated DoT answer ends the DoH emergency path at once.
+        if (ok) generation.dohFallback.dotWorks()
         val change = generation.healthy.publish(ticket, state)
         if (change == OrderedResolverHealth.Change.STALE) return
         if (change == OrderedResolverHealth.Change.CHANGED || forceReport) report(this, generation, ok, reason)
@@ -1409,6 +1423,35 @@ private class Session(
         }
     }
 
+    /** Same resolver over DoH after a DoT failure; null when off, failed or outdated. */
+    private fun viaDohFallback(generation: ResolverGeneration, message: ByteArray, queued: Long,
+        budgetMs: Long, replyOrigin: (DnsReplyOrigin) -> Unit): ByteArray? {
+        if (!generation.client.hasFallback || budgetMs < DOH_FALLBACK_MIN_MS || !current(generation)) return null
+        val protocol = generation.provider.protocolName
+        val started = SystemClock.elapsedRealtime()
+        val answer = try {
+            generation.client.queryFallback(message, budgetMs)
+        } catch (failure: Exception) {
+            DnsDiagnosis.detail(protocol, "doh-fallback", "FAILED:" + failureReason(failure).name,
+                SystemClock.elapsedRealtime() - started)
+            return null
+        }
+        if (!current(generation)) return null
+        if (DnsMessage.rcode(answer) == DnsMessage.RCODE_SERVFAIL) {
+            DnsDiagnosis.detail(protocol, "doh-fallback", "SERVFAIL", SystemClock.elapsedRealtime() - started)
+            return null
+        }
+        generation.dohFallback.dotFailedDohWorked()
+        generation.serverFailures.remove(message)
+        generation.cache.put(message, answer)
+        replyOrigin(DnsReplyOrigin.AUTHENTICATED)
+        DnsDiagnosis.detail(protocol, "doh-fallback", "OK", SystemClock.elapsedRealtime() - started)
+        QueryLog.record(DnsMessage.question(message), QueryStatus.OK,
+            (SystemClock.elapsedRealtime() - queued).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), -1,
+            DnsMessage.rcode(answer), generation.provider.name, "DoH")
+        return DnsMessage.withId(answer, message)
+    }
+
     /** RFC 8767: the last authenticated answer, with a 30 s TTL, beats SERVFAIL. */
     private fun staleAnswer(generation: ResolverGeneration, message: ByteArray,
         queued: Long, reason: String): ByteArray? {
@@ -1477,10 +1520,15 @@ private class Session(
         val protocol = generation.provider.protocolName
         val start = SystemClock.elapsedRealtime()
         val queueMs = (start - queued).coerceAtLeast(0)
-        val budget = remainingDohBudget(queued, start)
-        if (budget == 0L) return localFailure(generation, message, queued, "QUEUE_DEADLINE")
+        val queueBudget = remainingDohBudget(queued, start)
+        if (queueBudget == 0L) return localFailure(generation, message, queued, "QUEUE_DEADLINE")
         if (!current(generation)) return null
         if (queueMs >= 100) DnsDiagnosis.detail(protocol, "local-dns", "QUEUED", queueMs)
+        // While DoT is known to fail, ask the same resolver over DoH first.
+        if (generation.dohFallback.active())
+            viaDohFallback(generation, message, queued, minOf(queueBudget, DOH_FALLBACK_FIRST_MS), replyOrigin)?.let { return it }
+        val budget = remainingDohBudget(queued, SystemClock.elapsedRealtime())
+        if (budget == 0L) return localFailure(generation, message, queued, "QUEUE_DEADLINE")
         val ticket = generation.healthy.begin()
         var status = QueryStatus.OK
         var failureSource: String? = null
@@ -1525,6 +1573,10 @@ private class Session(
             if (!shortened) health(generation, ticket, false, reason)
             // RFC 8767: keep resolving in the background after the 1.8 s timer.
             if (shortened) refreshStale(generation, message)
+            // DoT failed: the same resolver over DoH, briefly when a stale answer exists.
+            val left = remainingDohBudget(queued, SystemClock.elapsedRealtime())
+            viaDohFallback(generation, message, queued,
+                if (shortened) minOf(left, DOH_FALLBACK_AFTER_STALE_MS) else left, replyOrigin)?.let { return it }
             // Followers fall back to the same stale answer via localFailure.
             staleAnswer(generation, message, queued, "RESOLVER")?.let { return it }
             replyOrigin(DnsReplyOrigin.RESOLVER_FAILURE)

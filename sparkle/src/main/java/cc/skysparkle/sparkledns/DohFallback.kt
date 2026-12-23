@@ -1,0 +1,131 @@
+package cc.skysparkle.sparkledns
+
+import java.io.IOException
+import java.net.InetAddress
+import java.net.Proxy
+import java.net.Socket
+import java.net.UnknownHostException
+import java.util.concurrent.TimeUnit
+import okhttp3.ConnectionPool
+import okhttp3.Dns
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+
+/**
+ * Emergency path while the selected DNS-over-TLS resolver closes or ignores
+ * every connection: the same resolver over DNS-over-HTTPS (RFC 8484). The
+ * primary transport stays DoT; this path is only used after a DoT failure,
+ * stays encrypted and authenticated, and never falls back to plain DNS.
+ */
+object DohFallbackPlan {
+    private const val LABEL = "DoH-Notfallweg"
+
+    /**
+     * [ownUrl] wins when it is a valid HTTPS URL. Otherwise the documented
+     * DoH endpoint of the same resolver, or the RFC 8484 default path on the
+     * same host for resolvers that are not in the catalog.
+     */
+    fun provider(dotHost: String, ownUrl: String = ""): DohProvider? {
+        val own = ownUrl.trim()
+        if (own.isNotEmpty()) validOwn(own)?.let { return it }
+        if (!ResolverCatalog.valid(dotHost)) return null
+        ResolverCatalog.standard(dotHost)?.let { return it }
+        val host = ResolverCatalog.key(dotHost)
+        return DohProvider("fallback:$host", host, "https://$host/dns-query")
+    }
+
+    fun validOwn(url: String): DohProvider? =
+        ResolverCatalog.independent(CustomServer("fallback", url.trim(), "", label = LABEL))
+            ?.takeIf { it.url.toHttpUrlOrNull()?.port == 443 }
+}
+
+private val DNS_MESSAGE = "application/dns-message".toMediaType()
+private const val DOH_MAX_RESPONSE = 65_535L
+
+/** RFC 8484 POST over sockets that bypass the VPN, with the system trust store. */
+internal class DohHttpsTransport(
+    private val provider: DohProvider,
+    protect: (Socket) -> Boolean,
+    private val resolveHost: (String, Long) -> List<InetAddress>,
+) {
+    private val host = requireNotNull(provider.url.toHttpUrlOrNull()?.takeIf { it.isHttps }) {
+        "DoH fallback requires an HTTPS URL"
+    }.host
+    private val literal = provider.bootstrap.mapNotNull { ip -> literalIpv4(ip) }
+    private val pool = ConnectionPool(2, 30, TimeUnit.SECONDS)
+    private val client: OkHttpClient = Http.client.newBuilder()
+        .proxy(Proxy.NO_PROXY)
+        .socketFactory(ProtectedSocketFactory(protect))
+        .dns(object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                if (!hostname.equals(host, ignoreCase = true)) throw UnknownHostException("Only the DoH host")
+                if (literal.isNotEmpty()) return literal
+                return resolveHost(hostname, 2_500L).filter { it.address.size == 4 }
+                    .ifEmpty { throw UnknownHostException("No IPv4 address for DoH host") }
+            }
+        })
+        .connectionPool(pool)
+        .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .retryOnConnectionFailure(false)
+        .cache(null)
+        .build()
+
+    fun query(message: ByteArray, budgetMs: Long): ByteArray {
+        if (budgetMs <= 0) throw java.net.SocketTimeoutException("No DoH budget left")
+        val request = Request.Builder().url(provider.url)
+            .header("Accept", "application/dns-message")
+            .post(message.toRequestBody(DNS_MESSAGE))
+            .build()
+        val call = client.newCall(request)
+        call.timeout().timeout(budgetMs, TimeUnit.MILLISECONDS)
+        call.execute().use { response ->
+            if (response.code != 200) throw DohResponseException("DoH HTTP ${response.code}")
+            val type = response.header("Content-Type")?.substringBefore(';')?.trim()
+            if (!type.equals("application/dns-message", ignoreCase = true))
+                throw DohResponseException("DoH content type")
+            val source = response.body.source()
+            if (source.request(DOH_MAX_RESPONSE + 1)) throw DohResponseException("DoH response too large")
+            return validDohAnswer(message, source.readByteArray())
+        }
+    }
+
+    fun close() {
+        pool.evictAll()
+    }
+
+    private fun literalIpv4(ip: String): InetAddress? {
+        val parts = ip.split('.')
+        if (parts.size != 4) return null
+        val bytes = parts.map { it.toIntOrNull()?.takeIf { n -> n in 0..255 } ?: return null }
+        return InetAddress.getByAddress(host, ByteArray(4) { bytes[it].toByte() })
+    }
+}
+
+/** The answer must be a DNS response to exactly this question. */
+internal fun validDohAnswer(query: ByteArray, body: ByteArray): ByteArray {
+    if (body.size < 12 || !DnsMessage.isResponse(body) || query.size < 12 ||
+        DnsMessage.question(body) != DnsMessage.question(query)) throw DohResponseException("Invalid DoH DNS response")
+    return DnsMessage.withId(body, query)
+}
+
+/**
+ * While DoT is failing, ask DoH first for [activeMs], so apps do not wait for
+ * the dead DoT path on every lookup. A successful DoT answer ends it at once;
+ * otherwise DoT is tried again when the window ends.
+ */
+internal class DohFallbackState(
+    private val clock: () -> Long,
+    private val activeMs: Long = 60_000L,
+) {
+    @Volatile private var until = 0L
+
+    fun active(): Boolean = clock() < until
+    fun dotFailedDohWorked() { until = clock() + activeMs }
+    fun dotWorks() { until = 0L }
+}

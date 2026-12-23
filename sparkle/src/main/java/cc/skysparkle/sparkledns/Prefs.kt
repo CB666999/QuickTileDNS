@@ -128,7 +128,19 @@ class Prefs(context: Context) {
         return server ?: DohProvider("unset", "DNS", "")
     }
 
+    /** DoH to the same resolver while DoT fails. On unless switched off. */
+    var dohFallback: Boolean
+        get() = sp.getBoolean(KEY_DOH_FALLBACK, true)
+        set(value) = sp.edit { putBoolean(KEY_DOH_FALLBACK, value) }
+
+    /** Optional own HTTPS URL for the emergency path; empty means automatic. */
+    var dohFallbackUrl: String
+        get() = sp.getString(KEY_DOH_FALLBACK_URL, "").orEmpty()
+        set(value) = sp.edit { putString(KEY_DOH_FALLBACK_URL, value.trim().take(512)) }
+
     private companion object {
+        const val KEY_DOH_FALLBACK = "doh_fallback"
+        const val KEY_DOH_FALLBACK_URL = "doh_fallback_url"
         const val KEY_QUERY_RECORDING = "query_recording"
         const val KEY_UPDATE_INTERVAL = "update_interval"
         const val KEY_UPDATE_WIFI_ONLY = "update_wifi_only"

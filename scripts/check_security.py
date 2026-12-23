@@ -55,7 +55,14 @@ for path, terms in {
     dns/'DohClient.kt': ['if (!provider.isDot) throw IOException', 'DotTransport(provider.name, protectSocket', 'bootstrap.value.resolve(provider.name, budget)', 'if (!protect(socket)) throw IOException'],
     dns/'DotTransport.kt': ['DotTransport("dns.quad9.net", protect, { ips }, diagnosticStage = "bootstrap-transport", laneCount = 1,\n        idleLimitMs = DOT_BOOTSTRAP_MAX_IDLE_MS)', 'ProtectedSocketFactory(protect).createSocket()', 'endpointIdentificationAlgorithm = "HTTPS"', 'serverNames = listOf(SNIHostName(host))', 'fresh.startHandshake()', 'lock.tryLock(remaining(), TimeUnit.MILLISECONDS)'],
     dns/'Prefs.kt': ['fun provider(host: String): DohProvider? = ResolverCatalog.dot(host)', 'fun selectedDohProvider(): DohProvider? = null', 'transport == DnsTransport.DOT'],
-    dns/'DohVpnService.kt': ['if (!candidate.isDot) return LiveResolverSwitch.UNSUPPORTED', 'if (!provider.isDot) {'],
+    dns/'DohVpnService.kt': ['if (!candidate.isDot) return LiveResolverSwitch.UNSUPPORTED', 'if (!provider.isDot) {',
+                             'return if (provider.isDot && prefs.dohFallback) DohFallbackPlan.provider(provider.name, prefs.dohFallbackUrl) else null'],
+    # DoT stays the primary transport. The DoH emergency path is HTTPS only, uses
+    # protected sockets, resolves only its own host and never follows redirects.
+    dns/'DohFallback.kt': ['requireNotNull(provider.url.toHttpUrlOrNull()?.takeIf { it.isHttps })', '.socketFactory(ProtectedSocketFactory(protect))',
+                           '.proxy(Proxy.NO_PROXY)', '.followRedirects(false)', '.followSslRedirects(false)', '.retryOnConnectionFailure(false)',
+                           'if (!hostname.equals(host, ignoreCase = true)) throw UnknownHostException', 'it.url.toHttpUrlOrNull()?.port == 443',
+                           'DnsMessage.question(body) != DnsMessage.question(query)'],
     dns/'Ddns.kt': ['ListDns(context)', '.followRedirects(false)', '.followSslRedirects(false)', '.proxy(Proxy.NO_PROXY)', 'url.isHttps', 'https://www.duckdns.org/update'],
     dns/'ReleaseSource.kt': ['.dns(ListDns(', '.followRedirects(false)', 'https://api.github.com/repos/$repository/contents/'],
     dns/'Blocklist.kt': ['.dns(ListDns(', '.followSslRedirects(false)', '!address.isHttps'],

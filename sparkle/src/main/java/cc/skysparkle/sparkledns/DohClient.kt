@@ -64,7 +64,13 @@ internal fun rotateDohPath(failure: DohAttemptFailure): Boolean =
     failure == DohAttemptFailure.TIMEOUT || failure == DohAttemptFailure.IO
 
 // Select the encrypted transport once. No system resolver or protocol downgrade.
-class DohClient(context: Context, provider: DohProvider, protectSocket: (Socket) -> Boolean = { DohVpnService.protectUpdate(it) }) {
+class DohClient(
+    context: Context,
+    provider: DohProvider,
+    // Same resolver over HTTPS, used only after a DoT failure (null = off).
+    fallback: DohProvider? = null,
+    protectSocket: (Socket) -> Boolean = { DohVpnService.protectUpdate(it) },
+) {
     // Keep the historical class name for the service and app compatibility.
     // No HTTP DNS transport can be constructed in the DoT-only release.
     private val bootstrap = lazy { DotBootstrap(protectSocket) }
@@ -76,6 +82,19 @@ class DohClient(context: Context, provider: DohProvider, protectSocket: (Socket)
     }
     private val closed = AtomicBoolean(false)
     private val released = AtomicBoolean(false)
+    private val fallbackTransport = fallback?.let { doh ->
+        lazy { DohHttpsTransport(doh, protectSocket) { host, budget -> bootstrap.value.resolve(host, budget) } }
+    }
+
+    val hasFallback: Boolean get() = fallbackTransport != null
+    val fallbackName: String? = fallback?.name
+
+    /** DoH to the same resolver after DoT failed; never plain DNS. */
+    fun queryFallback(message: ByteArray, budgetMs: Long): ByteArray {
+        if (closed.get()) throw IOException("Client closed")
+        val doh = fallbackTransport?.value ?: throw IOException("No DoH fallback configured")
+        return doh.query(message, budgetMs)
+    }
 
     val lastProtocol: String? get() = if (transport.isInitialized()) transport.value.lastProtocol else null
 
@@ -115,6 +134,7 @@ class DohClient(context: Context, provider: DohProvider, protectSocket: (Socket)
 
     fun shutdown() {
         closed.set(true)
+        fallbackTransport?.takeIf { it.isInitialized() }?.value?.close()
         if (transport.isInitialized()) release()
     }
 
