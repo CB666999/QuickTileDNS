@@ -308,7 +308,16 @@ object DnsDiagnosis {
                 "max_sample_gap_ms", "events_dropped", "details", "servfail_replies", "servfail_ede_status", "servfail_ede_codes", "chatgpt_block_sources", "bootstrap_endpoint_legend", "limitations")) appendLine("$key: ${r.opt(key)}")
             r.optJSONObject("dot")?.takeIf { it.has("failed_dnssec_test") }?.let { c ->
                 appendLine("DoT – Fehlerübersicht:")
-                val real = (c.optLong("failed") - c.optLong("failed_dnssec_test") -
+                // Every failed question is listed by group; count only ordinary
+                // ones, so leak and DNSSEC test pages never inflate this line,
+                // whatever their failure cause (SERVFAIL or local deadline).
+                val details = r.optJSONObject("details")
+                val questions = details?.keys()?.asSequence()
+                    ?.filter { it.startsWith("DoT:failed-dns-question:") }?.toList().orEmpty()
+                val real = if (questions.isNotEmpty()) questions
+                    .filterNot { ":LEAK_TEST:" in it || ":DNSCHECK_TEST:" in it }
+                    .sumOf { details!!.optLong(it) }
+                else (c.optLong("failed") - c.optLong("failed_dnssec_test") -
                     c.optLong("failed_leak_test_servfail")).coerceAtLeast(0)
                 appendLine("  Echte Fehler für Apps (ohne DNSSEC- und Leak-Testdomains): $real von ${c.optLong("total")}")
                 appendLine("  DNSSEC-Testablehnungen: ${c.optLong("failed_dnssec_test")}")

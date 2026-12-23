@@ -66,21 +66,34 @@ class DohFallbackTest {
         }
     }
 
-    @Test fun emergencyPathStaysOnUntilDotWorksOrTheWindowEnds() {
+    @Test fun firstDotFailureSendsLookupsToDohFirstUntilDotWorksOrTheWindowEnds() {
         var now = 1_000L
         val state = DohFallbackState({ now }, activeMs = 60_000L)
         assertFalse(state.active())
-        state.dotFailedDohWorked()
+        state.dotFailed()
         assertTrue(state.active())
         now += 59_999
         assertTrue(state.active())
         now += 1
         assertFalse(state.active())
 
-        state.dotFailedDohWorked()
-        assertTrue(state.active())
+        state.dotFailed()
+        now += 30_000
+        state.dotFailed()
+        now += 59_999
+        assertTrue("a further DoT failure extends the window", state.active())
         state.dotWorks()
         assertFalse(state.active())
+    }
+
+    @Test fun failedDohAttemptsGetShortBoundedLabels() {
+        assertEquals("HTTP_503", dohFailureLabel(DohResponseException("DoH HTTP 503")))
+        assertEquals("CONTENT_TYPE", dohFailureLabel(DohResponseException("DoH content type")))
+        assertEquals("INVALID_ANSWER", dohFailureLabel(DohResponseException("DoH invalid answer")))
+        assertEquals("TIMEOUT", dohFailureLabel(java.net.SocketTimeoutException("x")))
+        assertEquals("TLS", dohFailureLabel(javax.net.ssl.SSLHandshakeException("x")))
+        assertEquals("IO", dohFailureLabel(java.io.IOException("x")))
+        assertTrue(dohFailureLabel(DohResponseException("DoH " + "x".repeat(200))).length <= 24)
     }
 
     @Test fun transportRefusesPlainHttp() {

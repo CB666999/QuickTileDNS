@@ -110,14 +110,15 @@ internal class DohHttpsTransport(
 /** The answer must be a DNS response to exactly this question. */
 internal fun validDohAnswer(query: ByteArray, body: ByteArray): ByteArray {
     if (body.size < 12 || !DnsMessage.isResponse(body) || query.size < 12 ||
-        DnsMessage.question(body) != DnsMessage.question(query)) throw DohResponseException("Invalid DoH DNS response")
+        DnsMessage.question(body) != DnsMessage.question(query)) throw DohResponseException("DoH invalid answer")
     return DnsMessage.withId(body, query)
 }
 
 /**
- * While DoT is failing, ask DoH first for [activeMs], so apps do not wait for
- * the dead DoT path on every lookup. A successful DoT answer ends it at once;
- * otherwise DoT is tried again when the window ends.
+ * As soon as DoT fails, ask DoH first for [activeMs]: during an outage new
+ * lookups must not queue behind the dead DoT path until their deadline. Every
+ * further DoT failure extends the window; an authenticated DoT answer (query
+ * or recovery probe) ends it at once.
  */
 internal class DohFallbackState(
     private val clock: () -> Long,
@@ -126,6 +127,16 @@ internal class DohFallbackState(
     @Volatile private var until = 0L
 
     fun active(): Boolean = clock() < until
-    fun dotFailedDohWorked() { until = clock() + activeMs }
+    fun dotFailed() { until = clock() + activeMs }
     fun dotWorks() { until = 0L }
+}
+
+/** Bounded diagnosis label for a failed DoH attempt, e.g. HTTP_503 or CONTENT_TYPE. */
+internal fun dohFailureLabel(failure: Exception): String = when (failure) {
+    is DohResponseException -> failure.message.orEmpty().removePrefix("DoH ").uppercase()
+        .replace(Regex("[^A-Z0-9]+"), "_").trim('_').take(24).ifEmpty { "RESPONSE" }
+    is javax.net.ssl.SSLException -> "TLS"
+    is UnknownHostException -> "BOOTSTRAP"
+    is java.io.InterruptedIOException -> "TIMEOUT"
+    else -> "IO"
 }

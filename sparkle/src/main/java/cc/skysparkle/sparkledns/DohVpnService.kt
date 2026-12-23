@@ -84,7 +84,7 @@ private val NO_STALE_REASONS = setOf("INVALID_QUERY", "FILTER_UNAVAILABLE", "LOC
 private const val STALE_CLIENT_TIMEOUT_MS = 1800L
 // DoH emergency path: first try while DoT is known down, short try after the
 // stale timer, and no attempt with too little time left for a TLS handshake.
-private const val DOH_FALLBACK_FIRST_MS = 2500L
+private const val DOH_FALLBACK_FIRST_MS = 1500L
 private const val DOH_FALLBACK_AFTER_STALE_MS = 1000L
 private const val DOH_FALLBACK_MIN_MS = 400L
 private const val MAX_BAD_PACKETS = 100
@@ -1120,8 +1120,9 @@ private class Session(
         reason: DnsFailure? = null, forceReport: Boolean = false) {
         val state = DnsHealth(ok, reason)
         if (!current(generation)) return
-        // Any authenticated DoT answer ends the DoH emergency path at once.
-        if (ok) generation.dohFallback.dotWorks()
+        // An authenticated DoT answer ends the DoH emergency path at once; a DoT
+        // failure (query or probe) sends new lookups to DoH first.
+        if (ok) generation.dohFallback.dotWorks() else if (generation.client.hasFallback) generation.dohFallback.dotFailed()
         val change = generation.healthy.publish(ticket, state)
         if (change == OrderedResolverHealth.Change.STALE) return
         if (change == OrderedResolverHealth.Change.CHANGED || forceReport) report(this, generation, ok, reason)
@@ -1432,7 +1433,7 @@ private class Session(
         val answer = try {
             generation.client.queryFallback(message, budgetMs)
         } catch (failure: Exception) {
-            DnsDiagnosis.detail(protocol, "doh-fallback", "FAILED:" + failureReason(failure).name,
+            DnsDiagnosis.detail(protocol, "doh-fallback", "FAILED:" + dohFailureLabel(failure),
                 SystemClock.elapsedRealtime() - started)
             return null
         }
@@ -1441,7 +1442,6 @@ private class Session(
             DnsDiagnosis.detail(protocol, "doh-fallback", "SERVFAIL", SystemClock.elapsedRealtime() - started)
             return null
         }
-        generation.dohFallback.dotFailedDohWorked()
         generation.serverFailures.remove(message)
         generation.cache.put(message, answer)
         replyOrigin(DnsReplyOrigin.AUTHENTICATED)
@@ -1563,6 +1563,9 @@ private class Session(
         } catch (failure: DotAdmissionTimeout) {
             // Local pressure is not proof of resolver failure and does not
             // schedule additional probes or make a coalesced group retry.
+            // The DoH emergency path still gets whatever time is left.
+            viaDohFallback(generation, message, queued,
+                remainingDohBudget(queued, SystemClock.elapsedRealtime()), replyOrigin)?.let { return it }
             return localFailure(generation, message, queued, "DOT_ADMISSION_DEADLINE")
         } catch (failure: Exception) {
             val reason = failureReason(failure)
