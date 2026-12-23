@@ -73,6 +73,10 @@ private const val NOTIFICATION_ID = 1
 // Separate channel with normal importance: losing protection must not go unnoticed
 private const val ALERT_CHANNEL_ID = "vpn_alerts"
 private const val ALERT_NOTIFICATION_ID = 2
+/** Bounded stop reason for the diagnosis report; unknown senders stay UNKNOWN. */
+internal fun stopReasonLabel(raw: String?): String =
+    raw?.takeIf { it.length <= 24 && it.all { c -> c.isUpperCase() || c == '_' } } ?: "UNKNOWN"
+
 /** The emergency DoH path for a DoT resolver, as configured on the filter settings page. */
 internal fun dohFallbackFor(context: android.content.Context, provider: DohProvider): DohProvider? {
     val prefs = Prefs(context)
@@ -164,6 +168,8 @@ class DohVpnService : VpnService() {
         val startingOrActive get() = service != null
         const val ACTION_START = "cc.skysparkle.sparkledns.START"
         const val ACTION_STOP = "cc.skysparkle.sparkledns.STOP"
+        // Who asked to disconnect, shown in the diagnosis report (bounded label).
+        const val EXTRA_STOP_REASON = "cc.skysparkle.sparkledns.STOP_REASON"
 
         // Provider the tunnel is actually using, null when disconnected
         private val _active = MutableStateFlow<DohProvider?>(null)
@@ -312,7 +318,7 @@ class DohVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            beginExplicitStop(startId)
+            beginExplicitStop(startId, stopReasonLabel(intent.getStringExtra(EXTRA_STOP_REASON)))
             return START_NOT_STICKY
         }
         // A cancelled or stale Android restart must never open an unsolicited tunnel.
@@ -343,6 +349,8 @@ class DohVpnService : VpnService() {
     }
 
     override fun onRevoke() {
+        // Another VPN, Always-on VPN or the system took the VPN slot.
+        DnsDiagnosis.route("revoked")
         mainHandler.post { stopSession(); stopSelf() }
     }
 
@@ -770,8 +778,8 @@ class DohVpnService : VpnService() {
         }
     }
 
-    private fun beginExplicitStop(startId: Int) {
-        DnsDiagnosis.route("stop-requested")
+    private fun beginExplicitStop(startId: Int, reason: String) {
+        DnsDiagnosis.route("stop-requested", reason)
         // Only a live compatibility-mode VPN has borrowed the native strict mode.
         // An external Off/Automatic choice, revoke, failure or a second stop must
         // not wait for DNS. Pending stop ownership remains armed until actual close.
@@ -952,7 +960,7 @@ class DohVpnService : VpnService() {
         )
         val stop = PendingIntent.getService(
             this, 1,
-            Intent(this, DohVpnService::class.java).setAction(ACTION_STOP),
+            Intent(this, DohVpnService::class.java).setAction(ACTION_STOP).putExtra(EXTRA_STOP_REASON, "NOTIFICATION"),
             PendingIntent.FLAG_IMMUTABLE,
         )
         val notification = Notification.Builder(this, CHANNEL_ID)

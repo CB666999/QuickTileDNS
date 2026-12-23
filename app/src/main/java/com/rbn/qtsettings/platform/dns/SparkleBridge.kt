@@ -585,7 +585,7 @@ internal object SparkleBridge {
         return true
     }
 
-    @Synchronized fun stop(context: Context, nativeApplied: Boolean = false): Boolean {
+    @Synchronized fun stop(context: Context, nativeApplied: Boolean = false, reason: String = "APP"): Boolean {
         val active = DohVpnService.startingOrActive
         if (requested(context) == null && requestId(context) == null && !active && DohVpnService.active.value == null) {
             stopRequested = false
@@ -607,7 +607,8 @@ internal object SparkleBridge {
         val stopping = runCatching {
             val intent = Intent(context, DohVpnService::class.java)
             if (active) {
-                context.startService(intent.setAction(DohVpnService.ACTION_STOP)) != null
+                context.startService(intent.setAction(DohVpnService.ACTION_STOP)
+                    .putExtra(DohVpnService.EXTRA_STOP_REASON, reason)) != null
             } else {
                 context.stopService(intent)
                 true

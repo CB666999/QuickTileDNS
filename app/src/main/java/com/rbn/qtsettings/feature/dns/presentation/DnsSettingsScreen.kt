@@ -136,7 +136,7 @@ internal fun LocalFilterSettings(onGrantSettings: (() -> Unit)? = null) {
         val current = gateway.read()
         if (!value) {
             // Keep the switch available for retry if Android refused the stop.
-            failure = !SparkleBridge.stop(context)
+            failure = !SparkleBridge.stop(context, reason = "FILTER_SWITCH")
             if (!failure) {
                 SparkleBridge.setEnabled(context, false)
                 enabled = false

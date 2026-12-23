@@ -128,7 +128,7 @@ object SystemQuickActions {
                     return SystemQuickActionResult.SUCCESS
                 }
                 if (useVpn) switchToken = SparkleBridge.beginTransportSwitch(context)
-                if (!SparkleBridge.stop(context)) return fail("stop")
+                if (!SparkleBridge.stop(context, reason = "DNS_SWITCH")) return fail("stop")
                 val release = VpnReleaseGate<Network>()
                 val stopped = withTimeoutOrNull(30_000L) {
                     while (true) {

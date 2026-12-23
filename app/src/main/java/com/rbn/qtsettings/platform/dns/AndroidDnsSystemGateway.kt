@@ -78,7 +78,7 @@ class AndroidDnsSystemGateway(context: Context) : DnsSystemGateway {
         // Only provider-to-provider switches need to wait for the TUN to close.
         if (target is DnsTarget.Hostname && (profileId != null || prefs.selectedDohId() != null) &&
             (cc.skysparkle.sparkledns.DohVpnService.startingOrActive || SparkleBridge.requestId(context) != null)) {
-            if (!SparkleBridge.stop(context)) return false
+            if (!SparkleBridge.stop(context, reason = "PROVIDER_SWITCH")) return false
             val release = VpnReleaseGate<Network>()
             handler.postDelayed({ finishSwitch(target, token, 0, release, stillCurrent) }, 100)
             return true
@@ -175,7 +175,7 @@ class AndroidDnsSystemGateway(context: Context) : DnsSystemGateway {
             return started
         }
         // The user explicitly chose the new native target. A late stop must not override it.
-        return SparkleBridge.stop(context, nativeApplied = true)
+        return SparkleBridge.stop(context, nativeApplied = true, reason = "NATIVE_DNS_SELECTED")
     }
     companion object {
         private val handler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }

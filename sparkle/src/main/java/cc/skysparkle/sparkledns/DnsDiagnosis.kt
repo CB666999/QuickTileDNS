@@ -198,6 +198,11 @@ object DnsDiagnosis {
             }
         }
     }
+    /** VPN lifecycle note from the app module, limited to known stages. */
+    fun vpnNote(stage: String) {
+        if (stage in setOf("recovery-helper-lost", "recovery-helper-back", "recovery-helper-timeout")) route(stage)
+    }
+
     internal fun route(stage: String, protocol: String = "", duration: Long? = null) {
         session?.let {
             val time = now()

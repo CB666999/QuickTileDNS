@@ -29,8 +29,12 @@ class DnsRecoveryService : Service() {
 }
 
 internal object RecoveryLease {
+    // How long the VPN may run while Android restarts a killed helper process.
+    private const val HELPER_RETURN_MS = 10_000L
+    private val handler = android.os.Handler(android.os.Looper.getMainLooper())
     @Volatile private var connection: ServiceConnection? = null
     @Volatile private var ready: String? = null
+    @Volatile private var lostAt = 0L
 
     private fun <T> locked(context: Context, action: (File) -> T): T {
         val root = context.noBackupFilesDir
@@ -43,12 +47,29 @@ internal object RecoveryLease {
         release(context)
         val client = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName, binder: IBinder) {
-                if (connection === this) ready = token
+                if (connection !== this) return
+                if (lostAt != 0L) cc.skysparkle.sparkledns.DnsDiagnosis.vpnNote("recovery-helper-back")
+                lostAt = 0L
+                ready = token
             }
             override fun onServiceDisconnected(name: ComponentName) {
                 if (connection !== this) return
                 ready = null
-                if (SparkleBridge.requestId(context) == token) SparkleBridge.stop(context)
+                // Android or the vendor killed only the helper process. With
+                // BIND_AUTO_CREATE the system restarts it and reconnects; the VPN
+                // keeps running meanwhile. Only if the guard does not return in
+                // time is the VPN released, so native strict DNS is restored and a
+                // later main-process death cannot leave DNS unprotected.
+                val lost = android.os.SystemClock.elapsedRealtime()
+                lostAt = lost
+                cc.skysparkle.sparkledns.DnsDiagnosis.vpnNote("recovery-helper-lost")
+                handler.postDelayed({
+                    if (connection === this && ready == null && lostAt == lost &&
+                        SparkleBridge.requestId(context) == token) {
+                        cc.skysparkle.sparkledns.DnsDiagnosis.vpnNote("recovery-helper-timeout")
+                        SparkleBridge.stop(context, reason = "RECOVERY_HELPER_LOST")
+                    }
+                }, HELPER_RETURN_MS)
             }
         }
         connection = client
@@ -98,6 +119,7 @@ internal object RecoveryLease {
 
     fun release(context: Context, keepLease: Boolean = false) {
         ready = null
+        lostAt = 0L
         if (!keepLease) runCatching { locked(context) { AtomicFile(it).delete() } }
         val old = connection ?: return
         connection = null
