@@ -1027,6 +1027,11 @@ private class Session(
         val staleRefreshPool = createStaleRefreshExecutor()
         val staleRefresh = StaleRefresher(staleRefreshPool)
         val dohFallback = DohFallbackState(SystemClock::elapsedRealtime)
+
+        init {
+            // One bootstrap lookup at session start; off the packet path.
+            if (client.hasFallback) runCatching { staleRefreshPool.execute { client.prewarmFallback() } }
+        }
         val pendingUdp = DnsInflight<PendingUdp>()
         val healthy = OrderedResolverHealth<DnsHealth>()
         val probeGate = ResolverProbeGate()

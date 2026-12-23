@@ -38,9 +38,27 @@ object DohFallbackPlan {
         return DohProvider("fallback:$host", host, "https://$host/dns-query")
     }
 
-    fun validOwn(url: String): DohProvider? =
-        ResolverCatalog.independent(CustomServer("fallback", url.trim(), "", label = LABEL))
+    fun validOwn(url: String): DohProvider? {
+        val parsed = url.trim().toHttpUrlOrNull()
+        // Well-known public DoH hosts get fixed addresses, so an own fallback to
+        // a second provider works even while the primary resolver (also used
+        // for bootstrap) refuses this client.
+        val ips = parsed?.host?.lowercase()?.let { KNOWN_DOH_ADDRESSES[it] }.orEmpty()
+        return ResolverCatalog.independent(CustomServer("fallback", url.trim(), ips.joinToString(","), label = LABEL))
             ?.takeIf { it.url.toHttpUrlOrNull()?.port == 443 }
+    }
+
+    // Published anycast addresses of public DoH services (IPv4 only).
+    private val KNOWN_DOH_ADDRESSES = mapOf(
+        "dns.quad9.net" to listOf("9.9.9.9", "149.112.112.112"),
+        "dns11.quad9.net" to listOf("9.9.9.11", "149.112.112.11"),
+        "cloudflare-dns.com" to listOf("1.1.1.1", "1.0.0.1"),
+        "security.cloudflare-dns.com" to listOf("1.1.1.2", "1.0.0.2"),
+        "dns.google" to listOf("8.8.8.8", "8.8.4.4"),
+        "dns.adguard-dns.com" to listOf("94.140.14.14", "94.140.15.15"),
+        "dns.mullvad.net" to listOf("194.242.2.2"),
+        "base.dns.mullvad.net" to listOf("194.242.2.4"),
+    )
 }
 
 private val DNS_MESSAGE = "application/dns-message".toMediaType()
@@ -61,12 +79,7 @@ internal class DohHttpsTransport(
         .proxy(Proxy.NO_PROXY)
         .socketFactory(ProtectedSocketFactory(protect))
         .dns(object : Dns {
-            override fun lookup(hostname: String): List<InetAddress> {
-                if (!hostname.equals(host, ignoreCase = true)) throw UnknownHostException("Only the DoH host")
-                if (literal.isNotEmpty()) return literal
-                return resolveHost(hostname, 2_500L).filter { it.address.size == 4 }
-                    .ifEmpty { throw UnknownHostException("No IPv4 address for DoH host") }
-            }
+            override fun lookup(hostname: String): List<InetAddress> = addresses(hostname)
         })
         .connectionPool(pool)
         .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
@@ -93,6 +106,22 @@ internal class DohHttpsTransport(
             if (source.request(DOH_MAX_RESPONSE + 1)) throw DohResponseException("DoH response too large")
             return validDohAnswer(message, source.readByteArray())
         }
+    }
+
+    // Last good resolution of the DoH host; used when bootstrap fails during an outage.
+    @Volatile private var remembered: List<InetAddress> = emptyList()
+
+    internal fun addresses(hostname: String): List<InetAddress> {
+        if (!hostname.equals(host, ignoreCase = true)) throw UnknownHostException("Only the DoH host")
+        if (literal.isNotEmpty()) return literal
+        val fresh = runCatching { resolveHost(hostname, 2_500L).filter { it.address.size == 4 } }.getOrDefault(emptyList())
+        if (fresh.isNotEmpty()) { remembered = fresh; return fresh }
+        return remembered.ifEmpty { throw UnknownHostException("No IPv4 address for DoH host") }
+    }
+
+    /** Resolve the DoH host while DoT still works, so an outage can use it. */
+    fun prewarm() {
+        if (literal.isEmpty()) runCatching { addresses(host) }
     }
 
     fun close() {

@@ -89,6 +89,11 @@ class DohClient(
     val hasFallback: Boolean get() = fallbackTransport != null
     val fallbackName: String? = fallback?.name
 
+    /** Learn the DoH host address in the background while DoT still works. */
+    fun prewarmFallback() {
+        if (!closed.get()) fallbackTransport?.value?.prewarm()
+    }
+
     /** DoH to the same resolver after DoT failed; never plain DNS. */
     fun queryFallback(message: ByteArray, budgetMs: Long): ByteArray {
         if (closed.get()) throw IOException("Client closed")

@@ -102,4 +102,38 @@ class DohFallbackTest {
             fail("plain HTTP must be refused")
         } catch (_: IllegalArgumentException) { }
     }
+
+    @Test fun ownSecondProviderGetsFixedAddressesForOutages() {
+        val doh = requireNotNull(DohFallbackPlan.validOwn("https://security.cloudflare-dns.com/dns-query"))
+        assertEquals(listOf("1.1.1.2", "1.0.0.2"), doh.bootstrap)
+        assertEquals(listOf("194.242.2.4"), DohFallbackPlan.validOwn("https://base.dns.mullvad.net/dns-query")?.bootstrap)
+        assertTrue(requireNotNull(DohFallbackPlan.validOwn("https://doh.example.net/q")).bootstrap.isEmpty())
+    }
+
+    @Test fun rememberedAddressBridgesABootstrapOutage() {
+        var outage = false
+        val ip = java.net.InetAddress.getByAddress("doh.example.net", byteArrayOf(203.toByte(), 0, 113, 7))
+        val transport = DohHttpsTransport(DohProvider("x", "x", "https://doh.example.net/dns-query"), { true }) { _, _ ->
+            if (outage) throw java.io.IOException("primary resolver refuses this client") else listOf(ip)
+        }
+        transport.prewarm()
+        outage = true
+        assertEquals(listOf(ip), transport.addresses("doh.example.net"))
+        try {
+            transport.addresses("other.example.net")
+            fail("only the DoH host may be resolved")
+        } catch (_: java.net.UnknownHostException) { }
+        transport.close()
+    }
+
+    @Test fun withoutAnyResolutionTheLookupFails() {
+        val transport = DohHttpsTransport(DohProvider("x", "x", "https://doh.example.net/dns-query"), { true }) { _, _ ->
+            throw java.io.IOException("down")
+        }
+        try {
+            transport.addresses("doh.example.net")
+            fail("no address must not become a guess")
+        } catch (_: java.net.UnknownHostException) { }
+        transport.close()
+    }
 }
