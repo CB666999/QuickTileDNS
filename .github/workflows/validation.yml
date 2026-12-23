@@ -250,3 +250,12 @@ jobs:
             audit/extended-instrumentation.txt
             audit/extended-metrics.txt
           if-no-files-found: warn
+
+  # Publish the direct-download APK only after every test job above passed.
+  release:
+    needs: [build, device, instrumentation-suite, compatibility-ui, extended-device]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/fix/stability-2.7.9'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release-apk.yml
+    secrets: inherit

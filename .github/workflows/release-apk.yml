@@ -2,10 +2,11 @@ name: Release APK
 
 # Publishes the built APK as a direct-download GitHub Release asset, so it can
 # be installed without unpacking a ZIP from the Actions artifacts page.
+# It runs only as the last job of "QuickTileDNS validation", after every test
+# job passed, or by hand. It no longer runs on its own for each push.
 on:
   workflow_dispatch:
-  push:
-    branches: ['fix/stability-2.7.9']
+  workflow_call:
 
 permissions:
   contents: write

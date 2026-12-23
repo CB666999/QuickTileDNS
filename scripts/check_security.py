@@ -46,7 +46,9 @@ for name in ('backup_rules', 'data_extraction_rules'):
               'Unexpected backup scope ' + name)
 for path in Path('.github/workflows').glob('*.yml'):
     for action in re.findall(r'uses:\s+([^\s]+)', path.read_text()):
-        check(bool(re.fullmatch(r'[^@]+@[0-9a-f]{40}', action)), 'Unpinned action in ' + str(path))
+        # A local reusable workflow is versioned with this commit itself.
+        check(bool(re.fullmatch(r'\./\.github/workflows/[\w.-]+\.yml', action)
+                   or re.fullmatch(r'[^@]+@[0-9a-f]{40}', action)), 'Unpinned action in ' + str(path))
 paths = list(ET.parse(app/'res/xml/update_paths.xml').getroot())
 check(len(paths) == 1 and paths[0].tag == 'cache-path' and paths[0].get('path') == 'verified-update/',
       'Installer can read outside verified-update')

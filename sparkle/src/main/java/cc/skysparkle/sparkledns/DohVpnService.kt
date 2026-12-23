@@ -992,6 +992,8 @@ private class Session(
         val cache = DnsCache()
         val serverFailures = DnsServerFailureCache(SystemClock::elapsedRealtime)
         val serverFailureProbe = ServerFailureProbeLimiter()
+        val staleRefreshPool = createStaleRefreshExecutor()
+        val staleRefresh = StaleRefresher(staleRefreshPool)
         val pendingUdp = DnsInflight<PendingUdp>()
         val healthy = OrderedResolverHealth<DnsHealth>()
         val probeGate = ResolverProbeGate()
@@ -1000,6 +1002,7 @@ private class Session(
             resolveDns(this, query, SystemClock.elapsedRealtime())?.let { diagnosticClientReply(query, it) }
         }
         fun retire() {
+            staleRefreshPool.shutdownNow()
             localPool.shutdownNow()
             pool.shutdownNow()
             pendingUdp.clear()
@@ -1390,6 +1393,22 @@ private class Session(
         return DnsMessage.servfail(message)
     }
 
+    private fun refreshStale(generation: ResolverGeneration, message: ByteArray) {
+        val question = DnsMessage.question(message) ?: return
+        val query = message.copyOf()
+        val protocol = generation.provider.protocolName
+        generation.staleRefresh.schedule("${question.name.lowercase(java.util.Locale.ROOT)}/${question.type}") {
+            if (!current(generation)) return@schedule
+            val fresh = runCatching { generation.client.query(query, DOH_REQUEST_BUDGET_MS) }.getOrNull()
+                ?.takeIf { DnsMessage.rcode(it) != DnsMessage.RCODE_SERVFAIL }
+            if (fresh != null && current(generation)) {
+                generation.cache.put(query, fresh)
+                generation.serverFailures.remove(query)
+            }
+            DnsDiagnosis.detail(protocol, "stale-refresh", if (fresh != null) "OK" else "FAILED")
+        }
+    }
+
     /** RFC 8767: the last authenticated answer, with a 30 s TTL, beats SERVFAIL. */
     private fun staleAnswer(generation: ResolverGeneration, message: ByteArray,
         queued: Long, reason: String): ByteArray? {
@@ -1482,6 +1501,9 @@ private class Session(
                         generation.serverFailures.put(message, it)
                         checkServerFailure(generation)
                     }
+                    // Unreachable authority only; DNSSEC and policy failures stay SERVFAIL.
+                    if (staleAllowedAfterServfail(it))
+                        staleAnswer(generation, message, queued, "SERVFAIL_UNREACHABLE")?.let { stale -> return stale }
                 } else {
                     health(generation, ticket, true)
                     if (current(generation)) {
@@ -1499,7 +1521,10 @@ private class Session(
             DnsDiagnosis.detail(protocol, "upstream-dns", reason.name, SystemClock.elapsedRealtime() - start)
             // A deadline that only the shortened stale timer caused is not proof
             // that the resolver failed; it must not trigger recovery or alerts.
-            if (!(reason == DnsFailure.DEADLINE && upstreamBudget < budget)) health(generation, ticket, false, reason)
+            val shortened = reason == DnsFailure.DEADLINE && upstreamBudget < budget
+            if (!shortened) health(generation, ticket, false, reason)
+            // RFC 8767: keep resolving in the background after the 1.8 s timer.
+            if (shortened) refreshStale(generation, message)
             // Followers fall back to the same stale answer via localFailure.
             staleAnswer(generation, message, queued, "RESOLVER")?.let { return it }
             replyOrigin(DnsReplyOrigin.RESOLVER_FAILURE)
