@@ -107,10 +107,7 @@ check('datagram.dstPort == 53 && datagram.payload.isNotEmpty()) dispatch(datagra
       'DnsEgressPolicy.blockUdp(datagram.dstIp, datagram.dstPort)' in service,
       'Local DNS/egress guard missing')
 check('allowFamily(OsConstants.AF_INET6)' not in service and
-      service.count('addDisallowedApplication(') == 1 and
-      'runCatching { builder.addDisallowedApplication(pkg) }' in service and
-      'internal val VPN_APP_EXCLUSIONS = setOf("com.surfshark.vpnclient.android")' in service and
-      'addAllowedApplication(' not in service and
+      'addDisallowedApplication(' not in service and 'addAllowedApplication(' not in service and
       'allowBypass(' not in service, 'IPv6 or split-routing bypass enabled')
 tcp = (dns/'Ipv4TcpForwarder.kt').read_text()
 udp = (dns/'Ipv4UdpForwarder.kt').read_text()
