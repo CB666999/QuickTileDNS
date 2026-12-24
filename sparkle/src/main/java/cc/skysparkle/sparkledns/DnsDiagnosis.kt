@@ -306,44 +306,102 @@ object DnsDiagnosis {
     /** TXT export is a readable summary followed by the same chronological evidence as JSON. */
     fun asText(report: String): String {
         val r = JSONObject(report)
+        val entries = r.optJSONArray("events")
+        val events = (0 until (entries?.length() ?: 0)).map { i ->
+            val e = entries!!.getJSONObject(i)
+            DiagnosisLine(e.optLong("offset_ms"), e.optString("kind"), e.optString("detail"),
+                if (e.isNull("duration_ms")) null else e.optLong("duration_ms"))
+        }
+        val byClass = events.groupBy { diagnosisEventClass(it.kind, it.detail) }
+        val real = byClass[DiagnosisEventClass.REAL].orEmpty()
+        val bridged = byClass[DiagnosisEventClass.BRIDGED].orEmpty()
+        val tests = byClass[DiagnosisEventClass.TEST].orEmpty()
+        val c = r.optJSONObject("dot")
+        fun min(ms: Long) = "%d:%02d".format(ms / 60_000, (ms / 1000) % 60)
         return buildString {
             appendLine("QuickTileDNS ${r.optString("app_version", "2.6")} – Diagnose")
+            appendLine("Dauer: ${min(r.optLong("elapsed_ms"))} min · Anfragen: ${c?.optLong("total") ?: 0} · " +
+                "Akku: ${r.opt("battery_start_percent")} % → ${r.opt("battery_last_percent")} %")
+            appendLine()
+            val failedQuestions = real.count { it.kind == "failed-dns-question" }
+            appendLine("ECHTE FEHLER FÜR APPS: $failedQuestions fehlgeschlagene Anfragen, " +
+                "${real.size - failedQuestions} Verbindungs-/VPN-Ereignisse")
+            if (real.isEmpty()) appendLine("  keine")
+            for (line in real.take(200)) appendLine("  ${min(line.offsetMs)}  ${diagnosisLabel(line)}")
+            if (real.size > 200) appendLine("  … ${real.size - 200} weitere (siehe Technische Details)")
+            appendLine()
+            appendLine("ÜBERBRÜCKT (Apps bekamen trotzdem eine Antwort): ${bridged.size}")
+            bridged.groupingBy { diagnosisLabel(it) }.eachCount().forEach { (label, n) -> appendLine("  $n× $label") }
+            appendLine()
+            appendLine("IM HINTERGRUND ERFASST (keine Fehler für Apps):")
+            appendLine("  Testseiten (DNS-Leak-/DNSSEC-Test): ${tests.count { it.kind == "failed-dns-question" }} Ablehnungen")
+            appendLine("  Interne Verbindungswiederholungen: DoT ${c?.optLong("transport_attempts_failed") ?: 0}, " +
+                "Bootstrap ${c?.optLong("bootstrap_attempts_failed") ?: 0}")
+            appendLine("  Längster Ausfall des DNS-Anbieters: ${r.optLong("longest_observed_resolver_failure_ms") / 1000} s")
+            appendLine("  Selbsttests: ${r.opt("encrypted_probes_ok")} ok, ${r.opt("encrypted_probes_failed")} fehlgeschlagen, " +
+                "${r.opt("encrypted_probes_skipped")} übersprungen")
+            appendLine()
+            appendLine("TECHNISCHE DETAILS (für die Auswertung):")
             for (key in listOf("state", "planned_ms", "elapsed_ms", "dot", "doh", "encrypted_probes_ok",
                 "encrypted_probes_failed", "encrypted_probes_skipped", "longest_observed_resolver_failure_ms",
                 "resolver_failure_open", "battery_start_percent", "battery_last_percent", "environment_samples",
                 "max_sample_gap_ms", "events_dropped", "details", "servfail_replies", "servfail_ede_status", "servfail_ede_codes", "chatgpt_block_sources", "bootstrap_endpoint_legend", "limitations")) appendLine("$key: ${r.opt(key)}")
-            r.optJSONObject("dot")?.takeIf { it.has("failed_dnssec_test") }?.let { c ->
-                appendLine("DoT – Fehlerübersicht:")
-                // Every failed question is listed by group; count only ordinary
-                // ones, so leak and DNSSEC test pages never inflate this line,
-                // whatever their failure cause (SERVFAIL or local deadline).
-                val details = r.optJSONObject("details")
-                val questions = details?.keys()?.asSequence()
-                    ?.filter { it.startsWith("DoT:failed-dns-question:") }?.toList().orEmpty()
-                val real = if (questions.isNotEmpty()) questions
-                    .filterNot { ":LEAK_TEST:" in it || ":DNSCHECK_TEST:" in it }
-                    .sumOf { details!!.optLong(it) }
-                else (c.optLong("failed") - c.optLong("failed_dnssec_test") -
-                    c.optLong("failed_leak_test_servfail")).coerceAtLeast(0)
-                appendLine("  Echte Fehler für Apps (ohne DNSSEC- und Leak-Testdomains): $real von ${c.optLong("total")}")
-                appendLine("  DNSSEC-Testablehnungen: ${c.optLong("failed_dnssec_test")}")
-                appendLine("  DNS-Leak-Test-SERVFAIL (Teilmenge sonstiger Fehler): ${c.optLong("failed_leak_test_servfail")}")
-                appendLine("  Sonstige fehlgeschlagene DNS-Anfragen: ${c.optLong("failed_other")}")
-                appendLine("  Davon Resolver-/Transport: ${c.optLong("failed_resolver")}, lokal: ${c.optLong("failed_local")}, sonstige SERVFAIL: ${c.optLong("failed_other_servfail")}, nicht zugeordnet: ${c.optLong("failed_unclassified")}")
-                appendLine("  Rohzähler (alle fehlgeschlagenen Anfragen): ${c.optLong("failed")}")
-                appendLine("  Fehlgeschlagene interne Verbindungsversuche: DoT ${c.optLong("transport_attempts_failed")}, Bootstrap ${c.optLong("bootstrap_attempts_failed")}")
-                if (c.has("transport_recoveries"))
-                    appendLine("  Erfolgreiche DoT-Transportwiederholungen: ${c.optLong("transport_recoveries")}")
-                if (c.has("bootstrap_recoveries"))
-                    appendLine("  Erfolgreich wiederhergestellte Bootstrap-Auflösungen: ${c.optLong("bootstrap_recoveries")}")
-                appendLine("  Testablehnungen sind separat ausgewiesen; nicht jede Ablehnung belegt den genauen DNSSEC-Grund.")
-            }
-            appendLine("Ereignisse (Millisekunden seit Testbeginn):")
-            val entries = r.getJSONArray("events")
-            for (i in 0 until entries.length()) {
-                val e = entries.getJSONObject(i)
-                appendLine("${e.optLong("offset_ms")}  ${e.optString("kind")}  ${e.optString("detail")}  ${e.opt("duration_ms")}")
+            appendLine("Ereignisse ohne Testseiten (Millisekunden seit Testbeginn):")
+            for (e in events) {
+                if (diagnosisEventClass(e.kind, e.detail) == DiagnosisEventClass.TEST) continue
+                appendLine("${e.offsetMs}  ${e.kind}  ${e.detail}  ${e.durationMs}")
             }
         }
+    }
+}
+
+internal data class DiagnosisLine(val offsetMs: Long, val kind: String, val detail: String, val durationMs: Long?)
+
+internal enum class DiagnosisEventClass { REAL, BRIDGED, TEST, ROUTINE }
+
+private val TEST_GROUPS = listOf(":LEAK_TEST:", ":DNSCHECK_TEST:")
+
+/**
+ * REAL: an app got no answer, or the tunnel itself changed. BRIDGED: a DoT
+ * problem that apps did not notice. TEST: leak/DNSSEC test pages, counted
+ * only in the background. Everything else is routine and kept for analysis.
+ */
+internal fun diagnosisEventClass(kind: String, detail: String): DiagnosisEventClass {
+    val tagged = ":$detail:"
+    val testDomain = TEST_GROUPS.any { it in tagged }
+    return when {
+        kind == "failed-dns-question" -> if (testDomain) DiagnosisEventClass.TEST else DiagnosisEventClass.REAL
+        kind == "edns-request" && "DIAGNOSTIC_OPT_ADDED" in detail -> DiagnosisEventClass.TEST
+        kind == "upstream-dns" && "SERVER_FAILURE" in detail -> DiagnosisEventClass.TEST
+        kind == "vpn" && listOf("stop-requested", "revoked", "reader-failed", "always-on-refused",
+            "recovery-helper-timeout", "native-refused-lockdown").any { detail.startsWith(it) } -> DiagnosisEventClass.REAL
+        kind in setOf("ipv4-tcp", "ipv4-udp") -> DiagnosisEventClass.REAL
+        kind == "stale-answer" || kind == "transport-recovery" -> DiagnosisEventClass.BRIDGED
+        kind == "doh-fallback" && detail.endsWith(":OK") -> DiagnosisEventClass.BRIDGED
+        else -> DiagnosisEventClass.ROUTINE
+    }
+}
+
+/** Plain German label for the summary lines. */
+internal fun diagnosisLabel(line: DiagnosisLine): String {
+    val d = line.detail.substringAfter(':', line.detail)
+    return when (line.kind) {
+        "failed-dns-question" -> "DNS-Anfrage fehlgeschlagen ($d)"
+        "vpn" -> when {
+            line.detail.startsWith("stop-requested") -> "VPN getrennt, Auslöser: ${line.detail.substringAfter(':').substringBefore(':')}"
+            line.detail.startsWith("revoked") -> "VPN von anderer App oder Android übernommen"
+            line.detail.startsWith("reader-failed") -> "Tunnel unterbrochen"
+            line.detail.startsWith("always-on-refused") -> "Android-Start des VPN abgelehnt"
+            line.detail.startsWith("recovery-helper-timeout") -> "Hilfsprozess kam nicht zurück, VPN getrennt"
+            line.detail.startsWith("native-refused-lockdown") -> "Wechsel auf natives DNS wegen Android-Sperre abgelehnt"
+            else -> line.detail
+        }
+        "resolver-health" -> if (line.detail.endsWith(":OK")) "DNS-Anbieter wieder erreichbar nach ${(line.durationMs ?: 0) / 1000} s"
+            else "DNS-Anbieter antwortet nicht ($d)"
+        "ipv4-tcp", "ipv4-udp" -> "Web-Verbindung abgebrochen ($d)"
+        "stale-answer" -> "gespeicherte Antwort geliefert"
+        "transport-recovery" -> "Verbindung automatisch wiederhergestellt"
+        "doh-fallback" -> "DoH-Notfallweg genutzt"
+        else -> "${line.kind} ${line.detail}"
     }
 }
