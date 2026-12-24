@@ -17,3 +17,9 @@ class StopReasonTest {
         assertEquals("UNKNOWN", stopReasonLabel("A".repeat(25)))
     }
 }
+
+class VpnAppExclusionTest {
+    @org.junit.Test fun onlySurfsharkIsExcluded() {
+        org.junit.Assert.assertEquals(setOf("com.surfshark.vpnclient.android"), VPN_APP_EXCLUSIONS)
+    }
+}
