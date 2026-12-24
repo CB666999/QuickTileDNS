@@ -637,6 +637,7 @@ internal object SparkleBridge {
     /** Start a selected DoH profile even if Android has no native strict hostname. */
     @Synchronized fun startIndependent(context: Context, launch: Boolean = true): Boolean {
         if (stopRequested || !enabled(context)) return false
+        runCatching { cc.skysparkle.sparkledns.Blocklist.addBypassProtectionOnce(context) }
         val config = Prefs(context)
         val provider = config.selectedDohProvider() ?: return false
         if (strictConfigured(context)) return start(context, host(context) ?: return false)
@@ -663,6 +664,8 @@ internal object SparkleBridge {
 
     @Synchronized fun start(context: Context, hostname: String, launch: Boolean = true): Boolean {
         if (stopRequested) return false
+        // One-time 2.7.23 upgrade, at the first tunnel start (not at process start).
+        runCatching { cc.skysparkle.sparkledns.Blocklist.addBypassProtectionOnce(context) }
         val config = Prefs(context)
         val provider = config.filterProvider(hostname) ?: return false
         cancelNativeRevalidation()
