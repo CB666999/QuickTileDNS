@@ -743,11 +743,7 @@ class DohVpnService : VpnService() {
             // IPv6 is intentionally not enabled. Protected IPv4 sockets exit
             // over the physical network; all unprotected IPv4 enters the TUN.
             .allowFamily(OsConstants.AF_INET)
-        // The only split-routing exception: the user's other VPN app loads its
-        // server list and connects without this tunnel and its bypass filter.
-        // Not installed means nothing is excluded.
-        if (prefs.excludeVpnApps)
-            for (pkg in VPN_APP_EXCLUSIONS) runCatching { builder.addDisallowedApplication(pkg) }
+        if (prefs.excludeVpnApps) excludeVpnApps(builder)
         // Metered follows the underlying physical network (Android 10+ default).
         // Forcing unmetered made mobile data look like Wi-Fi, so "Wi-Fi only"
         // downloads and backups could use the mobile data plan.
@@ -1468,6 +1464,15 @@ private class Session(
     }
 
     /** Same resolver over DoH after a DoT failure; null when off, failed or outdated. */
+    /**
+     * The only split-routing exception: the user's other VPN app loads its
+     * server list and connects without this tunnel and its bypass filter.
+     * Not installed means nothing is excluded.
+     */
+    private fun excludeVpnApps(builder: Builder) {
+        for (pkg in VPN_APP_EXCLUSIONS) runCatching { builder.addDisallowedApplication(pkg) }
+    }
+
     private fun viaDohFallback(generation: ResolverGeneration, message: ByteArray, queued: Long,
         budgetMs: Long, replyOrigin: (DnsReplyOrigin) -> Unit): ByteArray? {
         if (!generation.client.hasFallback || budgetMs < DOH_FALLBACK_MIN_MS || !current(generation)) return null
