@@ -130,6 +130,14 @@ class AndroidDnsSystemGateway(context: Context) : DnsSystemGateway {
             cc.skysparkle.sparkledns.Blocklist.setEnabled(context, true)
         }
         val provider = if (SparkleBridge.enabled(context)) hostname?.let(cc.skysparkle.sparkledns.Prefs(context)::filterProvider) else null
+        // With Android lockdown the native path is blocked: switching to native
+        // DNS (Off, Automatic or an unfiltered hostname) would only cut the
+        // internet. Keep the filter tunnel and leave the settings unchanged.
+        if ((hostname == null || provider == null) && cc.skysparkle.sparkledns.DohVpnService.lockdown &&
+            (cc.skysparkle.sparkledns.DohVpnService.startingOrActive || SparkleBridge.requestId(context) != null)) {
+            cc.skysparkle.sparkledns.DnsDiagnosis.vpnNote("native-refused-lockdown")
+            return false
+        }
         if (hostname != null && provider != null && previousHost == hostname && SparkleBridge.owns(context) && previousMode == "off" && !SparkleBridge.keepStrict(context)) {
             return SparkleBridge.start(context, hostname)
         }

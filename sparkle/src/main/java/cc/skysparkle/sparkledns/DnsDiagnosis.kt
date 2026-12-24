@@ -200,7 +200,8 @@ object DnsDiagnosis {
     }
     /** VPN lifecycle note from the app module, limited to known stages. */
     fun vpnNote(stage: String) {
-        if (stage in setOf("recovery-helper-lost", "recovery-helper-back", "recovery-helper-timeout")) route(stage)
+        if (stage in setOf("recovery-helper-lost", "recovery-helper-back", "recovery-helper-timeout",
+                "native-refused-lockdown")) route(stage)
     }
 
     internal fun route(stage: String, protocol: String = "", duration: Long? = null) {

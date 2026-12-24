@@ -166,6 +166,12 @@ class DohVpnService : VpnService() {
         // records a request from the saved configuration (no second service
         // start) and returns true when the tunnel may open.
         var alwaysOnStart: () -> Boolean = { false }
+        // Android "Always-on VPN" with "Block connections without VPN" was
+        // reported by the last established tunnel of this process. Then any
+        // non-VPN DNS path is blocked by Android, so leaving the tunnel would
+        // cut the device off instead of falling back to native DNS.
+        @Volatile var lockdown = false
+            private set
         var beforeReconnect: (String?) -> Boolean = { false }
         var onStopping: (String?) -> Boolean = { false }
         var onReleased: (String?) -> Unit = {}
@@ -742,6 +748,11 @@ class DohVpnService : VpnService() {
 
         // The new interface replaces the old one in place, so DNS never leaks during a server switch
         val tun = runCatching { builder.establish() }.onFailure { Log.e(TAG, "Cannot establish the VPN", it) }.getOrNull()
+        if (tun != null) {
+            val locked = runCatching { isAlwaysOn && isLockdownEnabled }.getOrDefault(false)
+            if (locked != lockdown) DnsDiagnosis.route(if (locked) "lockdown-on" else "lockdown-off")
+            lockdown = locked
+        }
         val previous = session
         if (tun == null) {
             if (previous != null) { onSessionFailed(previous); return }
