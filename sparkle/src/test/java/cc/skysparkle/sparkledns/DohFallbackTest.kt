@@ -137,3 +137,29 @@ class DohFallbackTest {
         transport.close()
     }
 }
+
+class ForeignFallbackTest {
+    @Test fun otherOperatorIsForeignSameOperatorIsNot() {
+        org.junit.Assert.assertTrue(foreignFallback("tls://dns.quad9.net", "security.cloudflare-dns.com"))
+        org.junit.Assert.assertTrue(foreignFallback("dns.quad9.net", "dns.google"))
+        org.junit.Assert.assertFalse(foreignFallback("tls://dns.quad9.net", "dns.quad9.net"))
+        org.junit.Assert.assertFalse(foreignFallback("dns11.quad9.net", "dns.quad9.net"))
+        org.junit.Assert.assertFalse(foreignFallback("tls://dns.quad9.net", null))
+        org.junit.Assert.assertEquals("dns.quad9.net", urlHost("https://dns.quad9.net:443/dns-query"))
+    }
+
+    @Test fun foreignAnswersExpireAfterThirtySeconds() {
+        var now = 0L
+        val cache = DnsCache(clock = { now })
+        val query = DnsMessage.buildQuery("on.quad9.net")
+        val answer = dnsResponse(query, ttls = listOf(3600, 600))
+        val capped = cache.capTtls(answer, FOREIGN_FALLBACK_MAX_TTL)
+        cache.put(query, capped, FOREIGN_FALLBACK_MAX_TTL)
+        org.junit.Assert.assertNotNull(cache.get(query))
+        now = 31_000
+        org.junit.Assert.assertNull("foreign answer must not outlive 30 s", cache.get(query))
+        org.junit.Assert.assertEquals(30L, answerTtl(capped, 0))
+        org.junit.Assert.assertEquals(30L, answerTtl(capped, 1))
+        org.junit.Assert.assertEquals(3600L, answerTtl(answer, 0))
+    }
+}

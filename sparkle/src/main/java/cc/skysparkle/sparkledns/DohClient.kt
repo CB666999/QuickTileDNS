@@ -88,6 +88,7 @@ class DohClient(
 
     val hasFallback: Boolean get() = fallbackTransport != null
     val fallbackName: String? = fallback?.name
+    val fallbackHost: String? = fallback?.url?.let(::urlHost)
 
     /** Learn the DoH host address in the background while DoT still works. */
     fun prewarmFallback() {

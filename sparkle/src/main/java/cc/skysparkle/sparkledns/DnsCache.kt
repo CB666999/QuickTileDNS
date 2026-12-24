@@ -71,7 +71,20 @@ class DnsCache(
         return out
     }
 
-    fun put(query: ByteArray, response: ByteArray) {
+    /** Copy of [response] with every TTL lowered to at most [maxTtl] seconds. */
+    fun capTtls(response: ByteArray, maxTtl: Int): ByteArray {
+        val ttls = parseTtls(response) ?: return response
+        val out = response.copyOf()
+        var i = 0
+        while (i < ttls.size) {
+            if (ttls[i + 1] > maxTtl) put32(out, ttls[i], maxTtl)
+            i += 2
+        }
+        return out
+    }
+
+    fun put(query: ByteArray, original: ByteArray, maxTtl: Int = MAX_TTL) {
+        val response = if (maxTtl < MAX_TTL) capTtls(original, maxTtl) else original
         val key = keyOf(query) ?: return
         if (response.size < 12 || (response[2].toInt() and 0x02) != 0) return // truncated
         val rcode = response[3].toInt() and 0x0F
@@ -84,7 +97,7 @@ class DnsCache(
             minTtl = minOf(minTtl, ttls[i])
             i += 2
         }
-        val ttl = minOf(minTtl, MAX_TTL)
+        val ttl = minOf(minTtl, maxTtl, MAX_TTL)
         if (ttl <= 0) return
 
         val now = clock()

@@ -1480,13 +1480,17 @@ private class Session(
             return null
         }
         generation.serverFailures.remove(message)
-        generation.cache.put(message, answer)
+        // Another operator answers only while the primary fails: keep its
+        // answers short, so every app asks the primary again once it is back.
+        val foreign = foreignFallback(generation.provider.url, generation.client.fallbackHost)
+        val reply = if (foreign) generation.cache.capTtls(answer, FOREIGN_FALLBACK_MAX_TTL) else answer
+        if (foreign) generation.cache.put(message, reply, FOREIGN_FALLBACK_MAX_TTL) else generation.cache.put(message, reply)
         replyOrigin(DnsReplyOrigin.AUTHENTICATED)
-        DnsDiagnosis.detail(protocol, "doh-fallback", "OK", SystemClock.elapsedRealtime() - started)
+        DnsDiagnosis.detail(protocol, "doh-fallback", if (foreign) "OK_FOREIGN" else "OK", SystemClock.elapsedRealtime() - started)
         QueryLog.record(DnsMessage.question(message), QueryStatus.OK,
             (SystemClock.elapsedRealtime() - queued).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), -1,
-            DnsMessage.rcode(answer), generation.provider.name, "DoH")
-        return DnsMessage.withId(answer, message)
+            DnsMessage.rcode(reply), if (foreign) "${generation.client.fallbackHost} · Notfall" else generation.provider.name, "DoH")
+        return DnsMessage.withId(reply, message)
     }
 
     /** RFC 8767: the last authenticated answer, with a 30 s TTL, beats SERVFAIL. */
@@ -1561,6 +1565,11 @@ private class Session(
         if (queueBudget == 0L) return localFailure(generation, message, queued, "QUEUE_DEADLINE")
         if (!current(generation)) return null
         if (queueMs >= 100) DnsDiagnosis.detail(protocol, "local-dns", "QUEUED", queueMs)
+        // Leak/DNSSEC test pages fire hundreds of queries. While the resolver
+        // refuses this client they would only prolong the block and crowd out
+        // real lookups, so they get a local answer until DoT works again.
+        if (generation.dohFallback.active() && diagnosticTestQuestion(message))
+            return localFailure(generation, message, queued, "TEST_PAUSED")
         // While DoT is known to fail, ask the same resolver over DoH first.
         if (generation.dohFallback.active())
             viaDohFallback(generation, message, queued, minOf(queueBudget, DOH_FALLBACK_FIRST_MS), replyOrigin)?.let { return it }

@@ -12,6 +12,11 @@ object FilterFiles {
     internal const val ADGUARD = "https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt"
 
     private fun domains(id: String) = BASE + "wildcard/$id-onlydomains.txt"
+    internal val BYPASS = domains("doh-vpn-proxy-bypass")
+    // The bypass list also names VPN services. The user's own VPN app must
+    // still reach its servers while this tunnel runs (for example right
+    // before a Wi-Fi automation hands over to it); removable like any exception.
+    internal val BYPASS_DEFAULT_EXCEPTIONS = listOf("surfshark.com", "surfshark.app", "surfshark.net", "surfshark.io")
 
     val presets = linkedMapOf(
         "HaGeZi PRO++" to domains("pro.plus"),
@@ -20,6 +25,7 @@ object FilterFiles {
         "HaGeZi DynDNS" to domains("dyndns"),
         "HaGeZi Badware Hoster" to domains("hoster"),
         "HaGeZi Spam TLDs" to SPAM_TLDS,
+        "HaGeZi DoH/VPN/TOR/Proxy Bypass" to BYPASS,
         "OISD Big" to "https://big.oisd.nl/domainswild2",
         "StevenBlack" to "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
         "AdGuard DNS" to ADGUARD

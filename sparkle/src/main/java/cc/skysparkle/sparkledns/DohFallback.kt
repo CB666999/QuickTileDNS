@@ -169,3 +169,19 @@ internal fun dohFailureLabel(failure: Exception): String = when (failure) {
     is java.io.InterruptedIOException -> "TIMEOUT"
     else -> "IO"
 }
+
+internal fun urlHost(url: String): String =
+    url.substringAfter("://").substringBefore('/').substringBefore(':').trimEnd('.').lowercase(java.util.Locale.ROOT)
+
+/** Registrable part of a resolver host, e.g. quad9.net or cloudflare-dns.com. */
+internal fun operatorDomain(host: String): String = host.trimEnd('.').split('.').takeLast(2).joinToString(".")
+
+/**
+ * True when the emergency DoH host belongs to another operator than the
+ * primary resolver. Its answers then must not outlive the outage.
+ */
+internal fun foreignFallback(primaryUrl: String, fallbackHost: String?): Boolean =
+    fallbackHost != null && operatorDomain(urlHost(primaryUrl)) != operatorDomain(fallbackHost)
+
+// Seconds an answer of another operator may be cached and handed to apps.
+internal const val FOREIGN_FALLBACK_MAX_TTL = 30

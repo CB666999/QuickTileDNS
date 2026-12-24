@@ -384,7 +384,7 @@ internal fun diagnosisEventClass(kind: String, detail: String): DiagnosisEventCl
         kind == "ipv4-tcp" && PAUSED_FLOW_CODES.any { detail.endsWith(it) } -> DiagnosisEventClass.ROUTINE
         kind in setOf("ipv4-tcp", "ipv4-udp") -> DiagnosisEventClass.REAL
         kind == "stale-answer" || kind == "transport-recovery" -> DiagnosisEventClass.BRIDGED
-        kind == "doh-fallback" && detail.endsWith(":OK") -> DiagnosisEventClass.BRIDGED
+        kind == "doh-fallback" && (detail.endsWith(":OK") || detail.endsWith(":OK_FOREIGN")) -> DiagnosisEventClass.BRIDGED
         else -> DiagnosisEventClass.ROUTINE
     }
 }
@@ -408,7 +408,7 @@ internal fun diagnosisLabel(line: DiagnosisLine): String {
         "ipv4-tcp", "ipv4-udp" -> "Web-Verbindung abgebrochen ($d)"
         "stale-answer" -> "gespeicherte Antwort geliefert"
         "transport-recovery" -> "Verbindung automatisch wiederhergestellt"
-        "doh-fallback" -> "DoH-Notfallweg genutzt"
+        "doh-fallback" -> if (line.detail.endsWith("OK_FOREIGN")) "Notfall-Anbieter genutzt (max. 30 s gespeichert)" else "DoH-Notfallweg genutzt"
         else -> "${line.kind} ${line.detail}"
     }
 }

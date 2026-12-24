@@ -384,6 +384,21 @@ object Blocklist {
         Unit
     }
 
+    /**
+     * Once per installation: subscribe the HaGeZi DNS bypass list (downloaded
+     * and activated by the next due update) and keep the user's VPN app reachable.
+     * A user who removes the list later keeps that choice.
+     */
+    fun addBypassProtectionOnce(context: Context) {
+        val app = context.applicationContext
+        val flags = app.getSharedPreferences("filter_upgrades", Context.MODE_PRIVATE)
+        if (flags.getBoolean(BYPASS_UPGRADE_KEY, false)) return
+        addLists(app, listOf(FilterFiles.BYPASS), startApproved = true)
+        FilterFiles.BYPASS_DEFAULT_EXCEPTIONS.forEach { addAllowed(app, it) }
+        flags.edit().putBoolean(BYPASS_UPGRADE_KEY, true).apply()
+    }
+    private const val BYPASS_UPGRADE_KEY = "hagezi_bypass_2_7_23"
+
     /** Adding a subscription never depends on VPN consent, DNS or the network. */
     fun addLists(context: Context, urls: Collection<String>, startApproved: Boolean = false): Int = synchronized(lock) {
         val store = BlocklistStore(context.applicationContext)

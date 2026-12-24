@@ -42,6 +42,7 @@ class QuickTileSettingsApplication : Application() {
             deleteFile("stats.bin")
             deleteFile("stats.bin.tmp")
             cc.skysparkle.sparkledns.Blocklist.ensureLoaded(this)
+            runCatching { cc.skysparkle.sparkledns.Blocklist.addBypassProtectionOnce(this) }
             cc.skysparkle.sparkledns.AutoUpdate.apply(this)
             cc.skysparkle.sparkledns.AutoUpdate.runIfDue(this)
         }, "sparkle-storage").start()
