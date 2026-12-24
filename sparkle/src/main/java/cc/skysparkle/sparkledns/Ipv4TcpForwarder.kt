@@ -15,6 +15,16 @@ internal const val TCP_EVICT_AFTER_MS = 60_000L
 // the app after 5 s. Unreachable networks are retried within this budget.
 internal const val TCP_CONNECT_BUDGET_MS = 15_000
 internal const val TCP_CONNECT_RETRY_PAUSE_MS = 500L
+// Download segments without any ACK progress are resent with backoff
+// (about 31 s in total) instead of six fixed 1 s waits.
+internal val TCP_DOWNLOAD_ACK_WAITS_MS = longArrayOf(1_000, 1_000, 2_000, 4_000, 8_000, 15_000)
+// An app that stops reading (background, paused video with full buffer)
+// announces a zero window. Like a normal TCP peer, wait for it as long as
+// an idle flow may live, and probe so a lost window update cannot stall it.
+internal const val TCP_ZERO_WINDOW_MAX_MS = TCP_IDLE_TIMEOUT_MS
+internal const val TCP_ZERO_WINDOW_PROBE_MS = 5_000L
+
+internal class TcpZeroWindowTimeout : java.net.SocketTimeoutException("TCP zero window")
 
 /**
  * Connects within one bounded budget. A refused connection is the server's
@@ -50,6 +60,9 @@ internal class Ipv4TcpForwarder(
     private val maxFlows: Int = 64,
     private val reportFailure: (String) -> Unit = {},
     private val evictAfterMs: Long = TCP_EVICT_AFTER_MS,
+    private val ackWaitsMs: LongArray = TCP_DOWNLOAD_ACK_WAITS_MS,
+    private val zeroWindowMaxMs: Long = TCP_ZERO_WINDOW_MAX_MS,
+    private val zeroWindowProbeMs: Long = TCP_ZERO_WINDOW_PROBE_MS,
     private val resolveDns: (Ipv4TcpPacket, ByteArray) -> ByteArray?,
 ) : Closeable {
     private data class Key(val src: Int, val dst: Int, val sport: Int, val dport: Int)
@@ -179,18 +192,32 @@ internal class Ipv4TcpForwarder(
             }
         }
 
+        // Caller holds lock. Returns false only when the flow stopped. Uploads
+        // from the app keep the wait alive, like an active connection.
+        private fun awaitWindow(): Boolean {
+            val started = System.nanoTime()
+            while (!stopped && window == 0) {
+                val since = maxOf(started, lastActivity)
+                val left = zeroWindowMaxMs - (System.nanoTime() - since) / 1_000_000L
+                if (left <= 0) throw TcpZeroWindowTimeout()
+                val probeAt = System.nanoTime() + minOf(zeroWindowProbeMs, left) * 1_000_000L
+                while (!stopped && window == 0 && System.nanoTime() < probeAt) lock.wait(100)
+                // Zero-window probe: an already acknowledged sequence number
+                // makes the device's TCP stack answer with its current window.
+                if (!stopped && window == 0) emit(initial.reply(acknowledged - 1, expected, Ipv4TcpPacket.ACK,
+                    advertisedWindow = inbound.window()))
+            }
+            return !stopped
+        }
+
         private fun sendReliable(flags: Int, data: ByteArray = byteArrayOf()): Boolean {
             synchronized(lock) {
                 val sequence = next
                 next += data.size + if (flags and (Ipv4TcpPacket.SYN or Ipv4TcpPacket.FIN) != 0) 1 else 0
-                repeat(6) {
+                var misses = 0
+                while (true) {
                     if (stopped) return false
-                    if (data.isNotEmpty() && window == 0) {
-                        val windowDeadline = System.nanoTime() + 30_000_000_000L
-                        while (!stopped && window == 0 && System.nanoTime() < windowDeadline) lock.wait(250)
-                        if (stopped) return false
-                        if (window == 0) throw java.net.SocketTimeoutException("TCP zero window")
-                    }
+                    if (data.isNotEmpty() && window == 0 && !awaitWindow()) return false
                     if (data.isEmpty()) {
                         emit(initial.reply(sequence, expected, flags, advertisedWindow = inbound.window()))
                         sent = next
@@ -209,14 +236,21 @@ internal class Ipv4TcpForwarder(
                             offset = end
                         }
                     }
-                    val deadline = System.nanoTime() + 1_000_000_000L
-                    while (!stopped && acknowledged != next && System.nanoTime() < deadline) lock.wait(100)
+                    val before = acknowledged
+                    val deadline = System.nanoTime() + ackWaitsMs[misses.coerceAtMost(ackWaitsMs.size - 1)] * 1_000_000L
+                    while (!stopped && acknowledged != next && System.nanoTime() < deadline &&
+                        !(data.isNotEmpty() && window == 0)) lock.wait(100)
                     if (acknowledged == next) return true
+                    if (stopped) return false
+                    // ACK progress or a zero window is the app's TCP stack
+                    // answering; only silence counts as a missed round.
+                    if (acknowledged != before || (data.isNotEmpty() && window == 0)) misses = 0
+                    else if (++misses >= ackWaitsMs.size) {
+                        // The caller's failure path sends RST, so the app does not keep
+                        // a dead HTTPS stream open after the retransmission limit.
+                        throw java.net.SocketTimeoutException("TCP acknowledgement timeout")
+                    }
                 }
-                if (stopped) return false
-                // The caller's failure path sends RST, so the app does not keep
-                // a dead HTTPS stream open after the retransmission limit.
-                throw java.net.SocketTimeoutException("TCP acknowledgement timeout")
             }
         }
 
@@ -240,7 +274,7 @@ internal class Ipv4TcpForwarder(
                     val input = socket.getInputStream()
                     while (!stopped && !remoteFin) {
                         val limit = synchronized(lock) {
-                            while (!stopped && window == 0) lock.wait(250)
+                            if (window == 0 && !awaitWindow()) return@execute
                             minOf(window, buffer.size)
                         }
                         if (stopped) return@execute
@@ -253,6 +287,8 @@ internal class Ipv4TcpForwarder(
                             if (!sendReliable(Ipv4TcpPacket.PSH or Ipv4TcpPacket.ACK, buffer.copyOf(n))) return@execute
                         }
                     }
+                } catch (_: TcpZeroWindowTimeout) {
+                    fail("DOWNLOAD_ZERO_WINDOW")
                 } catch (_: java.net.SocketTimeoutException) {
                     fail("DOWNLOAD_ACK_TIMEOUT")
                 } catch (_: Exception) {

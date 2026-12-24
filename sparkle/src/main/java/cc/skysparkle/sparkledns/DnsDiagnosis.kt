@@ -337,6 +337,9 @@ object DnsDiagnosis {
             appendLine("  Testseiten (DNS-Leak-/DNSSEC-Test): ${tests.count { it.kind == "failed-dns-question" }} Ablehnungen")
             appendLine("  Interne Verbindungswiederholungen: DoT ${c?.optLong("transport_attempts_failed") ?: 0}, " +
                 "Bootstrap ${c?.optLong("bootstrap_attempts_failed") ?: 0}")
+            val paused = events.count { it.kind == "ipv4-tcp" &&
+                diagnosisEventClass(it.kind, it.detail) == DiagnosisEventClass.ROUTINE }
+            appendLine("  Ungenutzte/pausierte Verbindungen aufgeräumt: $paused")
             appendLine("  Längster Ausfall des DNS-Anbieters: ${r.optLong("longest_observed_resolver_failure_ms") / 1000} s")
             appendLine("  Selbsttests: ${r.opt("encrypted_probes_ok")} ok, ${r.opt("encrypted_probes_failed")} fehlgeschlagen, " +
                 "${r.opt("encrypted_probes_skipped")} übersprungen")
@@ -360,6 +363,7 @@ internal data class DiagnosisLine(val offsetMs: Long, val kind: String, val deta
 internal enum class DiagnosisEventClass { REAL, BRIDGED, TEST, ROUTINE }
 
 private val TEST_GROUPS = listOf(":LEAK_TEST:", ":DNSCHECK_TEST:")
+private val PAUSED_FLOW_CODES = listOf(":FLOW_IDLE", ":DOWNLOAD_ZERO_WINDOW")
 
 /**
  * REAL: an app got no answer, or the tunnel itself changed. BRIDGED: a DoT
@@ -375,6 +379,9 @@ internal fun diagnosisEventClass(kind: String, detail: String): DiagnosisEventCl
         kind == "upstream-dns" && "SERVER_FAILURE" in detail -> DiagnosisEventClass.TEST
         kind == "vpn" && listOf("stop-requested", "revoked", "reader-failed", "always-on-refused",
             "recovery-helper-timeout", "native-refused-lockdown").any { detail.startsWith(it) } -> DiagnosisEventClass.REAL
+        // An app that left a connection unused or stopped reading for the
+        // whole idle period: normal cleanup, not a tunnel error.
+        kind == "ipv4-tcp" && PAUSED_FLOW_CODES.any { detail.endsWith(it) } -> DiagnosisEventClass.ROUTINE
         kind in setOf("ipv4-tcp", "ipv4-udp") -> DiagnosisEventClass.REAL
         kind == "stale-answer" || kind == "transport-recovery" -> DiagnosisEventClass.BRIDGED
         kind == "doh-fallback" && detail.endsWith(":OK") -> DiagnosisEventClass.BRIDGED

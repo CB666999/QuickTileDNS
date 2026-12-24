@@ -29,6 +29,13 @@ class DiagnosisEventClassTest {
         assertEquals(DiagnosisEventClass.ROUTINE, c("vpn", "lockdown-on:"))
     }
 
+    @Test fun pausedAppConnectionsAreRoutineCleanup() {
+        assertEquals(DiagnosisEventClass.ROUTINE, c("ipv4-tcp", "DoT:FLOW_IDLE"))
+        assertEquals(DiagnosisEventClass.ROUTINE, c("ipv4-tcp", "DoT:DOWNLOAD_ZERO_WINDOW"))
+        assertEquals(DiagnosisEventClass.REAL, c("ipv4-tcp", "DoT:DOWNLOAD_ACK_TIMEOUT"))
+        assertEquals(DiagnosisEventClass.REAL, c("ipv4-tcp", "DoT:UPLOAD_IO"))
+    }
+
     @Test fun labelsNameTheStopReason() {
         val label = diagnosisLabel(DiagnosisLine(1, "vpn", "stop-requested:NATIVE_DNS_SELECTED:", null))
         assertTrue(label, label.endsWith("NATIVE_DNS_SELECTED"))
