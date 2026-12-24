@@ -113,14 +113,16 @@ class TcpZeroWindowTest {
         }
     }
 
-    @Test fun ackProgressResetsTheRetryCount() {
+    @Test fun lateAckAfterRetransmitKeepsTheConnection() {
         session(41004, ackWaits = longArrayOf(300, 300)).use { s ->
             val first = s.handshake()
-            // Late ACK in the second round still counts as progress.
+            // The ACK arrives after one retransmission: still accepted.
             Thread.sleep(400)
             s.fwd.forward(s.client(101, first.seq + 1, Ipv4TcpPacket.ACK))
             s.release.countDown()
-            val second = s.nextData()
+            var second = s.nextData()
+            // Skip the retransmitted first byte that was already queued.
+            while (second.seq == first.seq) second = s.nextData()
             assertArrayEquals(byteArrayOf(2), second.payload)
             s.fwd.forward(s.client(101, second.seq + 1, Ipv4TcpPacket.ACK))
             assertNull(s.failures.poll(800, TimeUnit.MILLISECONDS))
