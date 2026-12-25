@@ -343,7 +343,7 @@ object DnsDiagnosis {
             val warm = events.filter { it.kind == "warm-up" }
             if (warm.isNotEmpty()) appendLine("  Verbindungen im Hintergrund aufgebaut (langsames Netz): " +
                 "${warm.count { it.detail.endsWith("_OK") }} von ${warm.size}")
-            val intended = events.filter { it.kind == "vpn" &&
+            val intended = events.filter { it.kind == "vpn" && it.detail.startsWith("stop-requested:") &&
                 diagnosisEventClass(it.kind, it.detail) == DiagnosisEventClass.ROUTINE }
             if (intended.isNotEmpty()) appendLine("  Gewollt beendet (z. B. WLAN-Wechsel): " +
                 intended.joinToString { it.detail.substringAfter(':').substringBefore(':') })
