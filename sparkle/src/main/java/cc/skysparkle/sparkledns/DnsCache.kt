@@ -15,6 +15,9 @@ class DnsCache(
         val ttls: IntArray,
         val storedAt: Long,
         val expiresAt: Long,
+        // Last moment this answer may be served stale; equals expiresAt for
+        // answers that must never be reused after their TTL (other operator).
+        val staleUntil: Long,
     )
 
     private val map = LinkedHashMap<String, Entry>(256, 0.75f, true)
@@ -40,7 +43,7 @@ class DnsCache(
         val now = clock()
         return synchronized(map) {
             val e = map[key] ?: return false
-            now >= e.expiresAt && now < e.expiresAt + STALE_MAX_MS
+            now >= e.expiresAt && now < e.staleUntil
         }
     }
 
@@ -49,7 +52,7 @@ class DnsCache(
         val now = clock()
         val entry = synchronized(map) {
             val e = map[key] ?: return null
-            if (now >= e.expiresAt + STALE_MAX_MS) {
+            if (now >= e.staleUntil) {
                 map.remove(key)
                 bytes -= e.cost(key)
                 return null
@@ -83,7 +86,7 @@ class DnsCache(
         return out
     }
 
-    fun put(query: ByteArray, original: ByteArray, maxTtl: Int = MAX_TTL) {
+    fun put(query: ByteArray, original: ByteArray, maxTtl: Int = MAX_TTL, staleOk: Boolean = true) {
         val response = if (maxTtl < MAX_TTL) capTtls(original, maxTtl) else original
         val key = keyOf(query) ?: return
         if (response.size < 12 || (response[2].toInt() and 0x02) != 0) return // truncated
@@ -103,7 +106,8 @@ class DnsCache(
         val now = clock()
         synchronized(map) {
             map.remove(key)?.let { bytes -= it.cost(key) }
-            val item = Entry(response.copyOf(), ttls, now, now + ttl * 1000L)
+            val expires = now + ttl * 1000L
+            val item = Entry(response.copyOf(), ttls, now, expires, if (staleOk) expires + STALE_MAX_MS else expires)
             val cost = item.cost(key)
             if (cost > maxBytes || maxEntries <= 0) return
             while (map.size >= maxEntries || bytes + cost > maxBytes) {

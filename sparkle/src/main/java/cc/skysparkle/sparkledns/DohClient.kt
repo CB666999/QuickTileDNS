@@ -135,6 +135,8 @@ class DohClient(
         if (!closed.get()) {
             if (transport.isInitialized()) transport.value.networkLost(loss)
             if (bootstrap.isInitialized()) bootstrap.value.networkLost(loss)
+            // Pooled HTTPS sockets of the emergency path belong to the old network.
+            fallbackTransport?.takeIf { it.isInitialized() }?.value?.close()
         }
     }
 

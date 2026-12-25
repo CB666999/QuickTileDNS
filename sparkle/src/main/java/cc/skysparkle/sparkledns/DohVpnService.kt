@@ -180,6 +180,8 @@ class DohVpnService : VpnService() {
         const val ACTION_STOP = "cc.skysparkle.sparkledns.STOP"
         // Who asked to disconnect, shown in the diagnosis report (bounded label).
         const val EXTRA_STOP_REASON = "cc.skysparkle.sparkledns.STOP_REASON"
+        /** Pace and pause leak/DNSSEC test-page queries (setting, read at connect). */
+        @Volatile internal var testPageGuard = true
 
         // Provider the tunnel is actually using, null when disconnected
         private val _active = MutableStateFlow<DohProvider?>(null)
@@ -715,6 +717,7 @@ class DohVpnService : VpnService() {
         }
         val prefs = Prefs(this)
         val provider = prefs.resolve()
+        testPageGuard = prefs.testPageGuard
 
         // The app checks the address before connecting, but always-on VPN and a restart by the
         // system start the service directly. A tunnel with a broken URL would fail every lookup.
@@ -1160,11 +1163,16 @@ private class Session(
         reason: DnsFailure? = null, forceReport: Boolean = false) {
         val state = DnsHealth(ok, reason)
         if (!current(generation)) return
+        val change = generation.healthy.publish(ticket, state)
+        // A late result of an older parallel query must not reopen the
+        // emergency path after a newer DoT answer already ended it.
+        if (change == OrderedResolverHealth.Change.STALE) return
         // An authenticated DoT answer ends the DoH emergency path at once; a DoT
         // failure (query or probe) sends new lookups to DoH first.
         if (ok) generation.dohFallback.dotWorks() else if (generation.client.hasFallback) generation.dohFallback.dotFailed()
-        val change = generation.healthy.publish(ticket, state)
-        if (change == OrderedResolverHealth.Change.STALE) return
+        // Short-lived SERVFAILs remembered during the outage must not answer
+        // for the recovered resolver.
+        if (ok && change == OrderedResolverHealth.Change.CHANGED) generation.serverFailures.clear()
         if (change == OrderedResolverHealth.Change.CHANGED || forceReport) report(this, generation, ok, reason)
         if (reason != null) {
             val now = SystemClock.elapsedRealtime()
@@ -1488,7 +1496,9 @@ private class Session(
         // answers short, so every app asks the primary again once it is back.
         val foreign = foreignFallback(generation.provider.url, generation.client.fallbackHost)
         val reply = if (foreign) generation.cache.capTtls(answer, FOREIGN_FALLBACK_MAX_TTL) else answer
-        if (foreign) generation.cache.put(message, reply, FOREIGN_FALLBACK_MAX_TTL) else generation.cache.put(message, reply)
+        // Never reused stale either: in the next outage it would outlive the 30 s.
+        if (foreign) generation.cache.put(message, reply, FOREIGN_FALLBACK_MAX_TTL, staleOk = false)
+        else generation.cache.put(message, reply)
         replyOrigin(DnsReplyOrigin.AUTHENTICATED)
         DnsDiagnosis.detail(protocol, "doh-fallback", if (foreign) "OK_FOREIGN" else "OK", SystemClock.elapsedRealtime() - started)
         QueryLog.record(DnsMessage.question(message), QueryStatus.OK,
@@ -1572,7 +1582,7 @@ private class Session(
         // Leak/DNSSEC test pages fire hundreds of queries. While the resolver
         // refuses this client they would only prolong the block and crowd out
         // real lookups, so they get a local answer until DoT works again.
-        if (diagnosticTestQuestion(message)) {
+        if (testPageGuard && diagnosticTestQuestion(message)) {
             if (generation.dohFallback.active()) return localFailure(generation, message, queued, "TEST_PAUSED")
             if (!generation.testPacer.allow()) return localFailure(generation, message, queued, "TEST_PACED")
         }

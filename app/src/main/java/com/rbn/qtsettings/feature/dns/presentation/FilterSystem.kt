@@ -50,6 +50,7 @@ internal fun FilterSystem(connect: () -> Unit, close: () -> Unit, onGrantSetting
     val gateway = remember { AndroidDnsSystemGateway(context) }
     var boot by remember { mutableStateOf(prefs.boot) }
     var dohFallback by remember { mutableStateOf(prefs.dohFallback) }
+    var testPageGuard by remember { mutableStateOf(prefs.testPageGuard) }
     var dohFallbackUrl by remember { mutableStateOf(prefs.dohFallbackUrl) }
     var message by remember { mutableStateOf("") }
     var pending by remember { mutableStateOf<android.net.Uri?>(null) }
@@ -182,6 +183,11 @@ internal fun FilterSystem(connect: () -> Unit, close: () -> Unit, onGrantSetting
         HorizontalDivider()
         SettingsSwitchRow("Nach Neustart verbinden", boot, { boot = it; prefs.boot = it },
             summary = "Nur bei aktivierten Filtern, gültigem DoT- oder DoH-Profil und VPN-Freigabe.")
+        HorizontalDivider()
+        SettingsSwitchRow("DNS-Testseiten bremsen", testPageGuard, { testPageGuard = it; prefs.testPageGuard = it },
+            summary = "Leak- und DNSSEC-Testseiten dürfen höchstens 15 Anfragen pro Sekunde senden und pausieren, " +
+                "solange der Anbieter blockt. Schützt vor Sperren, kann aber Testergebnisse verfälschen. " +
+                "Für unverfälschte Tests ausschalten. Wirkt ab dem nächsten Verbinden.")
         HorizontalDivider()
         SettingsSwitchRow("DoH-Notfallweg", dohFallback, { dohFallback = it; prefs.dohFallback = it },
             summary = "Fällt DoT aus, fragt die App denselben Anbieter verschlüsselt über HTTPS (Port 443), " +

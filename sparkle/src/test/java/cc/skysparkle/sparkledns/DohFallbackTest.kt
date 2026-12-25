@@ -158,6 +158,12 @@ class ForeignFallbackTest {
         org.junit.Assert.assertNotNull(cache.get(query))
         now = 31_000
         org.junit.Assert.assertNull("foreign answer must not outlive 30 s", cache.get(query))
+        org.junit.Assert.assertNull("foreign answer must never be served stale", cache.getStale(query))
+        org.junit.Assert.assertFalse(cache.hasStale(query))
+        val own = DnsMessage.buildQuery("example.org")
+        cache.put(own, dnsResponse(own, ttls = listOf(60)))
+        now += 61_000
+        org.junit.Assert.assertNotNull("own resolver answers stay usable stale", cache.getStale(own))
         org.junit.Assert.assertEquals(30L, answerTtl(capped, 0))
         org.junit.Assert.assertEquals(30L, answerTtl(capped, 1))
         org.junit.Assert.assertEquals(3600L, answerTtl(answer, 0))
