@@ -112,4 +112,56 @@ class DnsCacheTest {
         assertNull(small.get(b))
         assertNotNull(small.get(c))
     }
+
+    @Test
+    fun expiredAnswerIsOnlyServedStaleWithShortTtl() {
+        val query = DnsMessage.buildQuery("stale.example")
+        cache.put(query, dnsResponse(query, ttls = listOf(60)))
+        now += 61_000
+
+        assertNull(cache.get(query))
+        val second = DnsMessage.buildQuery("STALE.example")
+        val stale = requireNotNull(cache.getStale(second))
+        assertEquals(second[0], stale[0])
+        assertEquals(second[1], stale[1])
+        assertEquals(30L, answerTtl(stale))
+    }
+
+    @Test
+    fun staleWindowEndsAfterSixHours() {
+        val query = DnsMessage.buildQuery("old.example")
+        cache.put(query, dnsResponse(query, ttls = listOf(60)))
+        now += 60_000 + 6L * 60 * 60 * 1000 - 1
+        assertNotNull(cache.getStale(query))
+        now += 1
+        assertNull(cache.getStale(query))
+        assertEquals(0, cache.usage().entries)
+    }
+
+    @Test
+    fun freshAnswerKeepsItsRealTtlOnTheStalePath() {
+        val query = DnsMessage.buildQuery("fresh.example")
+        cache.put(query, dnsResponse(query, ttls = listOf(300)))
+        now += 100_000
+        assertEquals(200L, answerTtl(requireNotNull(cache.getStale(query))))
+    }
+
+    @Test
+    fun serverFailureIsNeverCachedForStaleUse() {
+        val query = DnsMessage.buildQuery("broken.example")
+        cache.put(query, dnsResponse(query, rcode = 2, ttls = listOf(60)))
+        assertNull(cache.getStale(query))
+    }
+
+    @Test
+    fun hasStaleOnlyForExpiredAnswersInsideTheWindow() {
+        val query = DnsMessage.buildQuery("timer.example")
+        assertEquals(false, cache.hasStale(query))
+        cache.put(query, dnsResponse(query, ttls = listOf(60)))
+        assertEquals(false, cache.hasStale(query))
+        now += 60_000
+        assertEquals(true, cache.hasStale(query))
+        now += 6L * 60 * 60 * 1000
+        assertEquals(false, cache.hasStale(query))
+    }
 }

@@ -12,6 +12,11 @@ object FilterFiles {
     internal const val ADGUARD = "https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt"
 
     private fun domains(id: String) = BASE + "wildcard/$id-onlydomains.txt"
+    internal val BYPASS = domains("doh-vpn-proxy-bypass")
+    // The bypass list also names VPN services. The user's own VPN app must
+    // still reach its servers while this tunnel runs (for example right
+    // before a Wi-Fi automation hands over to it); removable like any exception.
+    internal val BYPASS_DEFAULT_EXCEPTIONS = listOf("surfshark.com", "surfshark.app", "surfshark.net", "surfshark.io")
 
     val presets = linkedMapOf(
         "HaGeZi PRO++" to domains("pro.plus"),
@@ -20,6 +25,7 @@ object FilterFiles {
         "HaGeZi DynDNS" to domains("dyndns"),
         "HaGeZi Badware Hoster" to domains("hoster"),
         "HaGeZi Spam TLDs" to SPAM_TLDS,
+        "HaGeZi DoH/VPN/TOR/Proxy Bypass" to BYPASS,
         "OISD Big" to "https://big.oisd.nl/domainswild2",
         "StevenBlack" to "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
         "AdGuard DNS" to ADGUARD
@@ -91,7 +97,8 @@ object FilterFiles {
             .put("allow", JSONArray(Blocklist.allowed.value)).put("block", JSONArray(Blocklist.custom.value))
             .put("interval", prefs.updateInterval.name).put("wifi", prefs.wifi)
             .put("unmetered", prefs.updateWifiOnly).put("charging", prefs.charging)
-            .put("boot", prefs.boot).toString()
+            .put("boot", prefs.boot)
+            .put("doh_fallback", prefs.dohFallback).put("doh_fallback_url", prefs.dohFallbackUrl).toString()
         require(text.length <= 4_000_000)
         val output = encode(text)
         requireNotNull(context.contentResolver.openOutputStream(uri, "wt")).bufferedWriter().use { it.write(output) }
@@ -120,6 +127,10 @@ object FilterFiles {
         prefs.charging = root.optBoolean("charging")
         prefs.updateWifiOnly = root.optBoolean("unmetered", true)
         prefs.boot = root.optBoolean("boot", true)
+        prefs.dohFallback = root.optBoolean("doh_fallback", true)
+        // An own URL is taken only when it is a valid HTTPS endpoint.
+        root.optString("doh_fallback_url", "").takeIf { it.isBlank() || DohFallbackPlan.validOwn(it) != null }
+            ?.let { prefs.dohFallbackUrl = it }
         AutoUpdate.apply(context)
         if (startApproved) Blocklist.startDue(context)
     }

@@ -31,6 +31,10 @@ class MemoryBudgetTest {
         assertEquals(original, c.usage())
         now = 1500
         assertNull(c.get(q))
+        // Within the RFC 8767 stale window the entry still holds its budget.
+        assertEquals(original.bytes, c.usage().bytes)
+        now = 1000 + 6L * 60 * 60 * 1000
+        assertNull(c.get(q))
         assertEquals(0L, c.usage().bytes)
         assertEquals(original.bytes, c.usage().peak)
     }

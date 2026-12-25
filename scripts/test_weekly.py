@@ -33,6 +33,42 @@ class DependencyTests(unittest.TestCase):
 
 
 class ProbeTests(unittest.TestCase):
+    def test_dot_explicit_stop_cycles_are_mandatory_and_report_outliers(self):
+        from check_probe import dot_stop_recovery
+        phases = ("stop", "stop-repeat-1", "stop-repeat-2", "stop-repeat-3")
+        lines = [f"strictDns={phase} uncachedA=ok elapsedMs={duration} attempts=1"
+                 for phase, duration in zip(phases, (101, 310, 9038, 410))]
+        self.assertIn("cycles=4 maxMs=9038 over5s=1", dot_stop_recovery("\n".join(lines))[-1])
+        with self.assertRaises(ValueError):
+            dot_stop_recovery("\n".join(lines[:-1]))
+        with self.assertRaises(ValueError):
+            dot_stop_recovery("\n".join(lines).replace("elapsedMs=9038", "elapsedMs=30001"))
+
+    def test_sustained_dot_requires_duration_and_all_parallel_queries(self):
+        from check_probe import sustained_dot
+        valid = "sustainedDot=ok intervals=61 parallelQueries=36 elapsedMs=120100"
+        for quick in (True, False):
+            self.assertIn("61 intervals", sustained_dot(valid, quick=quick)[0])
+            for bad in ("", "sustainedDot=ok intervals=6 parallelQueries=36 elapsedMs=10100",
+                        "sustainedDot=ok intervals=61 parallelQueries=35 elapsedMs=120100",
+                        "sustainedDot=ok intervals=61 parallelQueries=36 elapsedMs=119999"):
+                with self.assertRaises(ValueError):
+                    sustained_dot(bad, quick=quick)
+
+    def test_sustained_doh_requires_independent_and_bound_for_all_queries(self):
+        from check_probe import sustained_dns
+        lines = [f"sustained{mode}Doh=ok queries=50 elapsedMs=113000"
+                 for mode in ("Normal", "Independent", "Bound", "")]
+        self.assertEqual(len(sustained_dns("\n".join(lines))), 4)
+        for index in range(len(lines)):
+            with self.assertRaises(ValueError):
+                sustained_dns("\n".join(lines[:index] + lines[index + 1:]))
+        for metric in ("queries=49", "elapsedMs=97999"):
+            invalid = lines.copy()
+            invalid[1] = invalid[1].replace("queries=50" if metric.startswith("queries") else "elapsedMs=113000", metric)
+            with self.assertRaises(ValueError):
+                sustained_dns("\n".join(invalid))
+
     def test_strict_dns_must_answer_after_both_recovery_paths(self):
         from check_probe import restored_dns
         base = "strictDns=baseline uncachedA=ok elapsedMs=90 attempts=1"
@@ -83,8 +119,25 @@ class ProbeTests(unittest.TestCase):
         start, end = b"qt-control-start", b"qt-control-end"
         check_capture(start + end)
         for payload in (b"", end, start, end + start, start + b"QT-UPSTREAM-test" + end,
-                        start + b"qt-ipv6-egress" + end, start + b"qt-local-x" + end,
+                        start + b"qt-ipv6-egress" + end, start + b"qt-local-x" + end, start + end + b"qt-native-recovery-test",
                         start + end + b"\x02my\x07nextdns\x02io\x00",
                         start + end + b"\x04TEST\x07nextdns\x02io\x00"):
             with self.assertRaises(ValueError):
                 check_capture(payload)
+
+    def test_android37_lan_control_requires_granted_direct_and_vpn(self):
+        from check_probe import android37_lan_controls
+        capture = b"qt-lan-preflight qt-control-start qt-control-end"
+        logs = "lanPermission=denied_unreachable\nlanPermission=granted_direct_ok\nlanPermission=granted_vpn_ok"
+        self.assertIn("ungranted=unreachable", android37_lan_controls(capture, logs))
+        for bad in (logs.replace("granted_direct_ok", "failed"),
+                    logs.replace("granted_vpn_ok", "failed"),
+                    logs.replace("denied_unreachable", "unknown")):
+            with self.assertRaises(ValueError):
+                android37_lan_controls(capture, bad)
+        with self.assertRaises(ValueError):
+            android37_lan_controls(b"qt-control-start qt-lan-preflight qt-control-end", logs)
+        with self.assertRaises(ValueError):
+            android37_lan_controls(b"qt-lan-ungranted " + capture, logs)
+        self.assertIn("ungranted=reachable", android37_lan_controls(
+            b"qt-lan-ungranted " + capture, logs.replace("denied_unreachable", "denied_reachable")))

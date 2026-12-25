@@ -11,7 +11,7 @@ internal class ListDns(private val context: Context) : Dns {
     override fun lookup(hostname: String): List<InetAddress> {
         val provider = Prefs(context).resolve()
         if (provider.url.isEmpty()) throw UnknownHostException("Zuerst DNS-Anbieter in QuickTile aktivieren")
-        val client = DohClient(context, provider, { DohVpnService.protectUpdate(it) })
+        val client = DohClient(context, provider, protectSocket = { DohVpnService.protectUpdate(it) })
         try {
             val query = DnsMessage.buildQuery(hostname).apply { put16(this, 0, 0) }
             return listAddresses(query, client.query(query))

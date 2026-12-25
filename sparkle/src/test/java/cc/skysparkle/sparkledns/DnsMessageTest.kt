@@ -58,6 +58,24 @@ class DnsMessageTest {
     }
 
     @Test
+    fun diagnosticOptIsAddedOnlyToSimpleQueriesAndRemovedFromClientReply() {
+        val plain = DnsMessage.buildQuery("example.org")
+        val extended = DnsMessage.withDiagnosticEdns(plain)
+        assertEquals(1, u16(extended, 10))
+        assertEquals(1232, DnsMessage.udpLimit(extended))
+        assertSame(extended, DnsMessage.withDiagnosticEdns(extended))
+        val checkingDisabled = plain.copyOf().apply { this[3] = 16 }
+        assertSame(checkingDisabled, DnsMessage.withDiagnosticEdns(checkingDisabled))
+        val reply = extended.copyOf().apply { this[2] = 0x81.toByte(); this[3] = 0x82.toByte() }
+        val clientReply = DnsMessage.diagnosticReplyForClient(plain, reply)
+        assertEquals(0, u16(clientReply, 10))
+        assertEquals(plain.size, clientReply.size)
+        assertEquals(2, DnsMessage.rcode(clientReply))
+        assertSame(reply, DnsMessage.diagnosticReplyForClient(extended, reply))
+        assertEquals(1, u16(reply, 10))
+    }
+
+    @Test
     fun servfailAndResponseFlags() {
         val query = DnsMessage.buildQuery("example.com")
 

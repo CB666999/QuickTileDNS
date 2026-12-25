@@ -112,11 +112,9 @@ internal object QuickActionResolver {
                 kind = QuickActionKind.DnsAuto
             )
         }
-        val prefs = Prefs(context)
-        dns.providers.filter { it.selectedForCycle }.forEach { entry ->
+        dns.providers.filter { it.selectedForCycle && it.target.dohProfileId == null }.forEach { entry ->
             val hostname = entry.target.value
-            val transport = if (entry.target.dohProfileId != null ||
-                (!entry.predefined && prefs.transportChoice(hostname) == DnsTransport.DOH)) DnsTransport.DOH else DnsTransport.DOT
+            val transport = DnsTransport.DOT
             actions += QuickAction(
                 label = entry.name,
                 description = hostname,

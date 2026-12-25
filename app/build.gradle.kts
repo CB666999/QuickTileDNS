@@ -7,8 +7,8 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
-// An optional per-installation release channel. No personal repository is compiled by default.
-val updateRepository = providers.gradleProperty("updateRepository").orElse("").get()
+// Public project channel; distributors may override it or disable it with an empty property.
+val updateRepository = providers.gradleProperty("updateRepository").orElse("CB666999/QuickTileDNS").get()
 require(updateRepository.isEmpty() || (updateRepository.matches(Regex("[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}")) && updateRepository.substringAfter('/') !in setOf(".", ".."))) {
     "updateRepository must be a GitHub owner/repository"
 }
@@ -25,8 +25,8 @@ android {
         applicationId = "com.rbn.qtsettings.sparkledns"
         minSdk = 29
         targetSdk = 37
-        versionCode = 42
-        versionName = "2.5.17"
+        versionCode = 86
+        versionName = "1.0"
         buildConfigField("String", "UPDATE_REPOSITORY", "\"$updateRepository\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

@@ -8,10 +8,26 @@ def check_capture(data):
     start, end = data.find(b"qt-control-start"), data.find(b"qt-control-end")
     if start < 0 or end <= start:
         raise ValueError("Missing or incomplete IPv4 capture controls")
-    for marker in (b"qt-local-", b"qt-upstream-", b"qt-load-", b"qt-ipv6-egress",
+    for marker in (b"qt-local-", b"qt-upstream-", b"qt-load-", b"qt-ipv6-egress", b"qt-native-recovery-", b"qt-dns-bypass",
                    b"\x02my\x07nextdns\x02io\x00", b"\x04test\x07nextdns\x02io\x00"):
         if marker in data:
             raise ValueError("Unexpected egress: " + repr(marker))
+
+
+def android37_lan_controls(capture, metrics):
+    """Classify the permission experiment without dropping the VPN controls."""
+    denied = re.search(r"lanPermission=denied_(reachable|unreachable)\b", metrics)
+    if not denied or "lanPermission=granted_direct_ok" not in metrics or "lanPermission=granted_vpn_ok" not in metrics:
+        raise ValueError("Missing Android 37 LAN permission control results")
+    if denied[1] == "reachable":
+        if capture.find(b"qt-lan-ungranted") < 0:
+            raise ValueError("Missing ungranted LAN control in capture")
+    elif b"qt-lan-ungranted" in capture:
+        raise ValueError("Unreachable LAN control unexpectedly captured")
+    preflight, start = capture.find(b"qt-lan-preflight"), capture.find(b"qt-control-start")
+    if preflight < 0 or start <= preflight:
+        raise ValueError("Missing granted direct LAN control before VPN")
+    return "Android 37 LAN permission: ungranted=" + denied[1] + ", granted=direct and VPN OK"
 
 
 def dot_after_control(data):
@@ -86,9 +102,43 @@ def restored_dns(metrics, phases=("baseline", "stop", "client-loss")):
     return results
 
 
-def report(native_control=False):
+def sustained_dns(metrics):
+    summaries = []
+    for mode in ("Normal", "Independent", "Bound", ""):
+        match = re.search(rf"sustained{mode}Doh=ok queries=50 elapsedMs=(\d+)\b", metrics)
+        if not match or int(match[1]) < 98000:
+            raise ValueError(f"Missing sustained DoH verification: {mode or 'all'}")
+        summaries.append(f"Sustained DoH {mode or 'all'}: 50 queries, {match[1]} ms")
+    return summaries
+
+
+def sustained_dot(metrics, quick=False):
+    intervals = 61
+    match = re.search(rf"sustainedDot=ok intervals={intervals} parallelQueries=36 elapsedMs=(\d+)\b", metrics)
+    if not match or int(match[1]) < (intervals - 1) * 2000:
+        raise ValueError("Missing sustained DoT and concurrent upstream verification")
+    return [f"Sustained DoT: {intervals} intervals, 36 parallel queries, {match[1]} ms"]
+
+
+def dot_stop_recovery(metrics):
+    phases = ("stop", "stop-repeat-1", "stop-repeat-2", "stop-repeat-3")
+    results = restored_dns(metrics, phases)
+    durations = [int(re.search(rf"strictDns={phase} uncachedA=ok elapsedMs=(\d+)", metrics)[1])
+                 for phase in phases]
+    slow = sum(value > 5000 for value in durations)
+    return [*results, f"DoT explicit stop recovery: cycles={len(durations)} maxMs={max(durations)} over5s={slow}"]
+
+
+def report(native_control=False, expected_doh=False, expected_dot=False):
     capture = Path("/tmp/quicktile.pcap").read_bytes()
     print("Capture bytes:", len(capture), "control markers:", capture.count(b"qt-control-"))
+    # Count synthetic cleartext indicators even when an earlier failing device
+    # test did not reach the end control. A missing control remains a hard failure.
+    lowered = capture.lower()
+    print("Capture synthetic DNS markers:",
+          {prefix.decode(): lowered.count(prefix) for prefix in
+           (b"qt-upstream-", b"qt-local-", b"qt-load-", b"qt-ipv6-egress", b"qt-native-recovery-")})
+    import os
     check_capture(capture)
     # Native DNS handshake counters, including failed runs; do not treat these
     # counters as proof of encryption/validation or change the acceptance criteria.
@@ -101,6 +151,10 @@ def report(native_control=False):
         print("\n".join(summary))
         (folder/"probe.md").write_text("\n\n".join(summary) + "\n")
         return
+    if "knownDnsBypass=blocked" not in metrics:
+        raise ValueError("Missing known external DNS bypass verification")
+    if "directHttps=ok" not in metrics:
+        raise ValueError("Missing real HTTPS connectivity with local filtering")
     match = re.search(r"queries=200 cpuMs=\d+ elapsedMs=\d+ baseKiB=\d+ peakKiB=\d+", metrics)
     if not match:
         raise ValueError("No workload measurements")
@@ -110,9 +164,15 @@ def report(native_control=False):
         raise ValueError("BatteryStats estimate unavailable")
     if float(estimate[1]) > 50:
         raise ValueError("Emulator workload exceeded 50 mAh")
-    summary = ["IPv4 control exchange OK, no cleartext probe names or IPv6 marker captured",
+    summary = ["Ordinary HTTPS with local filtering: OK",
+               "IPv4 control exchange OK, no cleartext probe names or IPv6 marker captured",
+               "Scope: full IPv4 routing and arbitrary IPv4 port 53 interception; known encrypted DNS endpoints tested. Unknown HTTPS DNS endpoints may evade filtering",
                *restored_dns(metrics),
+               *((dot_stop_recovery(metrics) + sustained_dot(metrics, os.getenv("QT_QUICK") == "1")) if expected_dot else []),
+               *(sustained_dns(metrics) if expected_doh else []),
                match.group(), "Emulator computed drain (device, mAh): " + estimate[1]]
+    if os.getenv("QT_LAN_AUDIT") == "1":
+        summary.append(android37_lan_controls(capture, metrics))
     if float(estimate[1]) == 0:
         summary.append("No measurable emulator energy estimate. Use process CPU and wake-lock data as proxies.")
     print("\n".join(summary))
@@ -121,4 +181,4 @@ def report(native_control=False):
 
 if __name__ == "__main__":
     import sys
-    report(native_control=sys.argv[1:] == ["native"])
+    report(native_control=sys.argv[1:] == ["native"], expected_doh=sys.argv[1:] == ["doh"], expected_dot=sys.argv[1:] == ["dot"])

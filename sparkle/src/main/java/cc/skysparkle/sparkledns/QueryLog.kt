@@ -59,7 +59,10 @@ object QueryLog {
 
     fun record(question: DnsMessage.Question?, status: QueryStatus, latencyMs: Int, uid: Int,
         rcode: Int? = null, resolver: String = "NextDNS", protocol: String = "DoH",
-        blockedBy: List<String>? = null) {
+        blockedBy: List<String>? = null,
+        failureSource: String? = null, authenticatedResponse: ByteArray? = null) {
+        if (question != null && status != QueryStatus.BLOCKED)
+            DnsDiagnosis.query(protocol, status, latencyMs, question, rcode, failureSource, authenticatedResponse)
         if (!recording || question == null) return
         synchronized(this) {
             if (recording) add(question, status, latencyMs, uid, rcode, resolver, protocol, blockedBy)

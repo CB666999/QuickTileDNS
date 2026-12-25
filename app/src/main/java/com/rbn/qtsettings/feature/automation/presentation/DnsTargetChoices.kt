@@ -21,7 +21,8 @@ import com.rbn.qtsettings.utils.Constants.WIFI_DNS_ACTION_DEFAULT
 @Composable
 internal fun DnsTargetChoices(mode: String, hostname: String?, providers: List<DnsHostnameEntry>, query: String,
                               onTarget: (String, String?) -> Unit, wifiDefaultLabel: String? = null) {
-    val keys = (if (wifiDefaultLabel != null) listOf("default", "off", "auto") else listOf("off", "auto")) + providers.map { it.id }
+    val keys = (if (wifiDefaultLabel != null) listOf("default", "off", "auto") else listOf("off", "auto")) +
+        providers.filter { it.dohProfileId == null }.map { it.id }
     val matchingKeys = keys.filter { key ->
         val title = when (key) {
             "default" -> stringResource(R.string.wifi_rule_action_default) + " " + wifiDefaultLabel

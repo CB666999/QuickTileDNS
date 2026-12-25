@@ -66,6 +66,30 @@ object Packet {
         return p
     }
 
+    // Tell the local UDP socket that a prohibited egress path is unavailable.
+    // The ICMP packet exists only inside the TUN; no forbidden datagram is sent.
+    internal fun udpPortUnreachable(original: ByteArray, length: Int): ByteArray? {
+        val ihl = ipv4HeaderLength(original, length, 17) ?: return null
+        if (u16(original, 2) < ihl + 8) return null
+        val dst = i32(original, 16)
+        val firstOctet = dst ushr 24
+        if (firstOctet == 0 || firstOctet >= 224) return null
+        val quote = ihl + 8
+        val reply = ByteArray(28 + quote)
+        reply[0] = 0x45
+        put16(reply, 2, reply.size)
+        reply[8] = 64
+        reply[9] = 1 // ICMP
+        put32(reply, 12, dst)
+        put32(reply, 16, i32(original, 12))
+        put16(reply, 10, checksum(reply, 0, 20, 0))
+        reply[20] = 3 // Destination unreachable
+        reply[21] = 3 // Port unreachable
+        original.copyInto(reply, 28, 0, quote)
+        put16(reply, 22, checksum(reply, 20, reply.size - 20, 0))
+        return reply
+    }
+
     private fun sum16(b: ByteArray, off: Int, len: Int): Long {
         var sum = 0L
         var i = off
@@ -169,6 +193,52 @@ object DnsMessage {
             p += 10 + length
         }
         return 512
+    }
+
+    /** RFC 6891: an empty EDNS0 OPT announces support for EDNS options.
+     * EDE is a server response option, not something a client can demand.
+     * Only augment an unsigned, simple single-question query; never change DO/CD,
+     * existing OPT, TSIG or any EDNS options.
+     */
+    internal fun withDiagnosticEdns(query: ByteArray): ByteArray {
+        if (query.size !in 17..65524 || u16(query, 2) != 0x0100 ||
+            u16(query, 4) != 1 || (6..11).any { query[it].toInt() != 0 } ||
+            (skipName(query, 12) ?: return query) + 4 != query.size) return query
+        val out = query.copyOf(query.size + 11)
+        put16(out, 10, 1)
+        put16(out, query.size + 1, 41)
+        put16(out, query.size + 3, 1232)
+        return out
+    }
+
+    /** Strip only an appended, terminal OPT from a reply to a non-EDNS query.
+     * Never relocate compressed resource records; fail safely if the provider
+     * used an unexpected layout or a nonzero extended RCODE.
+     */
+    internal fun diagnosticReplyForClient(query: ByteArray, response: ByteArray): ByteArray {
+        if (withDiagnosticEdns(query) === query || response.size < 12 || u16(response, 10) == 0) return response
+        var pos = 12
+        repeat(u16(response, 4)) {
+            pos = (skipName(response, pos) ?: return response) + 4
+            if (pos > response.size) return response
+        }
+        val ordinary = u16(response, 6) + u16(response, 8)
+        val total = ordinary + u16(response, 10)
+        repeat(total) { index ->
+            val start = pos
+            pos = skipName(response, pos) ?: return response
+            if (pos + 10 > response.size) return response
+            val end = pos + 10 + u16(response, pos + 8)
+            if (end > response.size) return response
+            if (u16(response, pos) == 41) {
+                if (index != total - 1 || index < ordinary || end != response.size ||
+                    response[start].toInt() != 0 || response[pos + 4].toInt() != 0)
+                    return servfail(query) ?: response
+                return response.copyOf(start).apply { put16(this, 10, u16(response, 10) - 1) }
+            }
+            pos = end
+        }
+        return response
     }
 
     fun servfail(query: ByteArray): ByteArray? = errorReply(query, RCODE_SERVFAIL)

@@ -49,7 +49,8 @@ fun DnsProvidersScreen(
     val scroll = rememberScrollState()
     var viewport by remember { mutableStateOf<Rect?>(null) }
     var infoId by rememberSaveable { mutableStateOf<String?>(null) }
-    val entries = state.unifiedRows.takeIf { it.isNotEmpty() } ?: state.settings.providers.map { it.toRowEntry() }
+    val entries = (state.unifiedRows.takeIf { it.isNotEmpty() } ?: state.settings.providers.map { it.toRowEntry() })
+        .filter { it.dohProfileId == null }
     val context = androidx.compose.ui.platform.LocalContext.current
     var pendingProfile by rememberSaveable { mutableStateOf<String?>(null) }
     val vpnPermission = androidx.activity.compose.rememberLauncherForActivityResult(
@@ -107,9 +108,7 @@ fun DnsProvidersScreen(
                         onSelectionChanged = { id, selected -> onAction(DnsSettingsAction.Selected(id, selected)) },
                         onOrderCommitted = onReorder,
                         onSetActive = { entry ->
-                            val prefs = cc.skysparkle.sparkledns.Prefs(context)
-                            val requiresVpn = entry.dohProfileId != null || com.rbn.qtsettings.platform.dns.SparkleBridge.enabled(context) ||
-                                (!entry.isPredefined && prefs.transportChoice(entry.hostname) == cc.skysparkle.sparkledns.DnsTransport.DOH)
+                            val requiresVpn = com.rbn.qtsettings.platform.dns.SparkleBridge.enabled(context)
                             val consent = if (requiresVpn) android.net.VpnService.prepare(context) else null
                             if (consent != null) {
                                 pendingProfile = entry.id

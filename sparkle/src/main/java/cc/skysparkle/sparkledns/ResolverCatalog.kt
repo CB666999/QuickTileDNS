@@ -32,7 +32,7 @@ object ResolverCatalog {
         }
     }
 
-    fun automatic(host: String): DohProvider? = standard(host) ?: dot(host)
+    fun automatic(host: String): DohProvider? = dot(host)
 
     fun dot(host: String): DohProvider? {
         if (!valid(host)) return null

@@ -9,7 +9,9 @@ import android.net.VpnService
 import android.os.PowerManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.*
+import androidx.compose.ui.Modifier
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
 import cc.skysparkle.sparkledns.*
@@ -47,6 +49,8 @@ internal fun FilterSystem(connect: () -> Unit, close: () -> Unit, onGrantSetting
     val busy by Blocklist.busy.collectAsState()
     val gateway = remember { AndroidDnsSystemGateway(context) }
     var boot by remember { mutableStateOf(prefs.boot) }
+    var dohFallback by remember { mutableStateOf(prefs.dohFallback) }
+    var dohFallbackUrl by remember { mutableStateOf(prefs.dohFallbackUrl) }
     var message by remember { mutableStateOf("") }
     var pending by remember { mutableStateOf<android.net.Uri?>(null) }
     var testing by remember { mutableStateOf(false) }
@@ -68,6 +72,8 @@ internal fun FilterSystem(connect: () -> Unit, close: () -> Unit, onGrantSetting
                 }.getOrDefault("Sicherung fehlgeschlagen. Passwort und Datei prüfen.")
             }
             boot = prefs.boot
+            dohFallback = prefs.dohFallback
+            dohFallbackUrl = prefs.dohFallbackUrl
         }
     }
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
@@ -177,6 +183,24 @@ internal fun FilterSystem(connect: () -> Unit, close: () -> Unit, onGrantSetting
         SettingsSwitchRow("Nach Neustart verbinden", boot, { boot = it; prefs.boot = it },
             summary = "Nur bei aktivierten Filtern, gültigem DoT- oder DoH-Profil und VPN-Freigabe.")
         HorizontalDivider()
+        SettingsSwitchRow("DoH-Notfallweg", dohFallback, { dohFallback = it; prefs.dohFallback = it },
+            summary = "Fällt DoT aus, fragt die App denselben Anbieter verschlüsselt über HTTPS (Port 443), " +
+                "bis DoT wieder antwortet. Nie unverschlüsselt. Wirkt ab dem nächsten Verbinden.")
+        if (dohFallback) {
+            val ownInvalid = dohFallbackUrl.isNotBlank() && DohFallbackPlan.validOwn(dohFallbackUrl) == null
+            OutlinedTextField(dohFallbackUrl, {
+                dohFallbackUrl = it.take(512)
+                if (it.isBlank() || DohFallbackPlan.validOwn(it) != null) prefs.dohFallbackUrl = it
+            }, Modifier.fillMaxWidth(), singleLine = true,
+                label = { Text("Eigene DoH-Adresse (optional)") },
+                placeholder = { Text("leer = automatisch") },
+                isError = ownInvalid,
+                supportingText = {
+                    Text(if (ownInvalid) "Nur https://… auf Port 443, ohne Benutzer, Abfrage oder Fragment. Bis zur Korrektur gilt automatisch."
+                        else "Leer: DoH-Adresse des gewählten Anbieters, z. B. https://dns.quad9.net/dns-query.")
+                })
+        }
+        HorizontalDivider()
         MemoryDetails()
         HorizontalDivider()
         Text("Filtersicherung", style = MaterialTheme.typography.titleMedium)
@@ -199,6 +223,8 @@ internal fun FilterSystem(connect: () -> Unit, close: () -> Unit, onGrantSetting
                     }.getOrDefault("Import fehlgeschlagen")
                 }
                 boot = prefs.boot
+                dohFallback = prefs.dohFallback
+                dohFallbackUrl = prefs.dohFallbackUrl
             }
         }, dismissLabel = "Abbrechen") {
             SettingsSwitchRow("Aktive Listen automatisch laden", startLists, { startLists = it },

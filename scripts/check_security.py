@@ -27,6 +27,9 @@ for root in (app, sparkle):
             check(item.get(android+'exported') == 'false', 'Private component exposed ' + name)
     for path in (root/'java').rglob('*.kt'):
         code = path.read_text()
+        # The VPN-owning UID must never issue an unbound raw resolver request.
+        check('DnsResolver' not in code or not re.search(r'\.\s*(?:rawQuery|query)\s*\(\s*null\s*,', code),
+              'Review unbound raw DNS request in ' + str(path))
         for pattern in (r'github_pat_[A-Za-z0-9_]{20}', r'ghp_[A-Za-z0-9]{30}', r'BEGIN .*PRIVATE KEY',
                         r'\.hostnameVerifier\s*[{(]', r'\.setDefaultSSLSocketFactory\('):
             check(not re.search(pattern, code), 'Review credential or TLS policy in ' + str(path))
@@ -49,7 +52,17 @@ check(len(paths) == 1 and paths[0].tag == 'cache-path' and paths[0].get('path') 
       'Installer can read outside verified-update')
 
 for path, terms in {
-    dns/'DohClient.kt': ['.dns(BootstrapDns(', '.socketFactory(ProtectedSocketFactory(', '.followRedirects(false)'],
+    dns/'DohClient.kt': ['if (!provider.isDot) throw IOException', 'DotTransport(provider.name, protectSocket', 'bootstrap.value.resolve(provider.name, budget)', 'if (!protect(socket)) throw IOException'],
+    dns/'DotTransport.kt': ['DotTransport("dns.quad9.net", protect, { ips }, diagnosticStage = "bootstrap-transport", laneCount = 1,\n        idleLimitMs = DOT_BOOTSTRAP_MAX_IDLE_MS)', 'ProtectedSocketFactory(protect).createSocket()', 'endpointIdentificationAlgorithm = "HTTPS"', 'serverNames = listOf(SNIHostName(host))', 'fresh.startHandshake()', 'lock.tryLock(remaining(), TimeUnit.MILLISECONDS)'],
+    dns/'Prefs.kt': ['fun provider(host: String): DohProvider? = ResolverCatalog.dot(host)', 'fun selectedDohProvider(): DohProvider? = null', 'transport == DnsTransport.DOT'],
+    dns/'DohVpnService.kt': ['if (!candidate.isDot) return LiveResolverSwitch.UNSUPPORTED', 'if (!provider.isDot) {',
+                             'return if (provider.isDot && prefs.dohFallback) DohFallbackPlan.provider(provider.name, prefs.dohFallbackUrl) else null'],
+    # DoT stays the primary transport. The DoH emergency path is HTTPS only, uses
+    # protected sockets, resolves only its own host and never follows redirects.
+    dns/'DohFallback.kt': ['requireNotNull(provider.url.toHttpUrlOrNull()?.takeIf { it.isHttps })', '.socketFactory(ProtectedSocketFactory(protect))',
+                           '.proxy(Proxy.NO_PROXY)', '.followRedirects(false)', '.followSslRedirects(false)', '.retryOnConnectionFailure(false)',
+                           'if (!hostname.equals(host, ignoreCase = true)) throw UnknownHostException', 'it.url.toHttpUrlOrNull()?.port == 443',
+                           'DnsMessage.question(body) != DnsMessage.question(query)'],
     dns/'Ddns.kt': ['ListDns(context)', '.followRedirects(false)', '.followSslRedirects(false)', '.proxy(Proxy.NO_PROXY)', 'url.isHttps', 'https://www.duckdns.org/update'],
     dns/'ReleaseSource.kt': ['.dns(ListDns(', '.followRedirects(false)', 'https://api.github.com/repos/$repository/contents/'],
     dns/'Blocklist.kt': ['.dns(ListDns(', '.followSslRedirects(false)', '!address.isHttps'],
@@ -61,6 +74,47 @@ for path, terms in {
     for term in terms:
         check(term in source, 'Review required control in ' + str(path) + ' (' + term + ')')
     check('Dns.SYSTEM' not in source and 'InetAddress.getByName(' not in source, 'System fallback in ' + str(path))
+check('class OkHttpTransport' not in (dns/'DohClient.kt').read_text(), 'HTTP DNS transport reintroduced')
+# A retry MUST not reuse another idle TLS socket after a failed exchange.
+dot = (dns/'DotTransport.kt').read_text()
+check('exchange(message, timeoutMs, forceFresh = true, avoid = previous)' in dot and
+      'exchange(message, timeoutMs, forceFresh = false)' in dot and
+      'lane.select(token, forceFresh, adaptiveIdle?.limitMs() ?: baseIdleLimitMs)' in dot and
+      'DOT_MAX_IDLE_MS = 10_000L' in dot and
+      'DOT_BOOTSTRAP_MAX_IDLE_MS = 10_000L' in dot and
+      'idle >= idleLimitMs' in dot and
+      'idle >= effectiveIdleLimitMs' in dot and
+      'if (diagnosticStage == "transport") DotIdlePolicy(idleLimitMs) else null' in dot,
+      'DoT retry or idle-connection safety policy changed')
+# Require the full IPv4 route and independent forwarding paths. No split
+# routing or apps excluded, DNS/53 only goes to the local resolver.
+service = (dns/'DohVpnService.kt').read_text()
+check('setMetered(false)' not in service, 'VPN must not report mobile data as unmetered')
+# Always-on VPN: only the system start (BIND_VPN_SERVICE, not exported) may record a
+# request from the saved configuration; any other start without a request stays closed.
+check('if (requestedId == null && intent?.action == VpnService.SERVICE_INTERFACE) {' in service and
+      'android:exported="false" android:foregroundServiceType="systemExempted" android:permission="android.permission.BIND_VPN_SERVICE"' in
+      (sparkle / 'AndroidManifest.xml').read_text(), 'Always-on start must be limited to the system VPN binding')
+check(re.findall(r'\.addRoute\(([^\n]*)\)', service) == ['DNS_ADDRESS, 32', '"0.0.0.0", 0'],
+      'Expected virtual DNS and full IPv4 default route')
+check('fullIpv4Route(links)' in service and 'it.isDefaultRoute' in service and
+      'it.destination.address is java.net.Inet4Address' in service,
+      'Activation must validate full IPv4 route')
+check('Ipv4UdpForwarder(protectUdp' in service and service.count('Ipv4TcpForwarder(') == 2,
+      'Independent TCP DNS and ordinary IPv4 forwards missing')
+check('datagram.dstPort == 53 && datagram.payload.isNotEmpty()) dispatch(datagram)' in service and
+      'if (segment.dport == 53) resolver.dnsTcp.forward(segment)' in service and
+      'DnsEgressPolicy.blockUdp(datagram.dstIp, datagram.dstPort)' in service,
+      'Local DNS/egress guard missing')
+check('allowFamily(OsConstants.AF_INET6)' not in service and
+      'addDisallowedApplication(' not in service and 'addAllowedApplication(' not in service and
+      'allowBypass(' not in service, 'IPv6 or split-routing bypass enabled')
+tcp = (dns/'Ipv4TcpForwarder.kt').read_text()
+udp = (dns/'Ipv4UdpForwarder.kt').read_text()
+check('if (!protect(socket))' in tcp and 'DnsEgressPolicy.blockTcp' in tcp and
+      'if (!protect(created))' in udp and 'packet.dstPort == 53' in udp and
+      'DnsEgressPolicy.blockUdp' in udp, 'Protected IPv4 socket / egress policy missing')
+
 if errors:
     raise SystemExit('\n'.join(errors))
 print('Checked manifest, backup boundaries, update trust, TLS, DNS and credential rules')

@@ -65,7 +65,7 @@ class ShortcutDesignInstrumentedTest {
             "AdGuard" to "dns.adguard-dns.com", "Cloudflare" to "one.one.one.one",
             "NextDNS" to "abc123.dns.nextdns.io", "Quad9" to "dns.quad9.net"
         ).mapIndexed { index, (name, host) ->
-            DnsProvider("$index", name, if (name == "NextDNS") DnsTarget.Hostname("https://dns.nextdns.io/abc123", "profile") else DnsTarget.Hostname(host), name != "NextDNS", true)
+            DnsProvider("$index", name, if (name == "NextDNS") DnsTarget.Hostname("abc123.dns.nextdns.io") else DnsTarget.Hostname(host), name != "NextDNS", true)
         }
         val actions = QuickActionResolver.buildQuickActions(instrumentation.targetContext,
             DnsSettings(toggleOff = false, toggleAuto = false, providers = providers),

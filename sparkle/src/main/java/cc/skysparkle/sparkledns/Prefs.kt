@@ -50,123 +50,77 @@ class Prefs(context: Context) {
         get() = sp.getString("quicktile_nextdns_profile", "").orEmpty()
         set(value) = sp.edit {
             remove("selected_resolver")
+            remove("selected_doh_profile")
             putString("quicktile_nextdns_profile", value)
         }
 
     fun select(host: String) = sp.edit {
+        remove("selected_doh_profile")
         putString("selected_resolver", host)
         putString("quicktile_nextdns_profile", ResolverCatalog.profile(host).orEmpty())
     }
 
-    fun httpsProvider(host: String): DohProvider? {
-        ResolverCatalog.standard(host)?.let { return it }
-        if (!ResolverCatalog.valid(host)) return null
-        val key = ResolverCatalog.key(host)
-        return ResolverCatalog.custom(host, sp.getString("endpoint:$key", "").orEmpty(),
-            sp.getString("bootstrap:$key", "").orEmpty())
-    }
+    // DoH preferences are deliberately inactive after the DoT-only migration.
+    // Keep legacy storage intact so updating this APK never destroys filters,
+    // native hostnames, or archived profile data.
+    fun httpsProvider(host: String): DohProvider? = null
 
     fun transportChoice(host: String): DnsTransport? =
-        sp.getString("transport:${ResolverCatalog.key(host)}", null)?.let { value ->
-            DnsTransport.entries.firstOrNull { it.name == value }
-        }
+        if (ResolverCatalog.valid(host) && sp.contains("transport:${ResolverCatalog.key(host)}")) DnsTransport.DOT else null
 
-    fun setTransport(host: String, transport: DnsTransport): Boolean {
-        val candidate = when (transport) {
-            DnsTransport.DOT -> ResolverCatalog.dot(host)
-            DnsTransport.DOH -> httpsProvider(host)
-        }
-        if (candidate == null) return false
-        return sp.edit().putString("transport:${ResolverCatalog.key(host)}", transport.name).commit()
-    }
+    fun setTransport(host: String, transport: DnsTransport): Boolean =
+        transport == DnsTransport.DOT && ResolverCatalog.dot(host) != null &&
+            sp.edit().putString("transport:${ResolverCatalog.key(host)}", DnsTransport.DOT.name).commit()
 
-    /** An explicit hostname shortcut replaces an independent selection, but never deletes it. */
-    fun chooseHostnameTransport(host: String, transport: DnsTransport): Boolean {
-        val candidate = when (transport) {
-            DnsTransport.DOT -> ResolverCatalog.dot(host)
-            DnsTransport.DOH -> httpsProvider(host)
-        }
-        if (candidate == null) return false
-        return sp.edit().remove("selected_doh_profile")
-            .putString("transport:${ResolverCatalog.key(host)}", transport.name).commit()
-    }
+    fun chooseHostnameTransport(host: String, transport: DnsTransport): Boolean =
+        transport == DnsTransport.DOT && ResolverCatalog.dot(host) != null &&
+            sp.edit().remove("selected_doh_profile")
+                .putString("transport:${ResolverCatalog.key(host)}", DnsTransport.DOT.name).commit()
+
+    fun chooseLiveHostnameTransport(host: String, transport: DnsTransport): Boolean =
+        transport == DnsTransport.DOT && ResolverCatalog.dot(host) != null &&
+            sp.edit().putString("selected_resolver", host)
+                .putString("quicktile_nextdns_profile", ResolverCatalog.profile(host).orEmpty())
+                .remove("selected_doh_profile")
+                .putString("transport:${ResolverCatalog.key(host)}", DnsTransport.DOT.name).commit()
+
+    fun restoreLiveHostnameTransport(oldHost: String, changedHost: String, previous: DnsTransport?): Boolean =
+        sp.edit().putString("selected_resolver", oldHost)
+            .putString("quicktile_nextdns_profile", ResolverCatalog.profile(oldHost).orEmpty())
+            .apply {
+                val key = "transport:${ResolverCatalog.key(changedHost)}"
+                if (previous == null) remove(key) else putString(key, DnsTransport.DOT.name)
+            }.commit()
 
     fun clearTransportChoice(host: String) {
         sp.edit { remove("transport:${ResolverCatalog.key(host)}") }
     }
 
-    fun provider(host: String): DohProvider? {
-        if (!ResolverCatalog.valid(host)) return null
-        val key = ResolverCatalog.key(host)
-        return when (transportChoice(host)) {
-            DnsTransport.DOT -> ResolverCatalog.dot(host)
-            DnsTransport.DOH -> httpsProvider(host)
-            null -> if (sp.contains("transport:$key")) null
-                else if (sp.contains("endpoint:$key")) httpsProvider(host)
-                else ResolverCatalog.automatic(host)
-        }
-    }
+    fun provider(host: String): DohProvider? = ResolverCatalog.dot(host)
 
     fun resetEndpoint(host: String) {
         val key = ResolverCatalog.key(host)
         sp.edit { remove("endpoint:$key"); remove("bootstrap:$key"); remove("transport:$key") }
     }
 
-    fun configure(host: String, endpoint: String, ips: String = ""): Boolean {
-        val server = ResolverCatalog.custom(host, endpoint, ips) ?: return false
-        val key = ResolverCatalog.key(host)
-        return sp.edit()
-            .putString("endpoint:$key", server.url)
-            .putString("bootstrap:$key", server.bootstrap.joinToString(","))
-            .putString("transport:$key", DnsTransport.DOH.name)
-            .commit()
-    }
+    // Legacy APIs are retained only for source and saved-state compatibility.
+    // An obsolete action cannot select, create or connect a DoH profile.
+    fun configure(host: String, endpoint: String, ips: String = ""): Boolean = false
+    fun dohProfiles(): List<CustomServer> = emptyList()
+    fun selectedDohId(): String? = null
+    fun saveDohProfile(id: String?, name: String, endpoint: String): Boolean = false
+    fun saveDohProfileAndSelect(id: String?, name: String, endpoint: String): String? = null
+    fun chooseDohProfile(id: String?): Boolean =
+        id == null && sp.edit().remove("selected_doh_profile").commit()
+    fun deleteDohProfile(id: String): Boolean = false
+    fun selectedDohProvider(): DohProvider? = null
 
-    // Independent DoH profiles are never written to Android's Private DNS hostname.
-    fun dohProfiles(): List<CustomServer> = CustomServers.decode(sp.getString("doh_profiles", "").orEmpty())
-        // Old independent profiles may contain a manually entered IPv4.
-        // Migrate to URL-only configuration; preserve ID, name and endpoint.
-        .map { it.copy(bootstrap = "") }
-        .filter { ResolverCatalog.independent(it) != null }
-
-    fun selectedDohId(): String? = sp.getString("selected_doh_profile", null)
-
-    fun saveDohProfile(id: String?, name: String, endpoint: String): Boolean {
-        val entries = dohProfiles()
-        if (id != null && entries.none { it.id == id }) return false
-        val candidate = CustomServer(id ?: java.util.UUID.randomUUID().toString(),
-            endpoint.trim(), label = name.trim())
-        val validated = ResolverCatalog.independent(candidate) ?: return false
-        // Store normalized values, including the TLS URL, not a synthetic DoT host.
-        val normalized = candidate.copy(url = validated.url, bootstrap = validated.bootstrap.joinToString(","))
-        if (normalized.label.any { it == '\t' || it == '\n' || it == '\r' }) return false
-        val updated = if (id == null) entries + normalized else entries.map { if (it.id == id) normalized else it }
-        return sp.edit().putString("doh_profiles", CustomServers.encode(updated))
-            .putString("selected_doh_profile", normalized.id).commit()
-    }
-
-    fun chooseDohProfile(id: String?): Boolean {
-        if (id != null && dohProfiles().none { it.id == id }) return false
-        return sp.edit().apply {
-            if (id == null) remove("selected_doh_profile") else putString("selected_doh_profile", id)
-        }.commit()
-    }
-
-    fun deleteDohProfile(id: String): Boolean = sp.edit().apply {
-        putString("doh_profiles", CustomServers.encode(dohProfiles().filterNot { it.id == id }))
-        if (selectedDohId() == id) remove("selected_doh_profile")
-    }.commit()
-
-    fun selectedDohProvider(): DohProvider? = selectedDohId()?.let { id ->
-        dohProfiles().firstOrNull { it.id == id }?.let(ResolverCatalog::independent)
-    }
-
-    // A selected but invalid independent profile must not silently fall back.
-    fun filterProvider(host: String?): DohProvider? =
-        if (selectedDohId() != null) selectedDohProvider() else host?.let(::provider)
+    fun filterProvider(host: String?): DohProvider? = host?.let(::provider)
 
     fun resolve(): DohProvider {
-        if (selectedDohId() != null) return selectedDohProvider() ?: DohProvider("unset", "DNS", "")
+        // A retired independent HTTPS selection has no verified TLS hostname.
+        // Do not guess its equivalent or silently use an unrelated old provider.
+        if (sp.contains("selected_doh_profile")) return DohProvider("unset", "DNS", "")
         val host = sp.getString("selected_resolver", null)
         val server = if (host != null) provider(host) else quickTileNextDnsProfile
             .takeIf { it.matches(Regex("[a-fA-F0-9]{6}")) }
@@ -174,7 +128,19 @@ class Prefs(context: Context) {
         return server ?: DohProvider("unset", "DNS", "")
     }
 
+    /** DoH to the same resolver while DoT fails. On unless switched off. */
+    var dohFallback: Boolean
+        get() = sp.getBoolean(KEY_DOH_FALLBACK, true)
+        set(value) = sp.edit { putBoolean(KEY_DOH_FALLBACK, value) }
+
+    /** Optional own HTTPS URL for the emergency path; empty means automatic. */
+    var dohFallbackUrl: String
+        get() = sp.getString(KEY_DOH_FALLBACK_URL, "").orEmpty()
+        set(value) = sp.edit { putString(KEY_DOH_FALLBACK_URL, value.trim().take(512)) }
+
     private companion object {
+        const val KEY_DOH_FALLBACK = "doh_fallback"
+        const val KEY_DOH_FALLBACK_URL = "doh_fallback_url"
         const val KEY_QUERY_RECORDING = "query_recording"
         const val KEY_UPDATE_INTERVAL = "update_interval"
         const val KEY_UPDATE_WIFI_ONLY = "update_wifi_only"

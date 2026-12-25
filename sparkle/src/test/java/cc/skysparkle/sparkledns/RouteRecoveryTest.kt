@@ -7,19 +7,23 @@ class RouteRecoveryTest {
     private var current = true
     private var pending: Runnable? = null
     private var delay = -1L
+    private var now = 0L
+    private var scheduledCount = 0
     private val reports = mutableListOf<Boolean>()
     private lateinit var finish: (Boolean) -> Unit
     private val watch = RouteRecovery(
         current = { current },
-        schedule = { task, ms -> assertNull(pending); pending = task; delay = ms },
+        schedule = { task, ms -> assertNull(pending); pending = task; delay = ms; scheduledCount++ },
         remove = { if (pending === it) pending = null },
         check = { finish = it },
+        clock = { now },
         report = { reports.add(it) },
     )
 
     private fun runCheck() {
         val task = requireNotNull(pending)
         pending = null
+        now += delay
         task.run()
     }
 
@@ -71,6 +75,28 @@ class RouteRecoveryTest {
         runCheck()
         finish(true)
         assertNull(pending)
+    }
+
+    @Test fun repeatedCallbacksCannotPostponeAnEarlierChallenge() {
+        watch.request(1800)
+        val scheduled = pending
+        repeat(30) {
+            now += 20
+            watch.request(1800)
+            assertSame(scheduled, pending)
+            assertEquals(1800L, delay)
+            assertEquals(1, scheduledCount)
+        }
+        watch.request(400)
+        assertEquals(400L, delay)
+        assertEquals(2, scheduledCount)
+        now += 100
+        watch.request(400)
+        assertEquals(400L, delay)
+        assertEquals(2, scheduledCount)
+        runCheck()
+        finish(true)
+        assertEquals(listOf(true), reports)
     }
 
     @Test fun manualStopCancelsRetryAndAnyDelayedNetworkSignal() {

@@ -127,7 +127,7 @@ class QuickActionResolverTest {
 
     @Test
     fun eachConfiguredProviderOffersOneAction() {
-        val next = DnsProvider("next", "NextDNS", DnsTarget.Hostname("https://dns.nextdns.io/abc123", "profile"), false, true)
+        val next = DnsProvider("next", "NextDNS", DnsTarget.Hostname("abc123.dns.nextdns.io"), false, true)
         val configured = prefsManager.dns.read().let { it.copy(providers = it.providers + next) }
         val actions = QuickActionResolver.buildQuickActions(context, configured, prefsManager.usb.read(), TileType.DNS)
         configured.providers.filter { it.selectedForCycle }.forEach { provider ->
@@ -135,7 +135,7 @@ class QuickActionResolverTest {
             assertEquals(1, rows.size)
             assertEquals(provider.name, rows.single().label)
             assertEquals(provider.target.value, rows.single().description)
-            if (provider.id == "next") assertEquals(DnsTransport.DOH, (rows.single().kind as QuickActionKind.DnsHostname).transport)
+            if (provider.id == "next") assertEquals(DnsTransport.DOT, (rows.single().kind as QuickActionKind.DnsHostname).transport)
         }
     }
 
@@ -147,16 +147,12 @@ class QuickActionResolverTest {
         assertEquals(listOf(DnsTransport.DOT), actions.mapNotNull { (it.kind as? QuickActionKind.DnsHostname)?.transport })
     }
 
-    @Test
-    fun explicitHostnameChoiceDoesNotDeleteIndependentProfiles() {
+    @Test fun legacyTransportChoiceIsRejected() {
         val prefs = Prefs(context)
-        assertTrue(prefs.saveDohProfile(null, "Custom", "https://resolver.example/dns-query"))
-        val id = prefs.selectedDohId()
-        assertTrue(prefs.chooseHostnameTransport("dns.quad9.net", DnsTransport.DOH))
-        assertTrue(prefs.selectedDohId() == null)
-        assertTrue(prefs.dohProfiles().any { it.id == id })
-        assertEquals("https://dns.quad9.net/dns-query", prefs.filterProvider("dns.quad9.net")?.url)
+        assertFalse(prefs.saveDohProfile(null, "Custom", "https://resolver.example/dns-query"))
+        assertFalse(prefs.chooseHostnameTransport("dns.quad9.net", DnsTransport.DOH))
         assertTrue(prefs.chooseHostnameTransport("dns.quad9.net", DnsTransport.DOT))
+        assertEquals(null, prefs.selectedDohId())
         assertEquals("tls://dns.quad9.net:853", prefs.filterProvider("dns.quad9.net")?.url)
     }
 

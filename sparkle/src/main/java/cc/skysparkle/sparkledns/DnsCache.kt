@@ -15,6 +15,9 @@ class DnsCache(
         val ttls: IntArray,
         val storedAt: Long,
         val expiresAt: Long,
+        // Last moment this answer may be served stale; equals expiresAt for
+        // answers that must never be reused after their TTL (other operator).
+        val staleUntil: Long,
     )
 
     private val map = LinkedHashMap<String, Entry>(256, 0.75f, true)
@@ -25,16 +28,36 @@ class DnsCache(
     private fun Entry.cost(key: String) = response.size + 4L * ttls.size + 2L * key.length
     fun usage() = synchronized(map) { CacheUsage(map.size, bytes, peak, maxBytes, evictions) }
 
-    fun get(query: ByteArray): ByteArray? {
+    fun get(query: ByteArray): ByteArray? = lookup(query, stale = false)
+
+    /**
+     * RFC 8767 serve-stale: only after the encrypted resolver could not answer.
+     * An expired answer stays usable for [STALE_MAX_MS] and is handed out with a
+     * short TTL so clients ask again as soon as the resolver is reachable.
+     */
+    fun getStale(query: ByteArray): ByteArray? = lookup(query, stale = true)
+
+    /** True only for an expired entry that [getStale] could still serve. */
+    fun hasStale(query: ByteArray): Boolean {
+        val key = keyOf(query) ?: return false
+        val now = clock()
+        return synchronized(map) {
+            val e = map[key] ?: return false
+            now >= e.expiresAt && now < e.staleUntil
+        }
+    }
+
+    private fun lookup(query: ByteArray, stale: Boolean): ByteArray? {
         val key = keyOf(query) ?: return null
         val now = clock()
         val entry = synchronized(map) {
             val e = map[key] ?: return null
-            if (now >= e.expiresAt) {
+            if (now >= e.staleUntil) {
                 map.remove(key)
                 bytes -= e.cost(key)
                 return null
             }
+            if (!stale && now >= e.expiresAt) return null
             e
         }
         val out = entry.response.copyOf()
@@ -44,13 +67,27 @@ class DnsCache(
         val ttls = entry.ttls
         var i = 0
         while (i < ttls.size) {
-            put32(out, ttls[i], maxOf(ttls[i + 1] - elapsed, 0))
+            val left = ttls[i + 1] - elapsed
+            put32(out, ttls[i], if (left > 0) left else if (stale) STALE_TTL else 0)
             i += 2
         }
         return out
     }
 
-    fun put(query: ByteArray, response: ByteArray) {
+    /** Copy of [response] with every TTL lowered to at most [maxTtl] seconds. */
+    fun capTtls(response: ByteArray, maxTtl: Int): ByteArray {
+        val ttls = parseTtls(response) ?: return response
+        val out = response.copyOf()
+        var i = 0
+        while (i < ttls.size) {
+            if (ttls[i + 1] > maxTtl) put32(out, ttls[i], maxTtl)
+            i += 2
+        }
+        return out
+    }
+
+    fun put(query: ByteArray, original: ByteArray, maxTtl: Int = MAX_TTL, staleOk: Boolean = true) {
+        val response = if (maxTtl < MAX_TTL) capTtls(original, maxTtl) else original
         val key = keyOf(query) ?: return
         if (response.size < 12 || (response[2].toInt() and 0x02) != 0) return // truncated
         val rcode = response[3].toInt() and 0x0F
@@ -63,13 +100,14 @@ class DnsCache(
             minTtl = minOf(minTtl, ttls[i])
             i += 2
         }
-        val ttl = minOf(minTtl, MAX_TTL)
+        val ttl = minOf(minTtl, maxTtl, MAX_TTL)
         if (ttl <= 0) return
 
         val now = clock()
         synchronized(map) {
             map.remove(key)?.let { bytes -= it.cost(key) }
-            val item = Entry(response.copyOf(), ttls, now, now + ttl * 1000L)
+            val expires = now + ttl * 1000L
+            val item = Entry(response.copyOf(), ttls, now, expires, if (staleOk) expires + STALE_MAX_MS else expires)
             val cost = item.cost(key)
             if (cost > maxBytes || maxEntries <= 0) return
             while (map.size >= maxEntries || bytes + cost > maxBytes) {
@@ -129,5 +167,8 @@ class DnsCache(
         const val TYPE_OPT = 41
         const val MAX_TTL = 3600
         const val NO_RECORDS_TTL = 30
+        // RFC 8767: recommended stale answer TTL and a bounded stale window.
+        const val STALE_TTL = 30
+        const val STALE_MAX_MS = 6L * 60 * 60 * 1000
     }
 }

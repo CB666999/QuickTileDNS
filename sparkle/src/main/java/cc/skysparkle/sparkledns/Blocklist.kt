@@ -46,6 +46,7 @@ data class RemoteList @JvmOverloads constructor(
 }
 
 internal fun listFailure(error: Exception): String = when {
+    error.message == "Filter refresh retained" -> "Aktualisierung fehlgeschlagen – bisherige Filter aktiv"
     error.message == "List shrink" -> "Mehr als 25 % weniger Regeln. Bisherige Liste bleibt aktiv. Quelle prüfen."
     error is javax.net.ssl.SSLException -> "TLS-Verbindung fehlgeschlagen"
     error is java.net.SocketTimeoutException -> "Zeitüberschreitung beim Download"
@@ -75,6 +76,11 @@ internal fun compactRules(domains: Collection<String>): List<String> {
         false
     }.sorted()
 }
+
+// Retain only a previously verified snapshot of the exact same enabled list set.
+internal fun mayRetainFilterSnapshot(ready: Boolean, damaged: Boolean,
+    indexed: Set<String>, required: Set<String>): Boolean =
+    ready && !damaged && indexed == required
 
 object Blocklist {
     const val ALL_LISTS = "*"
@@ -189,20 +195,24 @@ object Blocklist {
     fun blockLocally(question: DnsMessage.Question, uid: Int) = localResponseCode(question, uid) != null
 
     // A type-specific denial must not be cached as NXDOMAIN for every other type.
-    internal fun localResponseCode(question: DnsMessage.Question, uid: Int): Int? =
-        decisionCode(question.name, question.type, if (QueryLog.recording) question else null, uid)
+    internal fun localResponseCode(question: DnsMessage.Question, uid: Int, protocol: String? = null): Int? =
+        decisionCode(question.name, question.type, if (QueryLog.recording) question else null, uid,
+            if (protocol != null && DnsDiagnosis.wantsBlockedService(question))
+                ({ sources: List<String> -> DnsDiagnosis.blockedService(protocol, question, sources) }) else null)
 
-    private fun decisionCode(name: String, type: Int, log: DnsMessage.Question?, uid: Int): Int? {
+    private fun decisionCode(name: String, type: Int, log: DnsMessage.Question?, uid: Int,
+        diagnose: ((List<String>) -> Unit)? = null): Int? {
         if (!_enabled.value || temporaryMatch(name) || isBlockedIn(name, EMPTY_SET, allowedHashes)) return null
         val current = index
         val custom = customHashes
         if (!isBlockedIn(name, current.merged, custom)) return null
         val scoped = current.hasCondition(name)
         val code = if (scoped) 0 else DnsMessage.RCODE_NXDOMAIN
-        if (log != null) {
+        if (log != null || diagnose != null) {
             val sources = current.names(name, custom, type)
             if (sources.isEmpty()) return null
-            QueryLog.record(log, QueryStatus.BLOCKED, 0, uid, code, resolver = "", protocol = "", blockedBy = sources)
+            if (log != null) QueryLog.record(log, QueryStatus.BLOCKED, 0, uid, code, resolver = "", protocol = "", blockedBy = sources)
+            diagnose?.invoke(sources)
         } else if (scoped && !current.confirmed(name, type, custom)) return null
         return code
     }
@@ -352,6 +362,7 @@ object Blocklist {
         store.saveLists(updated)
         _lists.value = updated
         reloadListHashes(store)
+        Unit
     }
 
     fun setAutoStart(context: Context, url: String, start: Boolean) = synchronized(lock) {
@@ -370,7 +381,23 @@ object Blocklist {
         store.saveLists(updated)
         _lists.value = updated
         reloadListHashes(store)
+        Unit
     }
+
+    /**
+     * Once per installation: subscribe the HaGeZi DNS bypass list (downloaded
+     * and activated by the next due update) and keep the user's VPN app reachable.
+     * A user who removes the list later keeps that choice.
+     */
+    fun addBypassProtectionOnce(context: Context) {
+        val app = context.applicationContext
+        val flags = app.getSharedPreferences("filter_upgrades", Context.MODE_PRIVATE)
+        if (flags.getBoolean(BYPASS_UPGRADE_KEY, false)) return
+        addLists(app, listOf(FilterFiles.BYPASS), startApproved = true)
+        FilterFiles.BYPASS_DEFAULT_EXCEPTIONS.forEach { addAllowed(app, it) }
+        flags.edit().putBoolean(BYPASS_UPGRADE_KEY, true).apply()
+    }
+    private const val BYPASS_UPGRADE_KEY = "hagezi_bypass_2_7_23"
 
     /** Adding a subscription never depends on VPN consent, DNS or the network. */
     fun addLists(context: Context, urls: Collection<String>, startApproved: Boolean = false): Int = synchronized(lock) {
@@ -470,7 +497,7 @@ object Blocklist {
                 }
                 commit(store, fresh)
             } catch (e: IOException) {
-                _error.value = "Aktualisierung fehlgeschlagen"
+                _error.value = if (e.message == "Filter refresh retained") listFailure(e) else "Aktualisierung fehlgeschlagen"
             } finally {
                 FilterMemory.transfer.sample(finish = true)
                 _busy.value = null
@@ -509,8 +536,8 @@ object Blocklist {
             }
             if (fresh.isNotEmpty()) commit(store, fresh)
             return fresh.size == current.size
-        } catch (_: IOException) {
-            _error.value = "Aktualisierung fehlgeschlagen"
+        } catch (e: IOException) {
+            _error.value = if (e.message == "Filter refresh retained") listFailure(e) else "Aktualisierung fehlgeschlagen"
             return false
         } finally {
             FilterMemory.transfer.sample(finish = true)
@@ -524,9 +551,21 @@ object Blocklist {
         val kept = _lists.value.map { old -> byUrl[old.url]?.let { old.replaceWith(it, activate) } ?: old }
         val added = if (!addNew) emptyList() else fresh.filter { new -> kept.none { it.url == new.url } }
         val updated = kept + added
+        val previous = _lists.value
+        val retain = mayRetainFilterSnapshot(_ready.value, damaged.value, index.parts.keys,
+            updated.filter { it.enabled }.map { it.url }.toSet())
         if (!store.saveLists(updated)) throw IOException("Storage unavailable")
         _lists.value = updated
-        reloadListHashes(store)
+        if (!reloadListHashes(store, retain)) {
+            // Old mappings survive atomic file replacement; keep them only during
+            // refresh of the same enabled set, never after adding missing rules.
+            if (retain) {
+                _lists.value = previous
+                if (!store.saveLists(previous)) Log.w("SkysparkleDNS", "Cannot restore list metadata")
+                fresh.forEach { store.defer(it.url) }
+            }
+            throw IOException(if (retain) "Filter refresh retained" else "Filter refresh failed")
+        }
     }
 
     private fun ensureLoaded(store: BlocklistStore) {
@@ -553,7 +592,8 @@ object Blocklist {
         rulesChanged()
     }
 
-    private fun reloadListHashes(store: BlocklistStore) {
+    private fun reloadListHashes(store: BlocklistStore, retainPrevious: Boolean = false): Boolean {
+        var success = false
         FilterMemory.merge.begin()
         try {
             val active = _lists.value.filter { it.enabled }
@@ -569,15 +609,18 @@ object Blocklist {
             index = FilterIndex(merged, parts, titles)
             _titles.value = titles
             damaged.value = false
+            success = true
         } catch (e: IOException) {
-            damaged.value = true
-            _error.value = "Listenspeicher fehlerhaft – bitte Listen aktualisieren"
-            Log.w("SkysparkleDNS", "Cannot merge blocklists", e)
+            damaged.value = !retainPrevious
+            _error.value = if (retainPrevious) "Aktualisierung fehlgeschlagen – bisherige Filter aktiv"
+                else "Listenspeicher fehlerhaft – bitte Listen aktualisieren"
+            Log.w("SkysparkleDNS", if (retainPrevious) "Retaining verified filter snapshot" else "Cannot merge blocklists")
         } finally {
             FilterMemory.merge.sample(finish = true)
         }
         _total.value = unionSize(listHashes, customHashes)
         rulesChanged()
+        return success
     }
 
     private fun updateCustomHashes() {

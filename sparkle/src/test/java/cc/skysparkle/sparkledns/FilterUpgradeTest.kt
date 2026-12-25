@@ -13,9 +13,11 @@ class FilterUpgradeTest {
         assertEquals(urls.size, urls.distinct().size)
         assertTrue(urls.all { FilterFiles.valid(it) })
         assertEquals(listOf("HaGeZi PRO++", "HaGeZi Ultimate", "HaGeZi TIF FULL", "HaGeZi DynDNS",
-            "HaGeZi Badware Hoster", "HaGeZi Spam TLDs", "OISD Big", "StevenBlack", "AdGuard DNS"),
+            "HaGeZi Badware Hoster", "HaGeZi Spam TLDs", "HaGeZi DoH/VPN/TOR/Proxy Bypass", "OISD Big", "StevenBlack", "AdGuard DNS"),
             FilterFiles.presets.keys.toList())
-        assertEquals(5, urls.count { it.endsWith("-onlydomains.txt") })
+        assertEquals(6, urls.count { it.endsWith("-onlydomains.txt") })
+        assertTrue(FilterFiles.BYPASS.endsWith("/wildcard/doh-vpn-proxy-bypass-onlydomains.txt"))
+        assertTrue(FilterFiles.BYPASS_DEFAULT_EXCEPTIONS.all { BlocklistParser.normalize(it) == it })
         assertTrue(FilterFiles.presets.getValue("HaGeZi PRO++").endsWith("/pro.plus-onlydomains.txt"))
         assertTrue(FilterFiles.presets.getValue("HaGeZi TIF FULL").endsWith("/tif-onlydomains.txt"))
         assertFalse(FilterFiles.valid("http://example.org/list"))

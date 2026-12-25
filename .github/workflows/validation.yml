@@ -1,9 +1,9 @@
 name: QuickTileDNS validation
 on:
   push:
-    branches: [main]
+    branches: [main, 'test/dns-only-2.6.8', 'test/full-ipv4-2.7.4', 'test/full-ipv4-2.7.5', 'test/full-ipv4-2.7.6', 'test/full-ipv4-2.7.7', 'fix/stability-2.7.9']
   pull_request:
-    branches: [main]
+    branches: [main, 'fix/dot-only-2.6.2', 'test/dns-only-2.6.8']
   workflow_dispatch:
 permissions:
   contents: read
@@ -72,11 +72,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        repeat: [1, 2]
-        transport: [doh, dot]
         include:
           - repeat: 1
+            transport: dot
+            api: '35'
+          - repeat: 2
+            transport: dot
+            api: '37.0'
+          - repeat: 1
             transport: native
+            api: '35'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -96,19 +101,19 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: IPv4 full-tunnel and restoration device test
+      - name: Full IPv4, HTTPS and restoration device test
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
-          api-level: 35
+          api-level: ${{ matrix.api }}
           arch: x86_64
           target: default
           profile: Nexus 6
           emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-metrics -tcpdump /tmp/quicktile.pcap
           disable-animations: true
-          script: bash scripts/weekly_device.sh ${{ matrix.transport }}
+          script: bash scripts/weekly_device.sh ${{ matrix.transport }} ${{ github.event_name == 'pull_request' && 'quick' || 'full' }} ${{ matrix.repeat }}
       - name: Check packet capture internally and publish only summary
         if: always()
-        run: python3 scripts/check_probe.py ${{ matrix.transport }}
+        run: QT_QUICK=${{ github.event_name == 'pull_request' && '1' || '0' }} QT_LAN_AUDIT=${{ matrix.api == '37.0' && '1' || '0' }} python3 scripts/check_probe.py ${{ matrix.transport }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
@@ -117,8 +122,10 @@ jobs:
             audit/probe.md
             audit/device.txt
             audit/metrics.txt
+            audit/burst.txt
           if-no-files-found: warn
   instrumentation-suite:
+    if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -158,6 +165,7 @@ jobs:
           if-no-files-found: warn
 
   compatibility-ui:
+    if: github.event_name != 'pull_request'
     needs: build
     strategy:
       fail-fast: false
@@ -204,7 +212,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        audit: [providers, handover]
+        audit: ${{ fromJSON(github.event_name == 'pull_request' && '["handover"]' || '["providers","handover"]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -242,3 +250,97 @@ jobs:
             audit/extended-instrumentation.txt
             audit/extended-metrics.txt
           if-no-files-found: warn
+
+  # Publish the signed APK only after every test job above passed. Inline
+  # (not a reusable workflow), because a called workflow did not receive the
+  # write permission and the release upload failed with HTTP 403.
+  release:
+    needs: [build, device, instrumentation-suite, compatibility-ui, extended-device]
+    if: github.ref == 'refs/heads/fix/stability-2.7.9' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c
+      - run: chmod +x gradlew
+
+      # Only a finished APK signed with the owner's release key is published.
+      # The keystore and passwords come from repository secrets and never live
+      # in this repository. Without all four secrets the job stops here.
+      - name: Stage release signing material
+        env:
+          KEYSTORE_B64: ${{ secrets.QT_RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.QT_RELEASE_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.QT_RELEASE_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.QT_RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=""
+          [ -n "${KEYSTORE_B64:-}" ] || missing="$missing QT_RELEASE_KEYSTORE_BASE64"
+          [ -n "${STORE_PASSWORD:-}" ] || missing="$missing QT_RELEASE_STORE_PASSWORD"
+          [ -n "${KEY_ALIAS:-}" ] || missing="$missing QT_RELEASE_KEY_ALIAS"
+          [ -n "${KEY_PASSWORD:-}" ] || missing="$missing QT_RELEASE_KEY_PASSWORD"
+          if [ -n "$missing" ]; then
+            echo "::error::Signatur-Secret fehlt oder ist leer:$missing"
+            exit 1
+          fi
+          if ! printf '%s' "$KEYSTORE_B64" | tr -d ' \r\n' | base64 -d > "$RUNNER_TEMP/release.jks"; then
+            echo "::error::QT_RELEASE_KEYSTORE_BASE64 ist kein gueltiges Base64 der Keystore-Datei"
+            exit 1
+          fi
+
+      - name: Build signed release APK
+        env:
+          QT_RELEASE_KEYSTORE: ${{ runner.temp }}/release.jks
+          QT_RELEASE_STORE_PASSWORD: ${{ secrets.QT_RELEASE_STORE_PASSWORD }}
+          QT_RELEASE_KEY_ALIAS: ${{ secrets.QT_RELEASE_KEY_ALIAS }}
+          QT_RELEASE_KEY_PASSWORD: ${{ secrets.QT_RELEASE_KEY_PASSWORD }}
+        run: ./gradlew :app:assembleRelease --stacktrace
+
+      # Same certificate as the installed signed releases (CN=QuickTileDNS
+      # Release), so the APK installs as an update without data loss.
+      - name: Verify the release certificate
+        id: collect
+        run: |
+          set -euo pipefail
+          rm -f "$RUNNER_TEMP/release.jks"
+          apk=app/build/outputs/apk/release/app-release.apk
+          if [ ! -f "$apk" ]; then
+            echo "::error::Keine signierte APK erzeugt; Keystore, Alias oder Passwort passen nicht"
+            exit 1
+          fi
+          signer=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)apksigner
+          "$signer" verify --print-certs "$apk" | tee certs.txt
+          expected=63795b8968a61e22e76ce64004e160c06382de9cb0d8cdd5aca35f5cc20ec229
+          if ! grep -qi "certificate SHA-256 digest: $expected" certs.txt; then
+            echo "::error::Die APK ist mit einem anderen Schluessel signiert als QuickTileDNS Release (SHA-256 63:79:5B...C2:29) und waere nicht als Update installierbar"
+            exit 1
+          fi
+          ver=$(grep -oP 'versionName = "\K[^"]+' app/build.gradle.kts)
+          mkdir -p out
+          cp "$apk" "out/QuickTileDNS-$ver.apk"
+          echo "ver=$ver" >> "$GITHUB_OUTPUT"
+          ls -la out
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v${{ steps.collect.outputs.ver }}-${{ github.run_number }}"
+          notes="QuickTileDNS ${{ steps.collect.outputs.ver }}, signiert mit dem QuickTileDNS-Release-Schluessel (SHA-256 63:79:5B...C2:29), installierbar als Update. Erst nach bestandener Pruefung veroeffentlicht (Commit ${{ github.sha }})."
+          gh release create "$tag" out/*.apk \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --title "QuickTileDNS ${{ steps.collect.outputs.ver }}" \
+            --notes "$notes" \
+            --prerelease
+          echo "Release: https://github.com/${{ github.repository }}/releases/tag/$tag"

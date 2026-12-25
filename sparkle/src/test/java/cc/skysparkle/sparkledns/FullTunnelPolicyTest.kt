@@ -71,6 +71,8 @@ class FullTunnelPolicyTest {
             val framed = bytes { writeShort(query.size); write(query) }
             it.forward(packet(101, serverSeq, Ipv4TcpPacket.ACK, framed.copyOfRange(0, 1)))
             assertEquals(102, next().ack)
+            // TCP/53 remains a local stream even if every physical network disappears.
+            it.networkLost(PhysicalPathLoss.ALL)
             it.forward(packet(102, serverSeq, Ipv4TcpPacket.ACK, framed.copyOfRange(1, framed.size)))
             assertEquals(101 + framed.size, next().ack)
             assertArrayEquals(query, queries.poll(5, TimeUnit.SECONDS))
@@ -116,14 +118,55 @@ class FullTunnelPolicyTest {
                 assertTrue(protected.get())
                 fwd.forward(client(201, syn.seq + 1, Ipv4TcpPacket.ACK))
                 fwd.forward(client(201, syn.seq + 1, Ipv4TcpPacket.ACK, exchange))
-                val ack = next()
-                assertEquals(201 + exchange.size, ack.ack)
-                val echoed = next()
+                // Independent download can race the standalone ACK. Accept
+                // either valid ordering, but never a duplicate/corrupt reply.
+                val first = next()
+                val echoed = if (first.payload.isNotEmpty()) first else {
+                    assertEquals(201 + exchange.size, first.ack)
+                    next()
+                }
                 assertArrayEquals(exchange, echoed.payload)
                 fwd.forward(client(201 + exchange.size, echoed.seq + echoed.payload.size, Ipv4TcpPacket.ACK))
                 assertArrayEquals(exchange, serverResult.get(5, TimeUnit.SECONDS))
             }
             responder.join(1000)
+        }
+    }
+
+    @Test fun uploadContinuesWhileDownloadAckIsWithheld() {
+        val loopback = java.net.InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+        val emitted = LinkedBlockingQueue<Ipv4TcpPacket>()
+        val upload = java.util.concurrent.CompletableFuture<Int>()
+        java.net.ServerSocket(0, 1, loopback).use { server ->
+            server.soTimeout = 5000
+            Thread {
+                try {
+                    server.accept().use { socket ->
+                        socket.soTimeout = 5000
+                        socket.getOutputStream().write(byteArrayOf(42))
+                        socket.getOutputStream().flush()
+                        upload.complete(socket.getInputStream().read())
+                    }
+                } catch (e: Exception) { upload.completeExceptionally(e) }
+            }.apply { isDaemon = true; start() }
+            Ipv4TcpForwarder({ true },
+                { wire -> emitted.add(requireNotNull(Ipv4TcpPacket.parse(wire, wire.size))) },
+                resolveDns = { _, _ -> error("not DNS") }).use { fwd ->
+                fun client(seq: Int, ack: Int, flags: Int, payload: ByteArray = byteArrayOf()) =
+                    Ipv4TcpPacket(source, 0x7f000001, 40004, server.localPort, seq, ack, flags, 16384, payload)
+                fun next() = requireNotNull(emitted.poll(5, TimeUnit.SECONDS))
+                fwd.forward(client(300, 0, Ipv4TcpPacket.SYN))
+                val syn = next()
+                assertEquals(Ipv4TcpPacket.SYN or Ipv4TcpPacket.ACK, syn.flags)
+                fwd.forward(client(301, syn.seq + 1, Ipv4TcpPacket.ACK))
+                val download = next()
+                assertArrayEquals(byteArrayOf(42), download.payload)
+                // Deliberately do not acknowledge the downloaded byte. The
+                // old single-worker proxy blocked the upload for six retries.
+                fwd.forward(client(301, syn.seq + 1, Ipv4TcpPacket.ACK, byteArrayOf(77)))
+                assertEquals(77, upload.get(2, TimeUnit.SECONDS).toInt())
+                fwd.forward(client(302, download.seq + 1, Ipv4TcpPacket.ACK))
+            }
         }
     }
 
@@ -162,10 +205,10 @@ class FullTunnelPolicyTest {
             server.soTimeout = 250
             Ipv4UdpForwarder({ attempt.set(true); false }, { error("No reply permitted") }).use { fwd ->
                 fwd.forward(UdpPacket(source, 0x7f000001, 40003, server.localPort, byteArrayOf(1)))
-                assertTrue(attempt.get())
                 assertThrows(java.net.SocketTimeoutException::class.java) {
                     server.receive(java.net.DatagramPacket(ByteArray(16), 16))
                 }
+                assertTrue(attempt.get())
             }
         }
     }

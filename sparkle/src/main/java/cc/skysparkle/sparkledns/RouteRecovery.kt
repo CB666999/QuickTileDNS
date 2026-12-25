@@ -7,14 +7,17 @@ internal class RouteRecovery(
     private val schedule: (Runnable, Long) -> Unit,
     private val remove: (Runnable) -> Unit,
     private val check: ((Boolean) -> Unit) -> Unit,
+    private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
     private val report: (Boolean) -> Unit,
 ) {
     private var stopped = false
     private var running = false
     private var changed = false
     private var failures = 0
+    private var dueAt: Long? = null
 
     private val task = Runnable {
+        dueAt = null
         if (!stopped && current() && !running) {
             running = true
             changed = false
@@ -23,7 +26,12 @@ internal class RouteRecovery(
     }
 
     private fun enqueue(delay: Long) {
+        val deadline = clock() + delay
+        // Coalesce bursts without postponing a check already due sooner.
+        // Otherwise LinkProperties callbacks can starve the initial challenge.
+        if (dueAt?.let { it <= deadline } == true) return
         remove(task)
+        dueAt = deadline
         schedule(task, delay)
     }
 
@@ -50,6 +58,7 @@ internal class RouteRecovery(
 
     fun stop() {
         stopped = true
+        dueAt = null
         remove(task)
     }
 }

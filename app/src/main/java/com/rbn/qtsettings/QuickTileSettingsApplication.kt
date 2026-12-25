@@ -23,6 +23,7 @@ class QuickTileSettingsApplication : Application() {
         SparkleBridge.recoverAtLaunch(this)
         DohVpnService.strictStillSelected = { SparkleBridge.strictStillSelected(this) }
         DohVpnService.requestId = { SparkleBridge.activeRequestId(this) }
+        DohVpnService.alwaysOnStart = { SparkleBridge.claimAlwaysOn(this) }
         DohVpnService.onReady = { SparkleBridge.connected(this, it, requireLease = true) }
         DohVpnService.beforeReconnect = { id ->
             synchronized(SparkleBridge) {
@@ -36,6 +37,7 @@ class QuickTileSettingsApplication : Application() {
         Thread({
             SparkleBridge.syncProfile(this)
             runCatching { ddns.resume() }
+            runCatching { com.rbn.qtsettings.platform.update.AppUpdates(this).schedule() }
             // Remove pre-2.4 statistics, including an interrupted atomic write.
             deleteFile("stats.bin")
             deleteFile("stats.bin.tmp")
