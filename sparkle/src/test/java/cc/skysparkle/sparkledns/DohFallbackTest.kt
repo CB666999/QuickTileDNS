@@ -163,3 +163,39 @@ class ForeignFallbackTest {
         org.junit.Assert.assertEquals(3600L, answerTtl(answer, 0))
     }
 }
+
+class BlockPatienceTest {
+    @Test fun testPagesArePacedAfterABurst() {
+        var now = 0L
+        val pacer = TestQueryPacer({ now }, perSecond = 15.0, burst = 40.0)
+        org.junit.Assert.assertEquals(40, (1..100).count { pacer.allow() })
+        now += 1000
+        org.junit.Assert.assertEquals(15, (1..100).count { pacer.allow() })
+        now += 60_000
+        org.junit.Assert.assertEquals(40, (1..100).count { pacer.allow() })
+    }
+
+    @Test fun recoveryWaitsLongerOnlyWhileTheEmergencyPathAnswers() {
+        val fast = DnsRecoveryBackoff()
+        repeat(10) { fast.completed(RecoveryProbeResult.FAILED) }
+        org.junit.Assert.assertEquals(4000L, fast.delay())
+        val patient = DnsRecoveryBackoff()
+        repeat(10) { patient.completed(RecoveryProbeResult.FAILED, patient = true) }
+        org.junit.Assert.assertEquals(15_000L, patient.delay())
+        patient.completed(RecoveryProbeResult.OK)
+        org.junit.Assert.assertEquals(1000L, patient.delay())
+    }
+
+    @Test fun carryingNeedsARecentEmergencyAnswer() {
+        var now = 0L
+        val state = DohFallbackState({ now })
+        state.dotFailed()
+        org.junit.Assert.assertFalse(state.carrying())
+        state.answered()
+        org.junit.Assert.assertTrue(state.carrying())
+        now += 16_000
+        org.junit.Assert.assertFalse("no recent emergency answer: recover fast", state.carrying())
+        state.answered(); state.dotWorks()
+        org.junit.Assert.assertFalse(state.carrying())
+    }
+}

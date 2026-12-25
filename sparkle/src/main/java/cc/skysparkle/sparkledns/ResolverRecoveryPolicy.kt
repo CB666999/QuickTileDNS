@@ -34,9 +34,11 @@ internal enum class RecoveryProbeResult { SKIPPED, FAILED, OK }
 internal class DnsRecoveryBackoff {
     private var next = 1000L
     fun delay(): Long = next
-    fun completed(result: RecoveryProbeResult) {
+    /** [patient]: the emergency path is answering, so retry the refusing
+     * resolver less often instead of prolonging its block (cap 15 s, else 4 s). */
+    fun completed(result: RecoveryProbeResult, patient: Boolean = false) {
         when (result) {
-            RecoveryProbeResult.FAILED -> next = (next * 2).coerceAtMost(4000L)
+            RecoveryProbeResult.FAILED -> next = (next * 2).coerceAtMost(if (patient) 15_000L else 4000L)
             RecoveryProbeResult.OK -> reset()
             RecoveryProbeResult.SKIPPED -> Unit
         }

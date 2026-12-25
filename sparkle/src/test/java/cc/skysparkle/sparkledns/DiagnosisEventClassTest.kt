@@ -15,7 +15,7 @@ class DiagnosisEventClassTest {
 
     @Test fun ordinaryFailuresAndTunnelChangesAreRealErrors() {
         assertEquals(DiagnosisEventClass.REAL, c("failed-dns-question", "DoT:OTHER:A:RCODE2"))
-        assertEquals(DiagnosisEventClass.REAL, c("vpn", "stop-requested:NATIVE_DNS_SELECTED:"))
+        assertEquals(DiagnosisEventClass.ROUTINE, c("vpn", "stop-requested:NATIVE_DNS_SELECTED:"))
         assertEquals(DiagnosisEventClass.REAL, c("vpn", "revoked:"))
         assertEquals(DiagnosisEventClass.REAL, c("ipv4-tcp", "DoT:DOWNLOAD_IO"))
     }
@@ -27,6 +27,14 @@ class DiagnosisEventClassTest {
         assertEquals(DiagnosisEventClass.ROUTINE, c("doh-fallback", "DoT:FAILED:HTTP_403"))
         assertEquals(DiagnosisEventClass.ROUTINE, c("transport-error", "DoT:RESPONSE:EOF:FRESH_RETRY"))
         assertEquals(DiagnosisEventClass.ROUTINE, c("vpn", "lockdown-on:"))
+    }
+
+    @Test fun intendedStopsAreRoutine() {
+        assertEquals(DiagnosisEventClass.ROUTINE, c("vpn", "stop-requested:NATIVE_DNS_SELECTED"))
+        assertEquals(DiagnosisEventClass.ROUTINE, c("vpn", "stop-requested:PROVIDER_SWITCH"))
+        assertEquals(DiagnosisEventClass.REAL, c("vpn", "stop-requested:RECOVERY_HELPER_LOST"))
+        assertEquals(DiagnosisEventClass.REAL, c("vpn", "stop-requested:UNKNOWN"))
+        assertEquals(DiagnosisEventClass.REAL, c("vpn", "revoked"))
     }
 
     @Test fun pausedAppConnectionsAreRoutineCleanup() {

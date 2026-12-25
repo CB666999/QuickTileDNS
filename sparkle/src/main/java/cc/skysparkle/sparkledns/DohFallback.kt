@@ -155,9 +155,36 @@ internal class DohFallbackState(
 ) {
     @Volatile private var until = 0L
 
+    @Volatile private var lastAnswer = Long.MIN_VALUE
+
     fun active(): Boolean = clock() < until
     fun dotFailed() { until = clock() + activeMs }
     fun dotWorks() { until = 0L }
+    fun answered() { lastAnswer = clock() }
+    /** DoT fails but the emergency path answered within the last 15 s. */
+    fun carrying(): Boolean = active() && lastAnswer != Long.MIN_VALUE && clock() - lastAnswer < 15_000L
+}
+
+/**
+ * Leak/DNSSEC test pages send hundreds of queries within seconds, which a
+ * public resolver may answer by refusing this client for a minute. Only
+ * test-page questions are paced; everything else is never limited.
+ */
+internal class TestQueryPacer(
+    private val clock: () -> Long,
+    private val perSecond: Double = 15.0,
+    private val burst: Double = 40.0,
+) {
+    private var tokens = burst
+    private var last = Long.MIN_VALUE
+    @Synchronized fun allow(): Boolean {
+        val now = clock()
+        if (last != Long.MIN_VALUE) tokens = minOf(burst, tokens + (now - last).coerceAtLeast(0) * perSecond / 1000.0)
+        last = now
+        if (tokens < 1.0) return false
+        tokens -= 1.0
+        return true
+    }
 }
 
 /** Bounded diagnosis label for a failed DoH attempt, e.g. HTTP_503 or CONTENT_TYPE. */

@@ -433,7 +433,7 @@ class DohVpnService : VpnService() {
                         if (dnsRecoveryInFlight === token) {
                             dnsRecoveryInFlight = null
                             if (session === source && active.value != null && source.needsUpstreamRecovery()) {
-                                dnsBackoff.completed(result)
+                                dnsBackoff.completed(result, source.fallbackCarrying())
                                 scheduleDnsRecovery(source)
                             }
                         }
@@ -1038,6 +1038,7 @@ private class Session(
         val staleRefreshPool = createStaleRefreshExecutor()
         val staleRefresh = StaleRefresher(staleRefreshPool)
         val dohFallback = DohFallbackState(SystemClock::elapsedRealtime)
+        val testPacer = TestQueryPacer(SystemClock::elapsedRealtime)
 
         init {
             // One bootstrap lookup at session start; off the packet path.
@@ -1106,6 +1107,8 @@ private class Session(
 
     fun healthIsCurrent(generation: ResolverGeneration, ok: Boolean, reason: DnsFailure?) =
         current(generation) && generation.healthy.get() == DnsHealth(ok, reason)
+
+    fun fallbackCarrying(): Boolean = resolver.dohFallback.carrying()
 
     fun needsUpstreamRecovery(): Boolean = alive.get() && when (resolver.healthy.get()?.reason) {
         DnsFailure.UPSTREAM, DnsFailure.SERVER_FAILURE, DnsFailure.DEADLINE, DnsFailure.BOOTSTRAP_FAILURE -> true
@@ -1480,6 +1483,7 @@ private class Session(
             return null
         }
         generation.serverFailures.remove(message)
+        generation.dohFallback.answered()
         // Another operator answers only while the primary fails: keep its
         // answers short, so every app asks the primary again once it is back.
         val foreign = foreignFallback(generation.provider.url, generation.client.fallbackHost)
@@ -1568,8 +1572,10 @@ private class Session(
         // Leak/DNSSEC test pages fire hundreds of queries. While the resolver
         // refuses this client they would only prolong the block and crowd out
         // real lookups, so they get a local answer until DoT works again.
-        if (generation.dohFallback.active() && diagnosticTestQuestion(message))
-            return localFailure(generation, message, queued, "TEST_PAUSED")
+        if (diagnosticTestQuestion(message)) {
+            if (generation.dohFallback.active()) return localFailure(generation, message, queued, "TEST_PAUSED")
+            if (!generation.testPacer.allow()) return localFailure(generation, message, queued, "TEST_PACED")
+        }
         // While DoT is known to fail, ask the same resolver over DoH first.
         if (generation.dohFallback.active())
             viaDohFallback(generation, message, queued, minOf(queueBudget, DOH_FALLBACK_FIRST_MS), replyOrigin)?.let { return it }

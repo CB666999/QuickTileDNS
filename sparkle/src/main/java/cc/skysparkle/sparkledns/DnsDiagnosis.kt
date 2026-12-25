@@ -340,6 +340,10 @@ object DnsDiagnosis {
             val paused = events.count { it.kind == "ipv4-tcp" &&
                 diagnosisEventClass(it.kind, it.detail) == DiagnosisEventClass.ROUTINE }
             appendLine("  Ungenutzte/pausierte Verbindungen aufgeräumt: $paused")
+            val intended = events.filter { it.kind == "vpn" &&
+                diagnosisEventClass(it.kind, it.detail) == DiagnosisEventClass.ROUTINE }
+            if (intended.isNotEmpty()) appendLine("  Gewollt beendet (z. B. WLAN-Wechsel): " +
+                intended.joinToString { it.detail.substringAfter(':').substringBefore(':') })
             appendLine("  Längster Ausfall des DNS-Anbieters: ${r.optLong("longest_observed_resolver_failure_ms") / 1000} s")
             appendLine("  Selbsttests: ${r.opt("encrypted_probes_ok")} ok, ${r.opt("encrypted_probes_failed")} fehlgeschlagen, " +
                 "${r.opt("encrypted_probes_skipped")} übersprungen")
@@ -363,6 +367,7 @@ internal data class DiagnosisLine(val offsetMs: Long, val kind: String, val deta
 internal enum class DiagnosisEventClass { REAL, BRIDGED, TEST, ROUTINE }
 
 private val TEST_GROUPS = listOf(":LEAK_TEST:", ":DNSCHECK_TEST:")
+private val INTENDED_STOPS = listOf("NATIVE_DNS_SELECTED", "PROVIDER_SWITCH", "FILTER_SWITCH", "DNS_SWITCH", "NOTIFICATION")
 private val PAUSED_FLOW_CODES = listOf(":FLOW_IDLE", ":DOWNLOAD_ZERO_WINDOW")
 
 /**
@@ -377,6 +382,10 @@ internal fun diagnosisEventClass(kind: String, detail: String): DiagnosisEventCl
         kind == "failed-dns-question" -> if (testDomain) DiagnosisEventClass.TEST else DiagnosisEventClass.REAL
         kind == "edns-request" && "DIAGNOSTIC_OPT_ADDED" in detail -> DiagnosisEventClass.TEST
         kind == "upstream-dns" && "SERVER_FAILURE" in detail -> DiagnosisEventClass.TEST
+        // Stops the user or the user's automation asked for (Wi-Fi handover to
+        // native DNS, switching provider or filter, the notification button).
+        kind == "vpn" && detail.startsWith("stop-requested:") &&
+            detail.removePrefix("stop-requested:").substringBefore(':') in INTENDED_STOPS -> DiagnosisEventClass.ROUTINE
         kind == "vpn" && listOf("stop-requested", "revoked", "reader-failed", "always-on-refused",
             "recovery-helper-timeout", "native-refused-lockdown").any { detail.startsWith(it) } -> DiagnosisEventClass.REAL
         // An app that left a connection unused or stopped reading for the
