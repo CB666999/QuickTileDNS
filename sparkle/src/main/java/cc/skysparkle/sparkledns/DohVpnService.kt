@@ -1582,7 +1582,7 @@ private class Session(
         // Leak/DNSSEC test pages fire hundreds of queries. While the resolver
         // refuses this client they would only prolong the block and crowd out
         // real lookups, so they get a local answer until DoT works again.
-        if (testPageGuard && diagnosticTestQuestion(message)) {
+        if (DohVpnService.testPageGuard && diagnosticTestQuestion(message)) {
             if (generation.dohFallback.active()) return localFailure(generation, message, queued, "TEST_PAUSED")
             if (!generation.testPacer.allow()) return localFailure(generation, message, queued, "TEST_PACED")
         }
