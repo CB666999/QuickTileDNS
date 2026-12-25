@@ -256,7 +256,8 @@ jobs:
   # write permission and the release upload failed with HTTP 403.
   release:
     needs: [build, device, instrumentation-suite, compatibility-ui, extended-device]
-    if: github.ref == 'refs/heads/fix/stability-2.7.9' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    # Releases come only from main, after all checks passed.
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -269,13 +270,31 @@ jobs:
         with:
           distribution: temurin
           java-version: '25'
+      # One release per version: a push that does not raise versionName
+      # (documentation, CI) builds and tests, but publishes nothing.
+      - name: Skip versions that are already released
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ver=$(grep -oP 'versionName = "\K[^"]+' app/build.gradle.kts)
+          if gh release list --repo "${{ github.repository }}" --limit 200 --json tagName -q '.[].tagName' | grep -qE "^v${ver//./\\.}(-[0-9]+)?$"; then
+            echo "QuickTileDNS $ver ist bereits veroeffentlicht, kein neues Release."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c
+        if: steps.existing.outputs.skip != 'true'
       - run: chmod +x gradlew
+        if: steps.existing.outputs.skip != 'true'
 
       # Only a finished APK signed with the owner's release key is published.
       # The keystore and passwords come from repository secrets and never live
       # in this repository. Without all four secrets the job stops here.
       - name: Stage release signing material
+        if: steps.existing.outputs.skip != 'true'
         env:
           KEYSTORE_B64: ${{ secrets.QT_RELEASE_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.QT_RELEASE_STORE_PASSWORD }}
@@ -298,6 +317,7 @@ jobs:
           fi
 
       - name: Build signed release APK
+        if: steps.existing.outputs.skip != 'true'
         env:
           QT_RELEASE_KEYSTORE: ${{ runner.temp }}/release.jks
           QT_RELEASE_STORE_PASSWORD: ${{ secrets.QT_RELEASE_STORE_PASSWORD }}
@@ -308,6 +328,7 @@ jobs:
       # Same certificate as the installed signed releases (CN=QuickTileDNS
       # Release), so the APK installs as an update without data loss.
       - name: Verify the release certificate
+        if: steps.existing.outputs.skip != 'true'
         id: collect
         run: |
           set -euo pipefail
@@ -331,6 +352,7 @@ jobs:
           ls -la out
 
       - name: Publish GitHub Release
+        if: steps.existing.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -342,5 +364,5 @@ jobs:
             --target "${{ github.sha }}" \
             --title "QuickTileDNS ${{ steps.collect.outputs.ver }}" \
             --notes "$notes" \
-            --prerelease
+            --latest
           echo "Release: https://github.com/${{ github.repository }}/releases/tag/$tag"
