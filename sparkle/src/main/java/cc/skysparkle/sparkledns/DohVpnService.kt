@@ -180,8 +180,6 @@ class DohVpnService : VpnService() {
         const val ACTION_STOP = "cc.skysparkle.sparkledns.STOP"
         // Who asked to disconnect, shown in the diagnosis report (bounded label).
         const val EXTRA_STOP_REASON = "cc.skysparkle.sparkledns.STOP_REASON"
-        /** Pace and pause leak/DNSSEC test-page queries (setting, read at connect). */
-        @Volatile internal var testPageGuard = true
 
         // Provider the tunnel is actually using, null when disconnected
         private val _active = MutableStateFlow<DohProvider?>(null)
@@ -717,7 +715,6 @@ class DohVpnService : VpnService() {
         }
         val prefs = Prefs(this)
         val provider = prefs.resolve()
-        testPageGuard = prefs.testPageGuard
 
         // The app checks the address before connecting, but always-on VPN and a restart by the
         // system start the service directly. A tunnel with a broken URL would fail every lookup.
@@ -1582,7 +1579,7 @@ private class Session(
         // Leak/DNSSEC test pages fire hundreds of queries. While the resolver
         // refuses this client they would only prolong the block and crowd out
         // real lookups, so they get a local answer until DoT works again.
-        if (DohVpnService.testPageGuard && diagnosticTestQuestion(message)) {
+        if (diagnosticTestQuestion(message)) {
             if (generation.dohFallback.active()) return localFailure(generation, message, queued, "TEST_PAUSED")
             if (!generation.testPacer.allow()) return localFailure(generation, message, queued, "TEST_PACED")
         }

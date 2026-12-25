@@ -133,11 +133,6 @@ class Prefs(context: Context) {
         get() = sp.getBoolean(KEY_DOH_FALLBACK, true)
         set(value) = sp.edit { putBoolean(KEY_DOH_FALLBACK, value) }
 
-    /** Pace leak/DNSSEC test pages so they cannot trip the resolver's rate limit. On unless switched off. */
-    var testPageGuard: Boolean
-        get() = sp.getBoolean(KEY_TEST_PAGE_GUARD, true)
-        set(value) = sp.edit { putBoolean(KEY_TEST_PAGE_GUARD, value) }
-
     /** Optional own HTTPS URL for the emergency path; empty means automatic. */
     var dohFallbackUrl: String
         get() = sp.getString(KEY_DOH_FALLBACK_URL, "").orEmpty()
@@ -145,7 +140,6 @@ class Prefs(context: Context) {
 
     private companion object {
         const val KEY_DOH_FALLBACK = "doh_fallback"
-        const val KEY_TEST_PAGE_GUARD = "test_page_guard"
         const val KEY_DOH_FALLBACK_URL = "doh_fallback_url"
         const val KEY_QUERY_RECORDING = "query_recording"
         const val KEY_UPDATE_INTERVAL = "update_interval"
