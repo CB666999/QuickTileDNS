@@ -1,6 +1,8 @@
 package cc.skysparkle.sparkledns
 
 /** Fixed categories and measurements; separate opt-in public service/filter attribution. */
+internal const val MAX_REPEATED_EVENTS = 100
+
 internal class DiagnosisLedger(val startedAt: Long, val durationMs: Long, val wallStart: Long) {
     data class Event(val offsetMs: Long, val kind: String, val detail: String, val durationMs: Long?)
     data class Counts(val ok: Long = 0, val cached: Long = 0, val blocked: Long = 0, val failed: Long = 0,
@@ -90,7 +92,21 @@ internal class DiagnosisLedger(val startedAt: Long, val durationMs: Long, val wa
         }
     }
 
+    // A test page can repeat one event hundreds of times per second; such
+    // floods must not push the rare, meaningful events out of the list.
+    private val repeats = HashMap<String, Int>()
+
     private fun append(now: Long, kind: String, detail: String, duration: Long?) {
+        // Only test-page events are capped; everything else stays listed,
+        // the report counts real and bridged events from this list.
+        val testFlood = diagnosisEventClass(kind, detail) == DiagnosisEventClass.TEST ||
+            (kind == "local-dns" && (detail.endsWith(":TEST_PAUSED") || detail.endsWith(":TEST_PACED")))
+        if (testFlood) {
+            val key = "$kind|$detail"
+            val seen = repeats[key] ?: 0
+            if (seen >= MAX_REPEATED_EVENTS) return
+            if (repeats.size < 4096 || key in repeats) repeats[key] = seen + 1
+        }
         if (events.size == 4096) { events.removeFirst(); dropped++ }
         events.addLast(Event((now - startedAt).coerceIn(0, durationMs), kind, detail, duration))
     }

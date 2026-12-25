@@ -212,3 +212,33 @@ internal fun foreignFallback(primaryUrl: String, fallbackHost: String?): Boolean
 
 // Seconds an answer of another operator may be cached and handed to apps.
 internal const val FOREIGN_FALLBACK_MAX_TTL = 30
+
+/**
+ * On a slow mobile link a TCP+TLS setup can take longer than one DNS request
+ * may wait. A request then aborts the setup and the next one starts from
+ * zero, so nothing ever gets through. A warm-up runs the setup once in the
+ * background with a longer budget; the finished connection stays pooled for
+ * the next requests. At most one at a time and one per [minIntervalMs].
+ */
+internal class WarmUpGate(private val clock: () -> Long, private val minIntervalMs: Long = WARM_UP_INTERVAL_MS) {
+    private var running = false
+    private var last = Long.MIN_VALUE
+    @Synchronized fun tryStart(): Boolean {
+        val now = clock()
+        if (running || (last != Long.MIN_VALUE && now - last < minIntervalMs)) return false
+        running = true
+        last = now
+        return true
+    }
+    @Synchronized fun done() { running = false }
+}
+
+internal const val WARM_UP_BUDGET_MS = 10_000L
+internal const val WARM_UP_INTERVAL_MS = 10_000L
+
+internal fun createWarmUpExecutor() = java.util.concurrent.ThreadPoolExecutor(
+    0, 2, 30L, java.util.concurrent.TimeUnit.SECONDS,
+    java.util.concurrent.SynchronousQueue(),
+    { r -> Thread(r, "dns-warm-up").apply { isDaemon = true } },
+    java.util.concurrent.ThreadPoolExecutor.DiscardPolicy(),
+)

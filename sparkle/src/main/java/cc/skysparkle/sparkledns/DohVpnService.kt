@@ -1039,6 +1039,8 @@ private class Session(
         val staleRefresh = StaleRefresher(staleRefreshPool)
         val dohFallback = DohFallbackState(SystemClock::elapsedRealtime)
         val testPacer = TestQueryPacer(SystemClock::elapsedRealtime)
+        val warmGate = WarmUpGate(SystemClock::elapsedRealtime)
+        val warmPool = createWarmUpExecutor()
 
         init {
             // One bootstrap lookup at session start; off the packet path.
@@ -1053,6 +1055,7 @@ private class Session(
         }
         fun retire() {
             staleRefreshPool.shutdownNow()
+            warmPool.shutdownNow()
             localPool.shutdownNow()
             pool.shutdownNow()
             pendingUdp.clear()
@@ -1135,6 +1138,31 @@ private class Session(
         } ?: RecoveryProbeResult.SKIPPED
     }
 
+    /** Finish one DoT and one emergency connection in the background with a
+     * long budget, so the next requests find them ready on a slow link. Not
+     * while the emergency path is already answering (resolver block). */
+    private fun warmUpAfterFailure(generation: ResolverGeneration) {
+        if (!current(generation) || generation.dohFallback.carrying() || !generation.warmGate.tryStart()) return
+        val protocol = generation.provider.protocolName
+        val pending = java.util.concurrent.atomic.AtomicInteger(if (generation.client.hasFallback) 2 else 1)
+        fun finished() { if (pending.decrementAndGet() == 0) generation.warmGate.done() }
+        fun launch(task: () -> Unit) {
+            runCatching { generation.warmPool.execute { try { task() } finally { finished() } } }
+                .onFailure { finished() }
+        }
+        launch {
+            val started = SystemClock.elapsedRealtime()
+            val ok = runCatching { generation.client.warmDot(DnsMessage.buildQuery("example.org"), WARM_UP_BUDGET_MS) }.isSuccess
+            DnsDiagnosis.detail(protocol, "warm-up", if (ok) "DOT_OK" else "DOT_FAILED", SystemClock.elapsedRealtime() - started)
+            if (ok && current(generation)) health(generation, generation.healthy.begin(), true)
+        }
+        if (generation.client.hasFallback) launch {
+            val started = SystemClock.elapsedRealtime()
+            val ok = runCatching { generation.client.warmFallback(DnsMessage.buildQuery("example.org"), WARM_UP_BUDGET_MS) }.isSuccess
+            DnsDiagnosis.detail(protocol, "warm-up", if (ok) "DOH_OK" else "DOH_FAILED", SystemClock.elapsedRealtime() - started)
+        }
+    }
+
     private fun checkServerFailure(generation: ResolverGeneration) {
         if (!current(generation) || needsUpstreamRecovery() ||
             !generation.serverFailureProbe.acquire(SystemClock.elapsedRealtime())) return
@@ -1167,6 +1195,7 @@ private class Session(
         // An authenticated DoT answer ends the DoH emergency path at once; a DoT
         // failure (query or probe) sends new lookups to DoH first.
         if (ok) generation.dohFallback.dotWorks() else if (generation.client.hasFallback) generation.dohFallback.dotFailed()
+        if (!ok) warmUpAfterFailure(generation)
         // Short-lived SERVFAILs remembered during the outage must not answer
         // for the recovered resolver.
         if (ok && change == OrderedResolverHealth.Change.CHANGED) generation.serverFailures.clear()

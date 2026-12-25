@@ -91,6 +91,19 @@ class DohClient(
     val fallbackHost: String? = fallback?.url?.let(::urlHost)
 
     /** Learn the DoH host address in the background while DoT still works. */
+    /** Fresh DoT connection on a data lane with a long budget; it stays pooled. */
+    fun warmDot(message: ByteArray, budgetMs: Long): ByteArray {
+        if (closed.get()) throw IOException("Client closed")
+        return transport.value.retryQuery(message, budgetMs)
+    }
+
+    /** Emergency HTTPS connection with a long budget; HTTP/2 keeps it pooled. */
+    fun warmFallback(message: ByteArray, budgetMs: Long): ByteArray {
+        val doh = fallbackTransport ?: throw IOException("No emergency path")
+        if (closed.get()) throw IOException("Client closed")
+        return doh.value.query(message, budgetMs)
+    }
+
     fun prewarmFallback() {
         if (!closed.get()) fallbackTransport?.value?.prewarm()
     }

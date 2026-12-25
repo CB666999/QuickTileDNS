@@ -205,3 +205,27 @@ class BlockPatienceTest {
         org.junit.Assert.assertFalse(state.carrying())
     }
 }
+
+class WarmUpGateTest {
+    @Test fun oneWarmUpAtATimeAndAtMostEveryTenSeconds() {
+        var now = 0L
+        val gate = WarmUpGate({ now })
+        org.junit.Assert.assertTrue(gate.tryStart())
+        org.junit.Assert.assertFalse("already running", gate.tryStart())
+        gate.done()
+        now += 5_000
+        org.junit.Assert.assertFalse("too soon", gate.tryStart())
+        now += 5_000
+        org.junit.Assert.assertTrue(gate.tryStart())
+        org.junit.Assert.assertTrue(WARM_UP_BUDGET_MS > DOH_REQUEST_BUDGET_MS)
+    }
+
+    @Test fun testFloodsCannotPushRealEventsOutOfTheReport() {
+        val ledger = DiagnosisLedger(0, 3_600_000, 0)
+        repeat(5000) { ledger.detail(1, "DoT", "local-dns", "TEST_PAUSED", 0) }
+        ledger.detail(2, "DoT", "ipv4-tcp", "DOWNLOAD_IO", null)
+        val snap = ledger.snapshot(3)
+        org.junit.Assert.assertEquals(0L, snap.dropped)
+        org.junit.Assert.assertEquals(5000L, snap.details["DoT:local-dns:TEST_PAUSED"])
+    }
+}
