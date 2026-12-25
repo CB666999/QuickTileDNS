@@ -154,7 +154,7 @@ class ForeignFallbackTest {
         val query = DnsMessage.buildQuery("on.quad9.net")
         val answer = dnsResponse(query, ttls = listOf(3600, 600))
         val capped = cache.capTtls(answer, FOREIGN_FALLBACK_MAX_TTL)
-        cache.put(query, capped, FOREIGN_FALLBACK_MAX_TTL)
+        cache.put(query, capped, FOREIGN_FALLBACK_MAX_TTL, staleOk = false)
         org.junit.Assert.assertNotNull(cache.get(query))
         now = 31_000
         org.junit.Assert.assertNull("foreign answer must not outlive 30 s", cache.get(query))
