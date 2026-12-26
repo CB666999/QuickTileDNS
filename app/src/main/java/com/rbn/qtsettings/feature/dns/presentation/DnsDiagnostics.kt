@@ -1,7 +1,9 @@
 package com.rbn.qtsettings.feature.dns.presentation
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -196,6 +198,15 @@ internal fun QueryHistory(close: () -> Unit) {
     }
 }
 
+/** Copies a domain name; Android 13+ shows its own clipboard confirmation. */
+internal fun copyDomain(context: android.content.Context, domain: String) {
+    val clipboard = context.getSystemService(android.content.ClipboardManager::class.java) ?: return
+    clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Domain", domain))
+    if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU)
+        android.widget.Toast.makeText(context, "Kopiert: $domain", android.widget.Toast.LENGTH_SHORT).show()
+}
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun QueryRow(group: QueryHistoryGroup, open: Boolean, toggle: () -> Unit) {
     val entry = group.newest
@@ -218,7 +229,12 @@ private fun QueryRow(group: QueryHistoryGroup, open: Boolean, toggle: () -> Unit
         Row(Modifier.height(IntrinsicSize.Min)) {
             Spacer(Modifier.width(4.dp).fillMaxHeight().background(color))
             Column(Modifier.weight(1f)) {
-                Column(Modifier.fillMaxWidth().clickable(onClick = toggle).padding(12.dp)) {
+                Column(Modifier.fillMaxWidth().combinedClickable(
+                    onClickLabel = if (open) "Schließen" else "Details",
+                    onLongClickLabel = "Domain kopieren",
+                    onLongClick = { copyDomain(context, entry.domain) },
+                    onClick = toggle,
+                ).padding(12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(entry.domain, Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
                         if (group.entries.size == 1)
