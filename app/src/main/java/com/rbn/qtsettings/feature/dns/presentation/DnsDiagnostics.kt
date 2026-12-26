@@ -1,7 +1,9 @@
 package com.rbn.qtsettings.feature.dns.presentation
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -11,7 +13,9 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import cc.skysparkle.sparkledns.*
@@ -153,6 +157,8 @@ internal fun QueryHistory(close: () -> Unit) {
         }
         if (domain != null) DomainRules(domain, refresh, active != null)
         Text("Aufgezeichnete Anfragen", style = MaterialTheme.typography.titleSmall)
+        Text("Antippen: Details · Lange drücken: Domain kopieren", style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             (listOf<QueryStatus?>(null, QueryStatus.BLOCKED, QueryStatus.OK, QueryStatus.CACHED, QueryStatus.FAILED)).forEach { option ->
                 FilterChip(filter == option, { filter = option; expanded = null }, { Text(option?.label() ?: "Alle") })
@@ -196,6 +202,15 @@ internal fun QueryHistory(close: () -> Unit) {
     }
 }
 
+/** Copies a domain name; Android 13+ shows its own clipboard confirmation. */
+internal fun copyDomain(context: android.content.Context, domain: String) {
+    val clipboard = context.getSystemService(android.content.ClipboardManager::class.java) ?: return
+    clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Domain", domain))
+    if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU)
+        android.widget.Toast.makeText(context, "Kopiert: $domain", android.widget.Toast.LENGTH_SHORT).show()
+}
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun QueryRow(group: QueryHistoryGroup, open: Boolean, toggle: () -> Unit) {
     val entry = group.newest
@@ -218,7 +233,16 @@ private fun QueryRow(group: QueryHistoryGroup, open: Boolean, toggle: () -> Unit
         Row(Modifier.height(IntrinsicSize.Min)) {
             Spacer(Modifier.width(4.dp).fillMaxHeight().background(color))
             Column(Modifier.weight(1f)) {
-                Column(Modifier.fillMaxWidth().clickable(onClick = toggle).padding(12.dp)) {
+                val haptic = LocalHapticFeedback.current
+                Column(Modifier.fillMaxWidth().combinedClickable(
+                    onClickLabel = if (open) "Schließen" else "Details",
+                    onLongClickLabel = "Domain kopieren",
+                    onLongClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        copyDomain(context, entry.domain)
+                    },
+                    onClick = toggle,
+                ).padding(12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(entry.domain, Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
                         if (group.entries.size == 1)
